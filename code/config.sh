@@ -1,3 +1,4 @@
+# shellcheck shell=bash disable=SC2034  # sourced; the variables are used by the run_*.sh scripts
 # Shared settings for the preprocessing scripts. Sourced, not executed.
 #
 # PROJECT holds one dataset (rawdata/ in BIDS, plus everything derived from it). Point it at a

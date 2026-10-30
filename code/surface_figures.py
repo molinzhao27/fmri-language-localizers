@@ -41,7 +41,7 @@ MAPS = [
 
 
 def anat(sub, suffix):
-    return next(fl.FMRIPREP.glob(f"sub-{sub}/**/anat/sub-{sub}*_{suffix}"))
+    return next(fl.FMRIPREP.glob(f"sub-{sub}/**/anat/sub-{sub}*_{suffix}"), None)
 
 
 def sample(sub, zmap, hemi):
@@ -87,6 +87,10 @@ def main():
     warnings.filterwarnings("ignore")
     subjects = [s.removeprefix("sub-") for s in sys.argv[1:]] or sorted(
         p.name[4:] for p in (fl.ROOT / "rawdata").glob("sub-*") if p.is_dir())
+    no_surface = [s for s in subjects if anat(s, "hemi-L_inflated.surf.gii") is None]
+    if no_surface:
+        print("no FreeSurfer surfaces (fMRIPrep --fast?), left out: " + ", ".join(no_surface), flush=True)
+        subjects = [s for s in subjects if s not in no_surface]
     OUT.mkdir(parents=True, exist_ok=True)
     renders = {}
     for task, contrast, _ in MAPS:
@@ -96,6 +100,8 @@ def main():
                 renders[task, contrast, sub] = [render(sub, sample(sub, z, h), h) for h in "LR"]
         print(f"{task}:{contrast} rendered", flush=True)
 
+    if not renders:
+        raise SystemExit("no z-maps to draw; run firstlevel.py first")
     blank = np.full_like(next(iter(renders.values()))[0], 255)
     for task, contrast, title in MAPS:
         height = 2.3 * len(subjects) + 1.5

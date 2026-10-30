@@ -20,7 +20,6 @@ import gzip
 import json
 import os
 import struct
-import sys
 from pathlib import Path
 
 ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parent.parent)
@@ -33,6 +32,15 @@ def n_volumes(nifti):
         header = f.read(348)
     dim = struct.unpack("<8h", header[40:56])
     return dim[4] if dim[0] >= 4 else 1
+
+
+def repetition_time(bold, bids):
+    """From the run's sidecar, or the dataset-level task-<label>_bold.json it inherits from."""
+    sidecar = bold.with_suffix("").with_suffix(".json")
+    if not sidecar.exists():
+        task = bold.name.split("_task-")[1].split("_")[0]
+        sidecar = bids / f"task-{task}_bold.json"
+    return json.loads(sidecar.read_text())["RepetitionTime"]
 
 
 def main():
@@ -55,9 +63,9 @@ def main():
     }, indent=2) + "\n")
 
     print(f"{'run':<58} {'TR':>5} {'vols':>4} {'scan_s':>7} {'task_end':>8} {'dropped':>7}  cut_short")
-    for events in sorted(e for s in subjects for e in bids.glob(f"sub-{s}/ses-*/func/*_events.tsv")):
+    for events in sorted(e for s in subjects for e in bids.glob(f"sub-{s}/**/func/*_events.tsv")):
         bold = events.with_name(events.name.replace("_events.tsv", "_bold.nii.gz"))
-        tr = json.loads(bold.with_suffix("").with_suffix(".json").read_text())["RepetitionTime"]
+        tr = repetition_time(bold, bids)
         scan_end = n_volumes(bold) * tr
 
         with events.open(newline="") as f:

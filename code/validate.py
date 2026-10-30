@@ -16,12 +16,10 @@
 Usage: validate.py [SUBJECT ...]     writes derivatives/validation/
 """
 
-import json
 import sys
 import warnings
 from concurrent.futures import ProcessPoolExecutor
 
-import nibabel as nib
 import numpy as np
 import pandas as pd
 
@@ -58,11 +56,18 @@ class Run:
         return ev[ev["onset"] < self.n * self.tr]
 
 
-def fit(runs, events):
-    from nilearn.glm.first_level import FirstLevelModel
+def joint_mask(runs):
     from nilearn.masking import intersect_masks
 
-    mask = intersect_masks([r.mask for r in runs], threshold=1)
+    return intersect_masks([r.mask for r in runs], threshold=1)
+
+
+def fit(runs, events):
+    from nilearn.glm.first_level import FirstLevelModel
+
+    if len({round(r.tr, 3) for r in runs}) > 1:
+        raise ValueError(f"{runs[0].bold.name}: runs differ in TR")
+    mask = joint_mask(runs)
     model = FirstLevelModel(t_r=runs[0].tr, slice_time_ref=runs[0].slice_ref, hrf_model="spm", drift_model="cosine", high_pass=fl.HIGH_PASS_HZ,
                             mask_img=mask, smoothing_fwhm=None, noise_model="ar1",
                             minimize_memory=True)
@@ -120,12 +125,24 @@ def validate(sub):
     out.mkdir(parents=True, exist_ok=True)
     runs = {task: [Run(b) for b in fl.runs_for(sub, task)] for task in fl.TASKS}
     runs = {t: r for t, r in runs.items() if r}
-    any_run = next(iter(runs.values()))[0]
-    ref = nib.load(any_run.mask)
+    columns = ["subject", "check", "result", "detail"]
+    if not runs:
+        print(f"sub-{sub}: no preprocessed runs; nothing to validate", flush=True)
+        pd.DataFrame(columns=columns).to_csv(out / f"sub-{sub}_validation.tsv", sep="\t", index=False)
+        return
     dseg_file = fl.anat_file(sub, "desc-aparcaseg_dseg.nii.gz")   # absent after fMRIPrep --fs-no-reconall
-    dseg = None if dseg_file is None else np.asarray(resample_to_img(
-        dseg_file, ref, interpolation="nearest", force_resample=True, copy_header=True).dataobj)
-    brain = np.asarray(ref.dataobj) > 0
+    grids = {}
+
+    def grid(task_runs):
+        """(brain mask the runs are fitted in, aparc+aseg labels on its grid, affine); tasks can differ
+        in voxel size."""
+        ref = joint_mask(task_runs)
+        key = (ref.shape, ref.affine.tobytes())
+        if key not in grids:
+            grids[key] = None if dseg_file is None else np.asarray(resample_to_img(
+                dseg_file, ref, interpolation="nearest", force_resample=True, copy_header=True).dataobj)
+        return np.asarray(ref.dataobj) > 0, grids[key], ref.affine
+
     t1w = str(fl.anat_file(sub, "desc-preproc_T1w.nii.gz"))
     rows = []
 
@@ -139,7 +156,7 @@ def validate(sub):
     # 1. Positive controls
     alm = runs.get("almsemanticvisual", []) + runs.get("almrhymevisual", [])
     alm_events = [press_events(r) for r in alm]
-    if dseg is None:
+    if dseg_file is None:
         rows.append({"check": "positive controls", "result": "SKIP",
                      "detail": "no FreeSurfer segmentation (fMRIPrep --fast), so no anatomical ROIs"})
         alm = []
@@ -151,7 +168,8 @@ def validate(sub):
         z = fit(alm, alm_events).compute_contrast("press", output_type="z_score")
         figure(z, "buttonpress", f"sub-{sub} button press > baseline")
         zd = z.get_fdata()
-        hand = {h: count(zd, dorsal(dseg, ref.affine, [off + n for n in SENSORIMOTOR]))
+        _, dseg, affine = grid(alm)
+        hand = {h: count(zd, dorsal(dseg, affine, [off + n for n in SENSORIMOTOR]))
                 for h, off in (("L", 1000), ("R", 2000))}
         cereb = {h: count(zd, dseg == label) for h, label in CEREBELLUM.items()}
         side = "L" if hand["L"][0] > hand["R"][0] else "R"
@@ -162,8 +180,9 @@ def validate(sub):
                                f"cerebellum L={cereb['L'][0]} R={cereb['R'][0]}; "
                                f"{'crossed' if crossed else 'NOT crossed'} -> {'right' if side == 'L' else 'left'} hand"})
     # Conditions keep their own regressors, so their difference stays out of the residuals.
-    if "auditorylocalizer" in runs and dseg is not None:
+    if "auditorylocalizer" in runs and dseg_file is not None:
         r = runs["auditorylocalizer"]
+        _, dseg, _ = grid(r)
         z = fit(r, [fl.blocks(x.events, {"intact": ["intact"], "degraded": ["degraded"]}) for x in r]).compute_contrast(
             "(intact + degraded) / 2", output_type="z_score")
         figure(z, "sound", f"sub-{sub} any sound > fixation")
@@ -171,8 +190,9 @@ def validate(sub):
         hl, hr = count(zd, roi(dseg, [1000 + n for n in HESCHL])), count(zd, roi(dseg, [2000 + n for n in HESCHL]))
         rows.append({"check": "positive: sound", "result": "PASS" if hl[1] > 4 and hr[1] > 4 else "FAIL",
                      "detail": f"Heschl's gyrus peak z L={hl[1]} R={hr[1]} (voxels {hl[0]}/{hr[0]})"})
-    if "readinglocalizer" in runs and dseg is not None:
+    if "readinglocalizer" in runs and dseg_file is not None:
         r = runs["readinglocalizer"]
+        _, dseg, _ = grid(r)
         z = fit(r, [fl.blocks(x.events, {"sentence": ["sentence"], "nonword": ["nonword"]}) for x in r]).compute_contrast(
             "(sentence + nonword) / 2", output_type="z_score")
         figure(z, "visual", f"sub-{sub} written stimuli > fixation")
@@ -191,6 +211,11 @@ def validate(sub):
         if task not in runs:
             continue
         r = runs[task]
+        brain = grid(r)[0]
+        if any(fl.blocks(x.events, conditions)["trial_type"].nunique() < 2 for x in r):
+            rows.append({"check": f"null: {task}", "result": "SKIP",
+                         "detail": "a run has only one block label, so there is nothing to shuffle"})
+            continue
         real = fit(r, [fl.blocks(x.events, {k: v for k, v in conditions.items() if k in keep}) for x in r])
         real_frac = float((real.compute_contrast(expr, output_type="z_score").get_fdata()[brain] > fl.Z_THRESHOLD).mean())
         fracs = []
@@ -212,6 +237,7 @@ def validate(sub):
         if task not in runs:
             continue
         r = runs[task]
+        brain = grid(r)[0]
         conds = fl.TASKS[task]["conditions"]
         scores = []
         for s in SHIFTS:
@@ -223,7 +249,7 @@ def validate(sub):
                      "detail": "mean z of top 500 voxels by onset shift " +
                                ", ".join(f"{s:.2f}s={v}" for s, v in zip(SHIFTS, scores))})
 
-    df = pd.DataFrame(rows).assign(subject=sub)[["subject", "check", "result", "detail"]]
+    df = pd.DataFrame(rows, columns=columns[1:]).assign(subject=sub)[columns]
     df.to_csv(out / f"sub-{sub}_validation.tsv", sep="\t", index=False)
     for _, row in df.iterrows():
         print(f"sub-{sub}  {row['check']:<34} {row['result']:<16} {row['detail']}", flush=True)
@@ -236,7 +262,8 @@ def main():
     with ProcessPoolExecutor(max_workers=len(subjects)) as pool:
         list(pool.map(validate, subjects))
     tables = [pd.read_csv(f, sep="\t") for f in sorted(OUT.glob("sub-*/sub-*_validation.tsv"))]
-    pd.concat(tables).to_csv(OUT / "validation.tsv", sep="\t", index=False)
+    if tables:
+        pd.concat(tables).to_csv(OUT / "validation.tsv", sep="\t", index=False)
 
 
 if __name__ == "__main__":

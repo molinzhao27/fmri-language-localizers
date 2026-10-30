@@ -15,6 +15,7 @@ Usage: firstlevel.py [--check-design] [SUBJECT ...]
 import argparse
 import json
 import os
+import re
 import sys
 import warnings
 from itertools import combinations
@@ -150,8 +151,18 @@ def confounds_for(tsv):
 
 
 def runs_for(sub, task):
-    pattern = f"sub-{sub}/ses-*/func/sub-{sub}_ses-*_task-{task}_run-*_space-T1w_desc-preproc_bold.nii.gz"
-    return sorted(FMRIPREP.glob(pattern))
+    # Any session/acq/run entities (BIDS lets a single run omit run-).
+    return sorted(FMRIPREP.glob(f"sub-{sub}/**/func/sub-{sub}_*task-{task}_*space-T1w_desc-preproc_bold.nii.gz"))
+
+
+def run_label(bold, index):
+    match = re.search(r"_run-([a-zA-Z0-9]+)_", bold.name)
+    return match.group(1) if match else f"{index:02d}"
+
+
+def contrast_conditions(spec):
+    """Conditions named in any of the task's contrasts; every run needs all of them."""
+    return {c for c in spec["conditions"] if any(re.search(rf"\b{c}\b", e) for e in spec["contrasts"].values())}
 
 
 def events_for(bold):
@@ -178,7 +189,7 @@ def check_design(subjects):
     raw = ROOT / "rawdata"
     for sub in subjects:
         for task, spec in TASKS.items():
-            for bold in sorted(raw.glob(f"sub-{sub}/ses-*/func/*_task-{task}_run-*_bold.nii.gz")):
+            for bold in sorted(raw.glob(f"sub-{sub}/**/func/sub-{sub}_*task-{task}_*bold.nii.gz")):
                 img = nib.load(bold)
                 tr = float(img.header.get_zooms()[3])
                 frame_times = np.arange(img.shape[3]) * tr
@@ -284,8 +295,20 @@ def fit_subject(sub):
 
     for task, spec in TASKS.items():
         bolds = runs_for(sub, task)
+        needed = contrast_conditions(spec)
+        kept = []
+        for bold in bolds:
+            missing = needed - set(task_events(bold, spec["conditions"])["trial_type"])
+            if missing:
+                print(f"sub-{sub} {task}: leaving out {bold.name} (no {', '.join(sorted(missing))} events)", flush=True)
+            else:
+                kept.append(bold)
+        bolds = kept
         if not bolds:
             continue
+        trs = {round(timing(b)[0], 3) for b in bolds}  # slice-timing references differ by < 1 ms between runs
+        if len(trs) > 1:
+            raise ValueError(f"sub-{sub} {task}: runs differ in TR {sorted(trs)}; fit them as separate tasks")
         mask = intersect_masks([str(b).replace("desc-preproc_bold", "desc-brain_mask") for b in bolds],
                                threshold=1)
         brain = np.asarray(mask.dataobj) > 0
@@ -313,6 +336,8 @@ def fit_subject(sub):
         for name, expr in spec["contrasts"].items():
             z = glm.compute_contrast(expr, output_type="z_score")
             stem = f"sub-{sub}_task-{task}_contrast-{name}"
+            for old in out.glob(f"{stem}_run-*_stat-z.nii.gz"):  # from an earlier analysis with other runs
+                old.unlink()
             z.to_filename(out / f"{stem}_stat-z.nii.gz")
             grid = (z.shape, z.affine.tobytes())
             if grid not in grid_masks and dseg_file is not None:
@@ -329,8 +354,8 @@ def fit_subject(sub):
                 row.update(laterality(zdata, masks, brain))
             if per_run:
                 run_maps = [m.compute_contrast(expr, output_type="z_score") for m in per_run]
-                for i, rz in enumerate(run_maps, 1):
-                    rz.to_filename(out / f"{stem}_run-{i:02d}_stat-z.nii.gz")
+                for i, (bold, rz) in enumerate(zip(bolds, run_maps), 1):
+                    rz.to_filename(out / f"{stem}_run-{run_label(bold, i)}_stat-z.nii.gz")
                 pairs = [dice(a.get_fdata(), b.get_fdata()) for a, b in combinations(run_maps, 2)]
                 row["run_dice"] = round(float(np.nanmean(pairs)), 2) if pairs else np.nan
             figure(z, str(t1w) if t1w else None, out / "figures" / f"{stem}.png",

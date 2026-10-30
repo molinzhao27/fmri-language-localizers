@@ -154,6 +154,9 @@ def find_sites(sub):
                     row[f"{col}_min_run"] = float(min(d[foot].mean() for d in runs[col].values()))
             row["score"] = float(np.mean([row[c] for c in score_cols]))
             rows.append(row)
+    if not rows:
+        raise SystemExit(f"sub-{sub}: no footprint in {', '.join(TARGET_AREAS)} passes the crown, area and "
+                         "orientation rules; check the surfaces and the atlas transfer")
     candidates = pd.DataFrame(rows)
 
     # Best sites first across all areas, so a strong site keeps its place when it crowds a

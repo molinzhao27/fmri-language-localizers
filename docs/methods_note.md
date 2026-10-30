@@ -12,13 +12,13 @@
 - **Output spaces:** native T1w; MNI152NLin2009cAsym at 2 mm
 - **Distortion correction:**
   - sub-NNC003: PEPOLAR (AP/PA spin-echo pair)
-  - sub-NNC001, sub-NNC002: fieldmap-less SyN; their spin-echo fieldmaps share the BOLD phase-encoding direction, so could not be used
+  - sub-NNC001, sub-NNC002: fieldmap-less SyN; their spin-echo fieldmaps have the same phase-encoding direction as the BOLD, so I couldn't use them
 - **Event timing:**
-  - Onsets measured from the first saved volume, trigger delay 0 TR
-  - Task logs describe the trigger as arriving one TR after the first volume; onset-timing fits argue against that delay
-  - Best shift most often -1.13 s, half a TR earlier than no shift (could also reflect a hemodynamic response faster than the SPM model)
-  - 0 TR is therefore provisional
-  - Events starting after the last acquired volume dropped
+  - Onsets are measured from the first saved volume, with a trigger delay of 0 TR
+  - The task logs say the trigger comes one TR after the first volume, but the onset-timing fits don't support that
+  - The best-fitting shift is most often -1.13 s (half a TR earlier), which a hemodynamic response faster than the SPM HRF could also explain
+  - So 0 TR is provisional
+  - Events that start after the last volume are dropped
 
 ## First-level models
 
@@ -32,7 +32,7 @@
   - First 5 aCompCor components (principal components of white-matter and CSF signal)
   - One spike regressor per volume with framewise displacement (FD, volume-to-volume head motion) above 0.9 mm
   - ProdLoc only: on-screen instruction before each block
-- **Baseline:** control and fixation, implicit
+- **Baseline:** control and fixation (not modeled)
 - **Across runs:** fixed effects
 - **Contrasts:** Table 1
 
@@ -65,7 +65,7 @@
 - **ALM rhyme:** left frontal in all 3 participants; left temporal and parietal clusters clearest in NNC001; NNC003's map smaller
 - **ALM sentence completion (NNC001, NNC003):** bilateral, stronger on the left
 - **ALM word generation (NNC001 only):** bilateral frontal and precentral
-- **Reading (sentences > nonwords):** left inferior frontal and temporal clusters in NNC002, NNC003; essentially empty in NNC001
+- **Reading (sentences > nonwords):** left inferior frontal and temporal clusters in NNC002, NNC003; almost nothing in NNC001
 - **Auditory (intact > degraded):** bilateral superior temporal in NNC001, NNC002; little in NNC003
 - **ProdLoc sentence production > fixation:** bilateral sensorimotor in NNC001, NNC002; strongest in left frontal and precentral in NNC003; visual cortex in all three because every condition is presented on screen
 - **ProdLoc articulation > fixation:** bilateral sensorimotor in NNC001, NNC002; weak in NNC003, who had one ProdLoc run
@@ -77,20 +77,21 @@
 
 ## Caveats
 
-- **Threshold:** maps uncorrected at z > 3.1
+- **Threshold:** maps are uncorrected at z > 3.1
 - **Null test:**
-  - Under shuffled block labels, AR(1) maps pass threshold at 2.8x-10.4x the nominal rate (0.10%), worst for ProdLoc
-  - AR(3) no better (5.0x-18.6x)
-  - Voxelwise statistics are liberal; read the maps as permissive
+  - With block labels shuffled, 2.8x-10.4x the expected 0.10% of voxels pass threshold under AR(1), worst for ProdLoc
+  - Switching to AR(3) doesn't help (5.0x-18.6x)
+  - So the maps contain more false positives than the threshold implies
 - **Reading localizer:**
-  - NNC001 has no reliable map: 0.16% of brain voxels pass threshold, fewer than the median of its shuffled-label null (0.27%)
-  - All 3 participants fall within the shuffled 95th percentile by suprathreshold count
-  - Left-lateralized clusters in NNC002 and NNC003 are suggestive, not established
+  - NNC001 has no reliable map: 0.16% of brain voxels pass threshold, fewer than its median shuffled map (0.27%)
+  - In all 3 participants, the real map has no more voxels above threshold than the 95th percentile of shuffled maps
+  - So the left clusters in NNC002 and NNC003 could be noise
 - **Sentence > word production:**
-  - Barely replicates between runs: Dice 0.06 in NNC001, 0.07 in NNC002 (Dice: fraction of suprathreshold voxels shared by two maps relative to both maps' sizes)
-  - Real maps within the shuffled 95th percentile in all 3 participants; cannot be separated from noise
+  - Little overlap between runs: Dice 0.06 in NNC001, 0.07 in NNC002
+  - In all 3 participants, the real map has no more voxels above threshold than the 95th percentile of shuffled maps
+  - So this contrast can't be told apart from noise
 - **NNC003 right auditory response:** weak; peak z 3.38 in right Heschl's gyrus, below the sound check's threshold of 4 (left: 5.96); cause unknown
-- **Between participants:** 3 pilot participants under a protocol that was still changing, so I do not compare them
+- **Comparisons:** the protocol was still changing across the 3 pilots, so I don't compare them
 
 ## Code
 

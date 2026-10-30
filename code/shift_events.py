@@ -5,10 +5,11 @@ Raw events.tsv onsets are relative to the scanner trigger. This adds TRIGGER_DEL
 every onset, drops events that start after the last volume, and writes the result to
 derivatives/events/, mirroring the raw layout. Raw data is left untouched.
 
-The pilot events.json files say the trigger comes one TR after the first volume, but the
-button-press and timing checks in validate.py fit best with no shift and lose the motor
-response entirely at +1 TR, so the delay is 0. Re-run validate.py if the stimulus code or
-scanner trigger setup changes.
+The pilot events.json files say the trigger comes one TR after the first volume, but
+rawdata/README.md says it is the first volume. In validate.py's timing test the fit is worse
+at +1 TR than at no shift in every fit with signal, and is most often best half a TR early, so
+the delay is provisionally 0. Re-run validate.py if the stimulus code or scanner trigger setup
+changes.
 
 Usage: shift_events.py [--subject LABEL ...] [BIDS_DIR] [OUT_DIR]
   --subject  only these subjects (default: all), so parallel subjects don't rewrite each other's files

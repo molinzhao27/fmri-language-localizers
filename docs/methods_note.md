@@ -1,14 +1,40 @@
 # Language localizers in three pilot participants: methods and maps
 
-This note describes how I preprocessed and modeled the localizer data from the 3 pilot participants, and the resulting activation maps. The code for every step is in the repository linked at the end.
-
 ## Preprocessing
 
-I ran MRIQC 24.0.2 for image-quality metrics. fMRIPrep 25.2.7 performed cortical surface reconstruction from the T1w using FreeSurfer 7.3.2, followed by slice-timing correction (to each volume's midpoint), head-motion correction, susceptibility distortion correction, and boundary-based registration of BOLD to each participant's T1w (FreeSurfer bbregister). Outputs were written in native T1w space and in MNI152NLin2009cAsym at 2 mm resolution. Distortion correction used PEPOLAR (AP/PA spin-echo pair) for sub-NNC003 and fieldmap-less SyN for sub-NNC001 and sub-NNC002, whose spin-echo fieldmaps were acquired in the same phase-encoding direction as the BOLD and could not be used. Event onsets are measured from the first saved volume with a trigger delay of 0 TR. The task logs describe the trigger as arriving one TR after the first volume, but the onset-timing fits argue against that delay: the best shift is most often -1.13 s, half a TR earlier than no shift (which could also reflect a faster-than-canonical hemodynamic response), so 0 TR is a provisional choice; events that start after the last acquired volume are dropped.
+- **QC:** MRIQC 24.0.2 (image-quality metrics)
+- **Anatomy:** fMRIPrep 25.2.7; cortical surfaces from the T1w with FreeSurfer 7.3.2
+- **BOLD:**
+  - Slice-timing correction (to each volume's midpoint)
+  - Head-motion correction
+  - Susceptibility distortion correction
+  - Boundary-based registration to each participant's T1w (FreeSurfer bbregister)
+- **Output spaces:** native T1w; MNI152NLin2009cAsym at 2 mm
+- **Distortion correction:**
+  - sub-NNC003: PEPOLAR (AP/PA spin-echo pair)
+  - sub-NNC001, sub-NNC002: fieldmap-less SyN; their spin-echo fieldmaps share the BOLD phase-encoding direction, so could not be used
+- **Event timing:**
+  - Onsets measured from the first saved volume, trigger delay 0 TR
+  - Task logs describe the trigger as arriving one TR after the first volume; onset-timing fits argue against that delay
+  - Best shift most often -1.13 s, half a TR earlier than no shift (could also reflect a faster-than-canonical hemodynamic response)
+  - 0 TR is therefore provisional
+  - Events starting after the last acquired volume dropped
 
 ## First-level models
 
-I fit a general linear model for each task and participant in native T1w space using nilearn. Consecutive trials of the same condition were merged into blocks and convolved with the SPM canonical hemodynamic response function. I smoothed each run with a 5 mm FWHM Gaussian kernel, included cosine drift regressors with a 128 s high-pass cutoff (256 s for the production localizer (ProdLoc), whose block order places a condition's two blocks up to 386 s apart), and used an AR(1) noise model. Confound regressors included 12 motion parameters (six rigid-body parameters and their derivatives), the first 5 aCompCor components (principal components of white-matter and CSF signal), and one spike regressor for every volume whose framewise displacement (FD, volume-to-volume head motion) exceeded 0.9 mm. Control and fixation served as the implicit baseline. In ProdLoc, the on-screen instruction before each block was modeled as a nuisance regressor. Runs of the same task were combined by fixed effects. Table 1 lists the contrast I mapped for each task.
+- **Model:** GLM per task and participant, native T1w space, nilearn
+- **Regressors:** consecutive trials of the same condition merged into blocks; SPM canonical hemodynamic response function
+- **Smoothing:** 5 mm FWHM Gaussian, per run
+- **High-pass:** cosine drift regressors, 128 s cutoff; 256 s for the production localizer (ProdLoc), whose block order places a condition's two blocks up to 386 s apart
+- **Noise model:** AR(1)
+- **Confounds:**
+  - 12 motion parameters (six rigid-body parameters and their derivatives)
+  - First 5 aCompCor components (principal components of white-matter and CSF signal)
+  - One spike regressor per volume with framewise displacement (FD, volume-to-volume head motion) above 0.9 mm
+  - ProdLoc only: on-screen instruction before each block
+- **Baseline:** control and fixation, implicit
+- **Across runs:** fixed effects
+- **Contrasts:** Table 1
 
 | Task | Contrast | Compares | Figure |
 |---|---|---|---|
@@ -24,19 +50,47 @@ I fit a general linear model for each task and participant in native T1w space u
 
 **Table 1.** Contrast mapped for each task. *The Figure column links each contrast's map.*
 
-A validation script (`code/validate.py`) checks that button presses, sounds, and written words activate motor, auditory, and visual cortex, runs a label-shuffle null test, and checks onset timing. 8 of 9 of these sensory/motor checks pass (the exception is NNC003's sound check); the null test is covered in the caveats below.
+## Validation
+
+`code/validate.py`:
+
+- **Sensory/motor checks:** button presses, sounds, and written words activate motor, auditory, and visual cortex; 8 of 9 pass (exception: NNC003's sound check)
+- **Label-shuffle null test:** see Caveats
+- **Onset timing check:** see Event timing
 
 ## Maps
 
-Figure 1 shows each localizer's z-map on every participant's inflated cortical surface, one row per contrast and one column pair per participant.
+- Figure 1: each localizer's z-map on every participant's inflated cortex
+- **ALM semantic (language > control):** left frontal and temporal in all 3 participants; control > language mostly right hemisphere and occipital
+- **ALM rhyme:** left frontal in all 3 participants; left temporal and parietal clusters clearest in NNC001; NNC003's map smaller
+- **ALM sentence completion (NNC001, NNC003):** bilateral, stronger on the left
+- **ALM word generation (NNC001 only):** bilateral frontal and precentral
+- **Reading (sentences > nonwords):** left inferior frontal and temporal clusters in NNC002, NNC003; essentially empty in NNC001
+- **Auditory (intact > degraded):** bilateral superior temporal in NNC001, NNC002; little in NNC003
+- **ProdLoc sentence production > fixation:** bilateral sensorimotor in NNC001, NNC002; strongest in left frontal and precentral in NNC003; visual cortex in all three because every condition is presented on screen
+- **ProdLoc articulation > fixation:** bilateral sensorimotor in NNC001, NNC002; weak in NNC003, who had one ProdLoc run
+- **ProdLoc sentence > word production:** inconsistent across participants and runs (see Caveats)
 
 ![Each localizer's map on every participant's inflated cortex](figures/overview.png)
 
-**Figure 1.** Fixed-effects z-maps sampled between each participant's white and pial surfaces, shown on the inflated cortex. One row per contrast, one column pair per participant. Values where |z| > 3.1 (uncorrected); the color scale runs to ±10, warm for the positive direction and cool for the negative.
+**Figure 1.** Fixed-effects z-maps sampled between each participant's white and pial surfaces, on the inflated cortex. One row per contrast, one column pair per participant. Shown where |z| > 3.1 (uncorrected); color scale to ±10, warm positive, cool negative.
 
-The ALM semantic localizer (language > control) activates left frontal and temporal cortex in all 3 participants; control > language appears mostly in right hemisphere and occipital cortex. The ALM rhyme localizer shows left frontal activation in all 3 participants, with left temporal and parietal clusters clearest in NNC001; NNC003's map is smaller. ALM sentence completion (NNC001 and NNC003) produces bilateral activation, stronger on the left. ALM word generation (NNC001 only) shows bilateral frontal and precentral activation. The reading localizer (sentences > nonwords) produces left inferior frontal and temporal clusters in NNC002 and NNC003; it is essentially empty in NNC001. The auditory localizer (intact > degraded speech) activates bilateral superior temporal cortex in NNC001 and NNC002, with little in NNC003. ProdLoc sentence production versus fixation activates sensorimotor cortex bilaterally in NNC001 and NNC002, strongest in left frontal and precentral cortex in NNC003; visual cortex appears in all three because every condition is presented on screen. Articulation versus fixation activates sensorimotor cortex bilaterally in NNC001 and NNC002 but is weak in NNC003, who had one ProdLoc run. Sentence > word production is inconsistent across participants and runs (see caveats).
+## Caveats
 
-Several caveats apply. The maps are uncorrected at z > 3.1. Under shuffled block labels the AR(1) maps pass threshold at 2.8x-10.4x the nominal rate (0.10%), worst for ProdLoc; an AR(3) noise model is no better (5.0x-18.6x); so the voxelwise statistics are liberal and the maps should be read as permissive. NNC001's reading localizer shows no reliable map: 0.16% of brain voxels pass threshold, fewer than the median of its shuffled-label null (0.27%). By suprathreshold count the reading maps of all 3 participants fall within the shuffled 95th percentile, so the left-lateralized clusters in NNC002 and NNC003 are suggestive rather than established. Sentence > word production barely replicates between runs, with a Dice coefficient (the fraction of suprathreshold voxels shared by two maps relative to both maps' sizes) of 0.06 in NNC001 and 0.07 in NNC002; its real maps fall within the shuffled 95th percentile in all 3 participants, so it cannot be separated from noise. NNC003's right auditory response is weak: peak z of 3.38 in right Heschl's gyrus, below the sound check's threshold of 4 (left: 5.96); the cause is unknown. These are 3 pilot participants scanned under a protocol that was still changing, so I do not compare them.
+- **Threshold:** maps uncorrected at z > 3.1
+- **Null test:**
+  - Under shuffled block labels, AR(1) maps pass threshold at 2.8x-10.4x the nominal rate (0.10%), worst for ProdLoc
+  - AR(3) no better (5.0x-18.6x)
+  - Voxelwise statistics are liberal; read the maps as permissive
+- **Reading localizer:**
+  - NNC001 has no reliable map: 0.16% of brain voxels pass threshold, fewer than the median of its shuffled-label null (0.27%)
+  - All 3 participants fall within the shuffled 95th percentile by suprathreshold count
+  - Left-lateralized clusters in NNC002 and NNC003 are suggestive, not established
+- **Sentence > word production:**
+  - Barely replicates between runs: Dice 0.06 in NNC001, 0.07 in NNC002 (Dice: fraction of suprathreshold voxels shared by two maps relative to both maps' sizes)
+  - Real maps within the shuffled 95th percentile in all 3 participants; cannot be separated from noise
+- **NNC003 right auditory response:** weak; peak z 3.38 in right Heschl's gyrus, below the sound check's threshold of 4 (left: 5.96); cause unknown
+- **Between participants:** 3 pilot participants under a protocol that was still changing, so I do not compare them
 
 ## Code
 

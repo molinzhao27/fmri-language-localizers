@@ -1,4 +1,4 @@
-# Language localizers in three pilot participants: methods and maps
+# fMRI preprocessing pipeline for pilot participants
 
 ## Preprocessing
 
@@ -16,14 +16,14 @@
 - **Event timing:**
   - Onsets measured from the first saved volume, trigger delay 0 TR
   - Task logs describe the trigger as arriving one TR after the first volume; onset-timing fits argue against that delay
-  - Best shift most often -1.13 s, half a TR earlier than no shift (could also reflect a faster-than-canonical hemodynamic response)
+  - Best shift most often -1.13 s, half a TR earlier than no shift (could also reflect a hemodynamic response faster than the SPM model)
   - 0 TR is therefore provisional
   - Events starting after the last acquired volume dropped
 
 ## First-level models
 
 - **Model:** GLM per task and participant, native T1w space, nilearn
-- **Regressors:** consecutive trials of the same condition merged into blocks; SPM canonical hemodynamic response function
+- **Regressors:** consecutive trials of the same condition merged into blocks; SPM hemodynamic response function
 - **Smoothing:** 5 mm FWHM Gaussian, per run
 - **High-pass:** cosine drift regressors, 128 s cutoff; 256 s for the production localizer (ProdLoc), whose block order places a condition's two blocks up to 386 s apart
 - **Noise model:** AR(1)

@@ -12,7 +12,7 @@
    near the nominal 0.1%; much more means the statistics are miscalibrated. Run with the
    pipeline's noise model and a higher-order AR model for comparison.
 3. Timing test - the main contrast refit with onsets shifted -4.5 to +4.5 s from the scanner
-   trigger. With the canonical HRF the fit peaks 0-2 s early when the trigger marks the first volume.
+   trigger. With the SPM HRF the fit peaks 0-2 s early when the trigger marks the first volume.
 
 Usage: validate.py [SUBJECT ...]     writes derivatives/validation/
 """

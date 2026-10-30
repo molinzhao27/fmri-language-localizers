@@ -32,7 +32,8 @@ EVENTS = ROOT / "derivatives" / "events"
 OUT = ROOT / "derivatives" / "firstlevel"
 
 SMOOTHING_FWHM = 5.0
-HIGH_PASS_HZ = 1 / 128
+HIGH_PASS_S = 128  # default cutoff period; a task can set its own ("high_pass_s") to suit its block timing
+NOISE_MODEL = "ar1"
 FD_SPIKE_MM = 0.9
 Z_THRESHOLD = 3.1  # voxelwise p < 0.001, one-sided
 
@@ -66,11 +67,20 @@ TASKS = {
         # The 2 s instruction before each block is logged inside the previous block's last trial;
         # instruction_screens() splits it out so it gets its own nuisance regressor.
         "conditions": {c: [c] for c in ["sprod", "wprod", "artic", "scomp", "wcomp", "evsem", "instruction"]},
+        # The block order is mirrored, so a condition's two blocks in a run can be ~250 s apart: at a
+        # 128 s cutoff the drift terms absorb most of their signal (check with --check-design).
+        "high_pass_s": 256,
+        # Maps without volumetric smoothing, for array-site scoring on the cortical surface.
+        "unsmoothed": True,
         "contrasts": {
             "sprod_gt_wprod": "sprod - wprod",
             "wprod_gt_artic": "wprod - artic",
             "sprod_gt_scomp": "sprod - scomp",
             "scomp_gt_wcomp": "scomp - wcomp",
+            "sprod_gt_evsem": "sprod - evsem",
+            # Speech production against a visually matched condition: nonwords vs read word lists
+            # (both 3-4 item letter strings), event description vs event judgment (same photographs).
+            "artic_gt_wcomp": "artic - wcomp",
             "sprod_gt_evsem": "sprod - evsem",
             "sprod_gt_fix": "sprod",
             "artic_gt_fix": "artic",
@@ -183,6 +193,24 @@ def anat_file(sub, suffix):
     return hits[0] if hits else None
 
 
+def high_pass(spec):
+    return 1 / spec.get("high_pass_s", HIGH_PASS_S)
+
+
+def se_inflation(dm, expr):
+    """How much the drift terms inflate a contrast's standard error (white noise, so a design-only
+    check): sqrt of c'(X'X)^-1 c with the drift columns over the same without them."""
+    from nilearn.glm import expression_to_contrast_vector
+
+    def se(cols):
+        x = dm[cols].to_numpy()
+        c = expression_to_contrast_vector(expr, cols)
+        return float(np.sqrt(c @ np.linalg.pinv(x.T @ x) @ c))
+
+    no_drift = [c for c in dm.columns if not c.startswith("drift_")]
+    return round(se(list(dm.columns)) / se(no_drift), 2)
+
+
 def check_design(subjects):
     from nilearn.glm.first_level import make_first_level_design_matrix
 
@@ -199,11 +227,13 @@ def check_design(subjects):
                     ev = instruction_screens(ev)
                 ev = blocks(ev, spec["conditions"])
                 dm = make_first_level_design_matrix(frame_times, ev, hrf_model="spm", drift_model="cosine",
-                                                    high_pass=HIGH_PASS_HZ)
+                                                    high_pass=high_pass(spec))
                 summary = ev.groupby("trial_type").agg(n=("onset", "size"), mean_s=("duration", "mean"))
                 desc = ", ".join(f"{c} {r.n}x{r.mean_s:.0f}s" for c, r in summary.iterrows())
                 rank = np.linalg.matrix_rank(dm.to_numpy())
-                print(f"{bold.name[:-12]:<55} {desc:<75} rank {rank}/{dm.shape[1]}")
+                worst = max(spec["contrasts"], key=lambda n: se_inflation(dm, spec["contrasts"][n]))
+                print(f"{bold.name[:-12]:<55} {desc:<75} rank {rank}/{dm.shape[1]}  "
+                      f"high-pass {1 / high_pass(spec):.0f} s: SE x{se_inflation(dm, spec['contrasts'][worst])} ({worst})")
 
 
 def roi_masks(dseg, affine):
@@ -322,16 +352,20 @@ def fit_subject(sub):
 
         t_r, slice_ref = timing(bolds[0])
 
-        def model():
+        def model(smoothing=SMOOTHING_FWHM):
             return FirstLevelModel(t_r=t_r, slice_time_ref=slice_ref, hrf_model="spm",
-                                   drift_model="cosine", high_pass=HIGH_PASS_HZ, mask_img=mask,
-                                   smoothing_fwhm=SMOOTHING_FWHM, noise_model="ar1", minimize_memory=True,
+                                   drift_model="cosine", high_pass=high_pass(spec), mask_img=mask,
+                                   smoothing_fwhm=smoothing, noise_model=NOISE_MODEL, minimize_memory=True,
                                    n_jobs=1)
 
-        glm = model().fit([str(b) for b in bolds], events=events, confounds=confounds)
-        per_run = []
-        if len(bolds) > 1:
-            per_run = [model().fit(str(b), events=e, confounds=c) for b, e, c in zip(bolds, events, confounds)]
+        def fit(smoothing=SMOOTHING_FWHM):
+            joint = model(smoothing).fit([str(b) for b in bolds], events=events, confounds=confounds)
+            runs = [model(smoothing).fit(str(b), events=e, confounds=c) for b, e, c in zip(bolds, events, confounds)
+                    ] if len(bolds) > 1 else []
+            return joint, runs
+
+        glm, per_run = fit()
+        unsmoothed = fit(None) if spec.get("unsmoothed") else None
 
         for name, expr in spec["contrasts"].items():
             z = glm.compute_contrast(expr, output_type="z_score")
@@ -339,6 +373,13 @@ def fit_subject(sub):
             for old in out.glob(f"{stem}_run-*_stat-z.nii.gz"):  # from an earlier analysis with other runs
                 old.unlink()
             z.to_filename(out / f"{stem}_stat-z.nii.gz")
+            if unsmoothed:
+                joint, runs = unsmoothed
+                joint.compute_contrast(expr, output_type="z_score").to_filename(
+                    out / f"{stem}_desc-unsmoothed_stat-z.nii.gz")
+                for i, (bold, m) in enumerate(zip(bolds, runs), 1):
+                    m.compute_contrast(expr, output_type="z_score").to_filename(
+                        out / f"{stem}_run-{run_label(bold, i)}_desc-unsmoothed_stat-z.nii.gz")
             grid = (z.shape, z.affine.tobytes())
             if grid not in grid_masks and dseg_file is not None:
                 dseg = np.asarray(resample_to_img(dseg_file, z, interpolation="nearest",
@@ -349,7 +390,8 @@ def fit_subject(sub):
             zmaps[(task, name)] = zdata
             row = {"subject": sub, "task": task, "contrast": name, "runs": len(bolds),
                    "fd_spikes": sum(spikes), "nvox_z>3.1": int((zdata > Z_THRESHOLD).sum()),
-                   "peak_z": round(float(zdata.max()), 2)}
+                   "peak_z": round(float(zdata.max()), 2),
+                   "highpass_se_inflation": max(se_inflation(dm, expr) for dm in glm.design_matrices_)}
             if masks is not None:
                 row.update(laterality(zdata, masks, brain))
             if per_run:

@@ -9,7 +9,8 @@
 2. Null test - block labels shuffled within each run and modelled alongside the real design, so
    the shuffled regressors carry no task signal of their own (alternating designs would otherwise
    leak the real effect into the "null"). The fraction of brain voxels passing z > 3.1 should be
-   near the nominal 0.1%; much more means the statistics are miscalibrated.
+   near the nominal 0.1%; much more means the statistics are miscalibrated. Run with the
+   pipeline's noise model and a higher-order AR model for comparison.
 3. Timing test - the main contrast refit with onsets shifted -4.5 to +4.5 s from the scanner
    trigger. With the canonical HRF the fit peaks 0-2 s early when the trigger marks the first volume.
 
@@ -26,7 +27,10 @@ import pandas as pd
 import firstlevel as fl
 
 OUT = fl.ROOT / "derivatives" / "validation"
-N_PERMUTATIONS = 20
+N_PERMUTATIONS = 100
+NULL_NOISE_MODELS = [fl.NOISE_MODEL, "ar3"]
+NOMINAL = 0.000968            # P(z > 3.1), one-sided
+NULL_PASS_RATIO = 2           # PASS if the shuffled median is at most this many times nominal
 SHIFTS = [-4.52, -3.39, -2.26, -1.13, 0.0, 1.13, 2.26, 3.39, 4.52]
 TIMING_TASKS = {"readinglocalizer": "sentence - nonword", "almsemanticvisual": "language",
                 "almrhymevisual": "language", "almsentencecompletion": "task"}
@@ -41,6 +45,7 @@ class Run:
         from nilearn.image import smooth_img
 
         self.bold = bold
+        self.spec = fl.TASKS[bold.name.split("_task-")[1].split("_")[0]]
         self.img = smooth_img(str(bold), fl.SMOOTHING_FWHM)
         self.n = self.img.shape[3]
         self.tr, self.slice_ref = fl.timing(bold)
@@ -50,6 +55,8 @@ class Run:
         name = bold.name.split("_space-")[0] + "_events.tsv"
         self.raw_events = pd.read_csv(fl.ROOT / "rawdata" / rel / name, sep="\t")   # trigger-relative
         self.events = pd.read_csv(fl.EVENTS / rel / name, sep="\t")                 # pipeline onsets (shift_events.py)
+        if "instruction" in self.spec["conditions"]:
+            self.events = fl.instruction_screens(self.events)
 
     def shifted(self, seconds):
         ev = self.raw_events.assign(onset=self.raw_events["onset"] + seconds)
@@ -62,14 +69,14 @@ def joint_mask(runs):
     return intersect_masks([r.mask for r in runs], threshold=1)
 
 
-def fit(runs, events):
+def fit(runs, events, noise_model=fl.NOISE_MODEL):
     from nilearn.glm.first_level import FirstLevelModel
 
     if len({round(r.tr, 3) for r in runs}) > 1:
         raise ValueError(f"{runs[0].bold.name}: runs differ in TR")
     mask = joint_mask(runs)
-    model = FirstLevelModel(t_r=runs[0].tr, slice_time_ref=runs[0].slice_ref, hrf_model="spm", drift_model="cosine", high_pass=fl.HIGH_PASS_HZ,
-                            mask_img=mask, smoothing_fwhm=None, noise_model="ar1",
+    model = FirstLevelModel(t_r=runs[0].tr, slice_time_ref=runs[0].slice_ref, hrf_model="spm", drift_model="cosine", high_pass=fl.high_pass(runs[0].spec),
+                            mask_img=mask, smoothing_fwhm=None, noise_model=noise_model,
                             minimize_memory=True)
     return model.fit([r.img for r in runs], events=events, confounds=[r.confounds for r in runs])
 
@@ -101,17 +108,32 @@ def press_events(run):
     return pd.concat([ev, press], ignore_index=True)
 
 
-def shuffled(run, conditions, keep, rng):
-    """Block labels permuted across this run's task blocks; the `keep` conditions are modelled
-    twice, with their real labels (as real_<condition>) and with the shuffled ones."""
-    real = fl.blocks(run.events, conditions)
-    labels = real["trial_type"].to_numpy()
+def split_merged(blocks):
+    """Back-to-back blocks of one condition were merged by fl.blocks; split them into blocks of the
+    usual length again, so each shuffle reassigns whole blocks of equal duration."""
+    usual = blocks["duration"].round(1).mode().iloc[0]
+    rows = []
+    for _, b in blocks.iterrows():
+        k = max(1, int(round(b.duration / usual)))
+        rows += [{"onset": b.onset + i * b.duration / k, "duration": b.duration / k, "trial_type": b.trial_type}
+                 for i in range(k)]
+    return pd.DataFrame(rows)
+
+
+def shuffled(run, conditions, keep, rng, nuisance=None):
+    """Block labels permuted across this run's task blocks. The `keep` conditions (and any
+    unshuffled `nuisance` ones) are modelled with their real labels as real_<condition>, and the
+    `keep` conditions again with the shuffled labels."""
+    nuisance = nuisance or {}
+    real = fl.blocks(run.events, {**conditions, **nuisance})
+    pool = split_merged(real[real["trial_type"].isin(conditions)])
+    labels = pool["trial_type"].to_numpy()
     perm = rng.permutation(labels)
     while np.array_equal(perm, labels):
         perm = rng.permutation(labels)
-    fake = real.assign(trial_type=perm)
-    real = real.assign(trial_type="real_" + real["trial_type"])
-    return pd.concat([real[real["trial_type"].isin(["real_" + k for k in keep])], fake[fake["trial_type"].isin(keep)]],
+    fake = pool.assign(trial_type=perm)
+    real = real[real["trial_type"].isin([*keep, *nuisance])]
+    return pd.concat([real.assign(trial_type="real_" + real["trial_type"]), fake[fake["trial_type"].isin(keep)]],
                      ignore_index=True)
 
 
@@ -201,36 +223,43 @@ def validate(sub):
                      "detail": f"occipital cortex peak z={peak} ({n} voxels)"})
 
     # 2. Null test
-    rng = np.random.default_rng(0)
+    production = {c: [c] for c in ["sprod", "wprod", "artic", "scomp", "wcomp", "evsem"]}
     null_specs = {"readinglocalizer": ({"sentence": ["sentence"], "nonword": ["nonword"]},
-                                       ["sentence", "nonword"], "sentence - nonword"),
+                                       ["sentence", "nonword"], "sentence - nonword", {}),
                   "almsemanticvisual": ({"language": ["language_match", "language_mismatch"],
                                          "control": ["control_match", "control_mismatch"]},
-                                        ["language"], "language")}
-    for task, (conditions, keep, expr) in null_specs.items():
+                                        ["language"], "language", {}),
+                  "production": (production, list(production), "sprod - wprod", {"instruction": ["instruction"]})}
+    for (task, (conditions, keep, expr, nuisance)), noise_model in (
+            (spec, nm) for spec in null_specs.items() for nm in NULL_NOISE_MODELS):
         if task not in runs:
             continue
         r = runs[task]
         brain = grid(r)[0]
+        check = f"null: {task} ({noise_model})"
         if any(fl.blocks(x.events, conditions)["trial_type"].nunique() < 2 for x in r):
-            rows.append({"check": f"null: {task}", "result": "SKIP",
+            rows.append({"check": check, "result": "SKIP",
                          "detail": "a run has only one block label, so there is nothing to shuffle"})
             continue
-        real = fit(r, [fl.blocks(x.events, {k: v for k, v in conditions.items() if k in keep}) for x in r])
+        rng = np.random.default_rng(0)  # the same shuffles for every noise model
+        modelled = {k: v for k, v in {**conditions, **nuisance}.items() if k in keep or k in nuisance}
+        real = fit(r, [fl.blocks(x.events, modelled) for x in r], noise_model)
         real_frac = float((real.compute_contrast(expr, output_type="z_score").get_fdata()[brain] > fl.Z_THRESHOLD).mean())
         fracs = []
         for _ in range(N_PERMUTATIONS):
             try:
-                z = fit(r, [shuffled(x, conditions, keep, rng) for x in r]).compute_contrast(expr, output_type="z_score")
+                z = fit(r, [shuffled(x, conditions, keep, rng, nuisance) for x in r], noise_model).compute_contrast(
+                    expr, output_type="z_score")
             except ValueError:
                 continue
             fracs.append(float((z.get_fdata()[brain] > fl.Z_THRESHOLD).mean()))
         fracs = np.array(fracs)
-        rows.append({"check": f"null: {task}",
-                     "result": "PASS" if np.median(fracs) < 0.005 else "WARN",
+        ratio = np.median(fracs) / NOMINAL
+        rows.append({"check": check,
+                     "result": "PASS" if ratio <= NULL_PASS_RATIO else "WARN",
                      "detail": f"shuffled labels: median {100 * np.median(fracs):.2f}% of brain voxels z>3.1 "
-                               f"(95th pct {100 * np.percentile(fracs, 95):.2f}%, {len(fracs)} perms; nominal 0.10%); "
-                               f"real labels {100 * real_frac:.2f}%"})
+                               f"= {ratio:.1f}x nominal 0.10% (95th pct {100 * np.percentile(fracs, 95):.2f}%, "
+                               f"{len(fracs)} perms); real labels {100 * real_frac:.2f}%"})
 
     # 3. Timing test
     for task, expr in TIMING_TASKS.items():

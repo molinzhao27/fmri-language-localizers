@@ -130,7 +130,7 @@ def main():
 
     confounds = fl.confounds_for(str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv")[0]
     masker = NiftiMasker(mask_img=str(bold).replace("desc-preproc_bold", "desc-brain_mask"),
-                         smoothing_fwhm=fl.SMOOTHING_FWHM, standardize="psc", high_pass=fl.HIGH_PASS_HZ,
+                         smoothing_fwhm=fl.SMOOTHING_FWHM, standardize="psc", high_pass=fl.high_pass(fl.TASKS[task]),
                          t_r=tr, detrend=False)
     cleaned = masker.inverse_transform(masker.fit_transform(str(bold), confounds=confounds.to_numpy()))
 

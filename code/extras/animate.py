@@ -126,7 +126,7 @@ def timecourse(sub, task, zmap, out, title):
     n = img.shape[3]
     frame_times = (np.arange(n) + slice_ref) * tr
     dm = make_first_level_design_matrix(frame_times, events, hrf_model="spm", drift_model="cosine",
-                                        high_pass=fl.HIGH_PASS_HZ, add_regs=confounds.to_numpy(),
+                                        high_pass=fl.high_pass(fl.TASKS[task]), add_regs=confounds.to_numpy(),
                                         add_reg_names=list(confounds.columns))
     task_cols = list(fl.TASKS[task]["conditions"])
     X = dm.to_numpy()

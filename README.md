@@ -18,9 +18,9 @@ resumes after a failure. Each step can also be run on its own.
 | 1 | `run_mriqc.sh` | MRIQC 24.0.2 image-quality metrics and reports |
 | 2 | `run_fmriprep.sh` | fMRIPrep 25.2.7: FreeSurfer surfaces, motion and distortion correction, slice timing, BOLD to T1w registration; outputs in T1w and MNI152NLin2009cAsym (2 mm) |
 | 3 | `shift_events.py` | analysis-ready events (onsets relative to the first volume; events after the scan dropped) |
-| 4 | `run_firstlevel.sh` → `firstlevel.py` | nilearn GLMs per task in T1w space: block regressors, SPM HRF, 5 mm smoothing, 128 s high-pass, AR(1), 12 motion + 5 aCompCor + FD > 0.9 mm spike regressors; fixed effects across runs |
-| 5 | `run_validate.sh` → `validate.py` | positive controls (button press, sound, written stimuli), label-shuffle null test, onset-timing test |
-| 6 | `run_target.sh` → `target.py` | candidate cortical array sites on left precentral cortex (needs the HCP-MMP1 atlas; optional) |
+| 4 | `run_firstlevel.sh` → `firstlevel.py` | nilearn GLMs per task in T1w space: block regressors, SPM HRF, 5 mm smoothing, cosine high-pass (128 s; 256 s for ProdLoc, whose mirrored block order puts a condition's blocks ~250 s apart), AR(1), 12 motion + 5 aCompCor + FD > 0.9 mm spike regressors; fixed effects across runs. ProdLoc is also fitted without smoothing for step 6. `--check-design` reports how much the high-pass inflates each contrast's standard error |
+| 5 | `run_validate.sh` → `validate.py` | sensory/motor QC (button press, sound, written stimuli), label-shuffle null test (100 shuffles with the real design modelled; AR(1) vs AR(3)), onset-timing test |
+| 6 | `run_target.sh` → `target.py` | candidate cortical array zones on left precentral cortex from unsmoothed ProdLoc maps: footprints must respond vs fixation and are ranked by speech vs visually matched conditions; leave-one-run-out check of whether each site is chosen again (needs the HCP-MMP1 atlas; optional) |
 | 7 | `make_report.py` | one HTML page per participant linking every report and map |
 
 `run_figures.sh` → `surface_figures.py` draws each task's main contrast on every participant's

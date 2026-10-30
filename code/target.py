@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Candidate Utah array sites on the left precentral gyral crown, scored by task fMRI.
+
+1. HCP-MMP1.0 areas are put on the subject's own cortical surface: the fsaverage annotation is
+   copied to each subject vertex through FreeSurfer's spherical registration (folding-based, so
+   less accurate than MSMAll; replace with the subject's MSMAll parcellation when available).
+2. Task z-maps are sampled onto the surface between the white and pial surfaces.
+3. Every pial vertex in a target area is tried as the centre of a 4 x 4 mm array. Its footprint
+   (all vertices within the array's half-diagonal) must lie on the gyral crown and face the same
+   way, so the array can sit flat on cortex exposed by a craniotomy; the centre must face laterally
+   (excludes the medial wall).
+4. Footprints are scored by mean z for each contrast; the best sites per area whose score
+   reaches the map threshold are kept, at least two footprint radii apart across all areas so
+   no two footprints share cortex. Area 4 runs the whole motor strip, so only its ventral part
+   next to 6v / 55b is searched. With several runs per task, per-run footprint means show
+   whether a site holds up.
+
+Outputs in derivatives/targeting/sub-*/: a site table (T1w scanner coordinates of the footprint
+centre on the pial surface), a T1w-space NIfTI with each site's cortical ribbon labelled by its
+rank (for neuronavigation), the atlas on the subject surface, and figures.
+
+Usage: target.py SUBJECT [SUBJECT ...]
+"""
+
+import os
+import sys
+import warnings
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import nibabel as nib
+import numpy as np
+import pandas as pd
+from scipy.spatial import cKDTree
+
+import firstlevel as fl
+
+ATLAS = Path(os.environ.get("ATLAS_DIR") or fl.ROOT / "atlases") / "HCP-MMP1" / "lh.HCP-MMP1.annot"
+FSAVERAGE_SPHERE = "/opt/freesurfer/subjects/fsaverage/surf/lh.sphere.reg"
+OUT = fl.ROOT / "derivatives" / "targeting"
+
+TARGET_AREAS = ["6v", "55b", "4"]
+SHOWN_AREAS = ["6v", "55b", "4", "44", "6d", "3b", "FEF", "PEF"]
+ARRAY_MM = 4.0
+FOOTPRINT_RADIUS = ARRAY_MM / np.sqrt(2)   # half-diagonal: every corner of the array is inside
+MIN_CROWN_FRACTION = 0.9                   # of footprint vertices with sulc < 0 and facing outward
+MIN_AREA_FRACTION = 0.7                    # of footprint vertices inside the site's own area
+MIN_LATERAL_NORMAL = 0.3                  # outward normal must point this much to the left (lateral convexity)
+MIN_SPACING_MM = 2 * FOOTPRINT_RADIUS      # between centres of kept sites, in any area: footprints are disjoint
+SITES_PER_AREA = 3
+MIN_SCORE = fl.Z_THRESHOLD                 # footprint mean z a kept site must reach
+SPEECH_AREAS = ["6v", "55b"]
+MAX_AREA4_DISTANCE_MM = 5.0                # area 4 centres this close to 6v / 55b (face and larynx, not hand or leg)
+
+# Atlas sanity check: each HCP area should land on the FreeSurfer gyrus it belongs to.
+ATLAS_CHECK = {"6v": ([1024], 0.9), "6d": ([1024], 0.9), "3b": ([1022], 0.85), "44": ([1018], 0.9),
+               "55b": ([1024, 1003], 0.9), "4": ([1024, 1017], 0.9)}
+
+# (column name, task, contrast); the score is the mean of the "score" contrasts' footprint z.
+CONTRASTS = [
+    ("articulation", "production", "artic_gt_fix"),
+    ("word_production", "production", "wprod_gt_fix"),
+    ("sentence_production", "production", "sprod_gt_fix"),
+    ("rhyme_language", "almrhymevisual", "language_gt_control"),
+    ("semantic_language", "almsemanticvisual", "language_gt_control"),
+]
+SCORE = ["articulation", "word_production", "sentence_production"]
+
+
+def surf(sub, kind):
+    anat = next(fl.FMRIPREP.glob(f"sub-{sub}/**/anat"))
+    return next(anat.glob(f"sub-{sub}*_hemi-L_{kind}"))
+
+
+def vertex_normals(coords, faces):
+    tri = coords[faces]
+    face_n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    n = np.zeros_like(coords)
+    for k in range(3):
+        np.add.at(n, faces[:, k], face_n)
+    return n / np.linalg.norm(n, axis=1, keepdims=True)
+
+
+def subject_atlas(sub):
+    """HCP-MMP1 label index and area names for every subject vertex."""
+    labels, _, names = nib.freesurfer.read_annot(str(ATLAS))
+    names = [n.decode().removeprefix("L_").removesuffix("_ROI") for n in names]
+    fs_sphere, _ = nib.freesurfer.read_geometry(FSAVERAGE_SPHERE)
+    sub_sphere = nib.load(surf(sub, "space-fsaverage_desc-reg_sphere.surf.gii")).darrays[0].data
+    _, nearest = cKDTree(fs_sphere).query(sub_sphere)
+    return labels[nearest], names
+
+
+def zmap(sub, task, contrast, run=None):
+    tag = f"_run-{run}" if run else ""
+    return fl.OUT / f"sub-{sub}" / f"sub-{sub}_task-{task}_contrast-{contrast}{tag}_stat-z.nii.gz"
+
+
+def run_labels(sub, task, contrast):
+    found = sorted(fl.OUT.glob(f"sub-{sub}/sub-{sub}_task-{task}_contrast-{contrast}_run-*_stat-z.nii.gz"))
+    return [p.name.split("_run-")[1].split("_")[0] for p in found]
+
+
+def find_sites(sub):
+    from nilearn import surface
+
+    pial = nib.load(surf(sub, "pial.surf.gii"))
+    coords, faces = pial.darrays[0].data.astype(float), pial.darrays[1].data
+    white = nib.load(surf(sub, "white.surf.gii")).darrays[0].data.astype(float)
+    sulc = nib.load(surf(sub, "sulc.shape.gii")).darrays[0].data
+    normals = vertex_normals(coords, faces)
+    label, names = subject_atlas(sub)
+    area_of = np.array(names)[label]
+
+    maps, runs = {}, {}
+    for col, task, contrast in CONTRASTS:
+        path = zmap(sub, task, contrast)
+        if not path.exists():
+            continue
+        sample = lambda p: surface.vol_to_surf(str(p), str(surf(sub, "pial.surf.gii")),
+                                               inner_mesh=str(surf(sub, "white.surf.gii")),
+                                               kind="depth", n_samples=6)
+        maps[col] = sample(path)
+        runs[col] = {r: sample(zmap(sub, task, contrast, r)) for r in run_labels(sub, task, contrast)}
+    score_cols = [c for c in SCORE if c in maps]
+    if not score_cols:
+        raise SystemExit(f"sub-{sub}: none of the scoring contrasts ({', '.join(SCORE)}) exist")
+
+    tree = cKDTree(coords)
+    border_tree = {a: cKDTree(coords[area_of != a]) for a in TARGET_AREAS}
+    speech_distance = cKDTree(coords[np.isin(area_of, SPEECH_AREAS)]).query(coords)[0]
+    allowed = {a: np.ones(len(coords), bool) for a in TARGET_AREAS}
+    allowed["4"] = speech_distance <= MAX_AREA4_DISTANCE_MM
+    rows = []
+    for area in TARGET_AREAS:
+        for v in np.flatnonzero((area_of == area) & allowed[area] & (sulc < 0)
+                                & (-normals[:, 0] > MIN_LATERAL_NORMAL)):
+            foot = np.asarray(tree.query_ball_point(coords[v], FOOTPRINT_RADIUS))
+            facing = normals[foot] @ normals[v] > 0.5
+            foot = foot[facing]
+            crown = np.mean(sulc[foot] < 0) * facing.mean()
+            purity = np.mean(area_of[foot] == area)
+            if crown < MIN_CROWN_FRACTION or purity < MIN_AREA_FRACTION:
+                continue
+            row = {"area": area, "vertex": int(v), "crown_fraction": crown, "area_fraction": purity,
+                   "border_mm": float(border_tree[area].query(coords[v])[0])}
+            for col, data in maps.items():
+                row[col] = float(data[foot].mean())
+                if runs[col]:
+                    row[f"{col}_per_run"] = "/".join(f"{d[foot].mean():.1f}" for d in runs[col].values())
+                    row[f"{col}_min_run"] = float(min(d[foot].mean() for d in runs[col].values()))
+            row["score"] = float(np.mean([row[c] for c in score_cols]))
+            rows.append(row)
+    candidates = pd.DataFrame(rows)
+
+    # Best sites first across all areas, so a strong site keeps its place when it crowds a
+    # weaker one just across an area border.
+    kept, per_area = [], dict.fromkeys(TARGET_AREAS, 0)
+    for _, r in candidates[candidates.score >= MIN_SCORE].sort_values("score", ascending=False).iterrows():
+        if per_area[r.area] == SITES_PER_AREA:
+            continue
+        if all(np.linalg.norm(coords[r.vertex] - coords[c.vertex]) >= MIN_SPACING_MM for c in kept):
+            kept.append(r)
+            per_area[r.area] += 1
+    sites = pd.DataFrame(kept, columns=candidates.columns).reset_index(drop=True).astype({"vertex": int})
+    sites.insert(0, "rank", np.arange(1, len(sites) + 1))
+    xyz = coords[sites.vertex.to_numpy()]
+    for k, axis in enumerate("xyz"):
+        sites.insert(3 + k, f"T1w_{axis}", xyz[:, k].round(1))
+    feet = [np.asarray(tree.query_ball_point(coords[v], FOOTPRINT_RADIUS)) for v in sites.vertex]
+    feet = [f[normals[f] @ normals[v] > 0.5] for f, v in zip(feet, sites.vertex)]
+    geometry = dict(coords=coords, faces=faces, white=white, normals=normals, sulc=sulc)
+    return sites, candidates, feet, maps, label, names, geometry
+
+
+def atlas_check(sub, label, names, geometry):
+    """Fraction of each HCP area's vertices that fall in its expected FreeSurfer (Desikan) gyrus."""
+    area_of = np.array(names)[label]
+    mid = (geometry["coords"] + geometry["white"]) / 2
+    dseg = nib.load(fl.anat_file(sub, "desc-aparcaseg_dseg.nii.gz"))
+    ijk = np.rint(fl.apply_affine(np.linalg.inv(dseg.affine), mid)).astype(int)
+    dk = np.asarray(dseg.dataobj)[tuple(ijk.T)]
+    rows = []
+    for area, (expected, needed) in ATLAS_CHECK.items():
+        frac = float(np.isin(dk[area_of == area], expected).mean())
+        rows.append({"area": area, "expected_gyrus_labels": "+".join(map(str, expected)),
+                     "fraction_in_expected": round(frac, 3), "result": "PASS" if frac >= needed else "FAIL"})
+    return pd.DataFrame(rows)
+
+
+def ribbon_mask(sub, feet, geometry, path):
+    t1w = nib.load(fl.anat_file(sub, "desc-preproc_T1w.nii.gz"))
+    inv = np.linalg.inv(t1w.affine)
+    mask = np.zeros(t1w.shape[:3], np.int16)
+    for rank, foot in enumerate(feet, 1):
+        for t in np.linspace(0, 1, 11):
+            pts = geometry["white"][foot] + t * (geometry["coords"][foot] - geometry["white"][foot])
+            ijk = np.rint(fl.apply_affine(inv, pts)).astype(int)
+            ok = np.all((ijk >= 0) & (ijk < mask.shape), axis=1)
+            mask[tuple(ijk[ok].T)] = rank
+    nib.Nifti1Image(mask, t1w.affine, t1w.header).to_filename(path)
+
+
+def atlas_gifti(label, names, path):
+    table = nib.gifti.GiftiLabelTable()
+    cmap = plt.get_cmap("tab20")
+    for i, name in enumerate(names):
+        entry = nib.gifti.GiftiLabel(key=i, red=cmap(i % 20)[0], green=cmap(i % 20)[1], blue=cmap(i % 20)[2],
+                                     alpha=0.0 if i == 0 else 1.0)
+        entry.label = name
+        table.labels.append(entry)
+    img = nib.gifti.GiftiImage(labeltable=table)
+    img.add_gifti_data_array(nib.gifti.GiftiDataArray(label.astype(np.int32), intent="NIFTI_INTENT_LABEL",
+                                                      datatype="NIFTI_TYPE_INT32"))
+    img.to_filename(path)
+
+
+def render_panel(mesh, data, bg, label, shown, colors, site_roi, sites, normals, title):
+    """One lateral view at high resolution, cropped around the candidate sites."""
+    from mpl_toolkits.mplot3d import proj3d
+    from nilearn import plotting
+
+    fig = plt.figure(figsize=(9, 7), facecolor="black")
+    ax = fig.add_axes([0, 0, 1, 1], projection="3d")
+    plotting.plot_surf_stat_map(mesh, data, bg_map=bg, hemi="left", view="lateral", threshold=fl.Z_THRESHOLD,
+                                vmax=10, cmap="cold_hot", colorbar=False, darkness=None, axes=ax, figure=fig,
+                                bg_on_data=True)
+    plotting.plot_surf_contours(mesh, label, levels=shown, colors=colors, axes=ax, figure=fig)
+    plotting.plot_surf_contours(mesh, site_roi, levels=sorted(set(site_roi) - {0}),
+                                colors=["#ffffff"] * (len(set(site_roi)) - 1), axes=ax, figure=fig)
+    coords = mesh[0]
+    tips = coords[sites.vertex] + 5 * normals[sites.vertex]
+    for rank, p in zip(sites["rank"], tips):
+        ax.text(*p, str(rank), color="white", fontsize=9, weight="bold", ha="center", va="center",
+                bbox=dict(boxstyle="circle,pad=0.15", fc="black", ec="white", lw=0.6, alpha=0.8))
+    ax.set_box_aspect(None, zoom=1.35)
+    ax.set_facecolor("black")
+    ax.set_axis_off()
+    dpi = 220
+    fig.canvas.draw()
+    x2, y2, _ = proj3d.proj_transform(*coords[sites.vertex].T, ax.get_proj())
+    px = ax.transData.transform(np.column_stack([x2, y2])) * dpi / fig.dpi
+    fig.set_dpi(dpi)
+    fig.canvas.draw()
+    img = np.asarray(fig.canvas.buffer_rgba())[..., :3]
+    plt.close(fig)
+    h = img.shape[0]
+    margin = 0.09 * img.shape[1]
+    x0, x1 = px[:, 0].min() - margin, px[:, 0].max() + margin
+    y0, y1 = h - px[:, 1].max() - margin, h - px[:, 1].min() + margin
+    side = max(x1 - x0, y1 - y0)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    box = [int(max(cx - side / 2, 0)), int(min(cx + side / 2, img.shape[1])),
+           int(max(cy - side / 2, 0)), int(min(cy + side / 2, h))]
+    return img, box, title
+
+
+def figure(sub, sites, feet, maps, label, names, geometry, path):
+    coords, faces = geometry["coords"], geometry["faces"]
+    curv = nib.load(surf(sub, "curv.shape.gii")).darrays[0].data
+    bg = 0.5 - 0.3 * np.tanh(4 * curv)
+    areas = [a for a in SHOWN_AREAS if a in names]
+    shown = [names.index(a) for a in areas]
+    colors = ["#00e5ff", "#39ff14", "#ffd700", "#ff4dff", "#ff8c00", "#9a9a9a", "#4d79ff", "#b266ff"][:len(shown)]
+    site_roi = np.zeros(len(coords), int)
+    for rank, foot in enumerate(feet, 1):
+        site_roi[foot] = rank
+    panels = [c for c in ["articulation", "sentence_production", "rhyme_language"] if c in maps]
+    renders = [render_panel((coords, faces), maps[c], bg, label, shown, colors, site_roi, sites,
+                            geometry["normals"], c.replace("_", " ")) for c in panels]
+
+    n = len(renders)
+    fig, axes = plt.subplots(1, n + 1, figsize=(5.2 * (n + 1), 5.9), facecolor="black",
+                             gridspec_kw={"width_ratios": [1.15] + [1] * n})
+    overview, box, _ = renders[0]
+    axes[0].imshow(overview)
+    x0, x1, y0, y1 = box
+    axes[0].add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, ec="white", lw=1.2))
+    axes[0].set_title("overview (articulation)", color="white", fontsize=12)
+    for ax, (img, (x0, x1, y0, y1), title) in zip(axes[1:], renders):
+        ax.imshow(img[y0:y1, x0:x1])
+        ax.set_title(title, color="white", fontsize=12)
+    for ax in axes:
+        ax.set_axis_off()
+    fig.subplots_adjust(left=0.01, right=0.99, top=0.88, bottom=0.12, wspace=0.03)
+    fig.text(0.5, 0.065, "outlines = HCP-MMP1 areas; white outlines = candidate 4x4 mm array footprints, numbered "
+             f"by rank; red-yellow = z {fl.Z_THRESHOLD} to 10", color="#cccccc", ha="center", fontsize=10)
+    for i, (a, c) in enumerate(zip(areas, colors)):
+        fig.text(0.5 + 0.04 * (i - (len(areas) - 1) / 2), 0.025, a, color=c, fontsize=12, weight="bold",
+                 ha="center")
+    fig.suptitle(f"sub-{sub}  candidate Utah array sites, left precentral (dry run: folding-based atlas)",
+                 color="white", fontsize=14)
+    fig.savefig(path, dpi=150, facecolor="black")
+    plt.close(fig)
+
+
+def main():
+    warnings.filterwarnings("ignore")
+    for sub in (s.removeprefix("sub-") for s in sys.argv[1:]):
+        out = OUT / f"sub-{sub}"
+        out.mkdir(parents=True, exist_ok=True)
+        sites, candidates, feet, maps, label, names, geometry = find_sites(sub)
+        sites.round(2).to_csv(out / f"sub-{sub}_hemi-L_desc-arraysites.tsv", sep="\t", index=False)
+        candidates.round(2).to_csv(out / f"sub-{sub}_hemi-L_desc-allfootprints.tsv", sep="\t", index=False)
+        check = atlas_check(sub, label, names, geometry)
+        check.to_csv(out / f"sub-{sub}_hemi-L_desc-atlascheck.tsv", sep="\t", index=False)
+        ribbon_mask(sub, feet, geometry, out / f"sub-{sub}_space-T1w_desc-arraysites_dseg.nii.gz")
+        atlas_gifti(label, names, out / f"sub-{sub}_hemi-L_atlas-HCPMMP1_dseg.label.gii")
+        png = out / f"sub-{sub}_hemi-L_desc-arraysites.png"
+        png.unlink(missing_ok=True)
+        if sites.empty:
+            print(f"sub-{sub}: no footprint reaches mean z {MIN_SCORE}; no candidate sites")
+            continue
+        figure(sub, sites, feet, maps, label, names, geometry, png)
+        cols = ["rank", "area", "T1w_x", "T1w_y", "T1w_z", "score"] + [c for c in sites if c.endswith("_per_run")]
+        cols += [c for c, _, _ in CONTRASTS if c in sites and c not in SCORE] + ["border_mm"]
+        print(f"sub-{sub}: {len(candidates)} valid footprints; atlas check "
+              + ", ".join(f"{r.area} {r.result}" for r in check.itertuples()))
+        print(sites[cols].round(2).to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()

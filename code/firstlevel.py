@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Single-subject GLMs for every localizer, in each subject's native (T1w) space.
+
+Inputs: fMRIPrep outputs (derivatives/fmriprep) and onset-shifted events (derivatives/events,
+from shift_events.py). Consecutive trials of one condition are merged into a block regressor.
+Outputs, per subject and task, in derivatives/firstlevel/sub-*/: a z-map per contrast (fixed
+effects across runs), per-run z-maps when there are several runs, slice figures, and a
+summary.tsv with suprathreshold extent, laterality and run-to-run / task-to-task overlap.
+
+Usage: firstlevel.py [--check-design] [SUBJECT ...]
+  --check-design  build design matrices from the raw BOLD lengths and events only (no fMRIPrep
+                  outputs needed) and print condition timing and design rank.
+"""
+
+import argparse
+import json
+import os
+import sys
+import warnings
+from itertools import combinations
+from pathlib import Path
+
+import nibabel as nib
+import numpy as np
+import pandas as pd
+from nibabel.affines import apply_affine
+
+ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parent.parent)
+FMRIPREP = ROOT / "derivatives" / "fmriprep"
+EVENTS = ROOT / "derivatives" / "events"
+OUT = ROOT / "derivatives" / "firstlevel"
+
+SMOOTHING_FWHM = 5.0
+HIGH_PASS_HZ = 1 / 128
+FD_SPIKE_MM = 0.9
+Z_THRESHOLD = 3.1  # voxelwise p < 0.001, one-sided
+
+# Conditions not listed are left unmodelled and form the implicit baseline.
+TASKS = {
+    "readinglocalizer": {
+        "conditions": {"sentence": ["sentence"], "nonword": ["nonword"]},
+        "contrasts": {"sentence_gt_nonword": "sentence - nonword"},
+    },
+    "auditorylocalizer": {
+        "conditions": {"intact": ["intact"], "degraded": ["degraded"]},
+        "contrasts": {"intact_gt_degraded": "intact - degraded"},
+    },
+    "almsemanticvisual": {
+        "conditions": {"language": ["language_match", "language_mismatch"]},
+        "contrasts": {"language_gt_control": "language"},
+    },
+    "almrhymevisual": {
+        "conditions": {"language": ["language_match", "language_mismatch"]},
+        "contrasts": {"language_gt_control": "language"},
+    },
+    "almsentencecompletion": {
+        "conditions": {"task": ["task"]},
+        "contrasts": {"task_gt_control": "task"},
+    },
+    "almwordgeneration": {
+        "conditions": {"task": ["task"]},
+        "contrasts": {"task_gt_control": "task"},
+    },
+    "production": {
+        # The 2 s instruction before each block is logged inside the previous block's last trial;
+        # instruction_screens() splits it out so it gets its own nuisance regressor.
+        "conditions": {c: [c] for c in ["sprod", "wprod", "artic", "scomp", "wcomp", "evsem", "instruction"]},
+        "contrasts": {
+            "sprod_gt_wprod": "sprod - wprod",
+            "wprod_gt_artic": "wprod - artic",
+            "sprod_gt_scomp": "sprod - scomp",
+            "scomp_gt_wcomp": "scomp - wcomp",
+            "sprod_gt_evsem": "sprod - evsem",
+            "sprod_gt_fix": "sprod",
+            "artic_gt_fix": "artic",
+            "wprod_gt_fix": "wprod",
+            "speech_gt_comprehension": "(sprod + wprod + artic) / 3 - (scomp + wcomp) / 2",
+        },
+    },
+}
+
+# Core language contrasts compared with each other for cross-task overlap.
+LANGUAGE_CONTRASTS = [
+    ("readinglocalizer", "sentence_gt_nonword"),
+    ("auditorylocalizer", "intact_gt_degraded"),
+    ("almsemanticvisual", "language_gt_control"),
+    ("almrhymevisual", "language_gt_control"),
+    ("almsentencecompletion", "task_gt_control"),
+    ("almwordgeneration", "task_gt_control"),
+    ("production", "sprod_gt_wprod"),
+]
+
+# FreeSurfer Desikan-Killiany labels (left = 1000 + n, right = 2000 + n).
+LANGUAGE_ROIS = {
+    "IFG": [18, 19, 20],          # pars opercularis, orbitalis, triangularis
+    "MFG": [3, 27],               # caudal and rostral middle frontal
+    "temporal": [1, 15, 30, 33],  # bankssts, middle/superior temporal, temporal pole
+    "SMG": [31],                  # supramarginal
+    "precentral": [24],
+    "insula": [35],
+}
+PRECENTRAL = 24  # its ventral half (below the gyrus's median height) holds the face/larynx motor areas
+
+CONFOUNDS = [f"{p}{a}" for p in ("trans_", "rot_") for a in "xyz"]
+CONFOUNDS += [c + "_derivative1" for c in CONFOUNDS]
+CONFOUNDS += [f"a_comp_cor_{i:02d}" for i in range(5)]
+
+
+def blocks(events, conditions):
+    """Merge consecutive trials of one condition into a block (onset, duration, trial_type)."""
+    label = {raw: cond for cond, raws in conditions.items() for raw in raws}
+    ev = events.assign(cond=events["trial_type"].map(label)).sort_values("onset")
+    ev = ev.assign(end=ev["onset"] + ev["duration"], block=(ev["cond"] != ev["cond"].shift()).cumsum())
+    ev = ev.dropna(subset=["cond"])
+    out = ev.groupby("block").agg(onset=("onset", "first"), end=("end", "last"), trial_type=("cond", "first"))
+    return out.assign(duration=out["end"] - out["onset"])[["onset", "duration", "trial_type"]].reset_index(drop=True)
+
+
+def instruction_screens(events):
+    """Split the instruction screen off the last trial of each block that runs into another block.
+
+    Trials of one task run share one duration; a final trial that is longer holds the next block's
+    instruction, which becomes its own "instruction" event."""
+    ev = events.sort_values("onset").reset_index(drop=True)
+    trial = ev["duration"].mode().iloc[0]
+    extra = ev["duration"] - trial
+    split = (extra > 0.5) & (ev["trial_type"] != ev["trial_type"].shift(-1)) & ev["trial_type"].shift(-1).notna()
+    split &= ~ev["trial_type"].isin(["fix", "fixation"])
+    screens = ev[split].assign(onset=ev["onset"][split] + trial, duration=extra[split], trial_type="instruction")
+    ev.loc[split, "duration"] = trial
+    return pd.concat([ev, screens]).sort_values("onset").reset_index(drop=True)
+
+
+def task_events(bold, conditions):
+    ev = events_for(bold)
+    if "instruction" in conditions:
+        ev = instruction_screens(ev)
+    return blocks(ev, conditions)
+
+
+def confounds_for(tsv):
+    conf = pd.read_csv(tsv, sep="\t")
+    keep = conf[[c for c in CONFOUNDS if c in conf]].fillna(0)
+    outliers = [c for c in conf if c.startswith("non_steady_state_outlier")]
+    fd = conf["framewise_displacement"].fillna(0).to_numpy()
+    covered = conf[outliers].to_numpy().any(axis=1) if outliers else np.zeros(len(fd), bool)
+    spikes = pd.DataFrame({f"fd_spike_{i:03d}": (np.arange(len(fd)) == i).astype(float)
+                           for i in np.flatnonzero((fd > FD_SPIKE_MM) & ~covered)})
+    return pd.concat([keep, conf[outliers], spikes], axis=1), int((fd > FD_SPIKE_MM).sum())
+
+
+def runs_for(sub, task):
+    pattern = f"sub-{sub}/ses-*/func/sub-{sub}_ses-*_task-{task}_run-*_space-T1w_desc-preproc_bold.nii.gz"
+    return sorted(FMRIPREP.glob(pattern))
+
+
+def events_for(bold):
+    name = bold.name.split("_space-")[0] + "_events.tsv"
+    rel = bold.parent.relative_to(FMRIPREP)
+    return pd.read_csv(EVENTS / rel / name, sep="\t")
+
+
+def timing(bold):
+    """(TR, slice_time_ref); fMRIPrep's slice-timing correction aligns every slice to StartTime."""
+    meta = json.loads(bold.with_suffix("").with_suffix(".json").read_text())
+    tr = float(meta["RepetitionTime"])
+    return tr, float(meta.get("StartTime", 0.0)) / tr
+
+
+def anat_file(sub, suffix):
+    hits = [p for p in FMRIPREP.glob(f"sub-{sub}/**/anat/sub-{sub}*{suffix}") if "space-" not in p.name]
+    return hits[0] if hits else None
+
+
+def check_design(subjects):
+    from nilearn.glm.first_level import make_first_level_design_matrix
+
+    raw = ROOT / "rawdata"
+    for sub in subjects:
+        for task, spec in TASKS.items():
+            for bold in sorted(raw.glob(f"sub-{sub}/ses-*/func/*_task-{task}_run-*_bold.nii.gz")):
+                img = nib.load(bold)
+                tr = float(img.header.get_zooms()[3])
+                frame_times = np.arange(img.shape[3]) * tr
+                rel = bold.parent.relative_to(raw)
+                ev = pd.read_csv(EVENTS / rel / bold.name.replace("_bold.nii.gz", "_events.tsv"), sep="\t")
+                if "instruction" in spec["conditions"]:
+                    ev = instruction_screens(ev)
+                ev = blocks(ev, spec["conditions"])
+                dm = make_first_level_design_matrix(frame_times, ev, hrf_model="spm", drift_model="cosine",
+                                                    high_pass=HIGH_PASS_HZ)
+                summary = ev.groupby("trial_type").agg(n=("onset", "size"), mean_s=("duration", "mean"))
+                desc = ", ".join(f"{c} {r.n}x{r.mean_s:.0f}s" for c, r in summary.iterrows())
+                rank = np.linalg.matrix_rank(dm.to_numpy())
+                print(f"{bold.name[:-12]:<55} {desc:<75} rank {rank}/{dm.shape[1]}")
+
+
+def roi_masks(dseg, affine):
+    """(left, right) boolean masks per ROI on the z-map grid, plus all ROIs and ventral precentral."""
+    rois = dict(LANGUAGE_ROIS, all=sum(LANGUAGE_ROIS.values(), []))
+    masks = {name: (np.isin(dseg, [1000 + n for n in labels]), np.isin(dseg, [2000 + n for n in labels]))
+             for name, labels in rois.items()}
+    height = apply_affine(affine, np.indices(dseg.shape).reshape(3, -1).T)[:, 2].reshape(dseg.shape)
+    ventral = []
+    for hemi in (1000, 2000):
+        gyrus = dseg == hemi + PRECENTRAL
+        ventral.append(gyrus & (height < np.median(height[gyrus])))
+    masks["ventral_precentral"] = tuple(ventral)
+    return masks
+
+
+def laterality(zmap, masks, brain):
+    """LI = (L - R) / (L + R) over suprathreshold voxels in each ROI; peaks are within the brain mask."""
+    out = {}
+    for name, (left, right) in masks.items():
+        left, right = left & brain, right & brain
+        nl, nr = int((zmap[left] > Z_THRESHOLD).sum()), int((zmap[right] > Z_THRESHOLD).sum())
+        out[f"LI_{name}"] = round((nl - nr) / (nl + nr), 2) if nl + nr >= 10 else np.nan
+        for side, n, roi in (("L", nl, left), ("R", nr, right)):
+            out[f"nvox_{side}_{name}"] = n
+            out[f"peakz_{side}_{name}"] = round(float(zmap[roi].max()), 2) if roi.any() else np.nan
+    return out
+
+
+def dice(a, b):
+    if a.shape != b.shape:  # tasks acquired at different resolutions
+        return np.nan
+    a, b = a > Z_THRESHOLD, b > Z_THRESHOLD
+    return round(2 * (a & b).sum() / (a.sum() + b.sum()), 2) if a.sum() + b.sum() else np.nan
+
+
+def figure(zmap_img, t1w, path, title):
+    from nilearn import plotting
+
+    display = plotting.plot_stat_map(zmap_img, bg_img=t1w, threshold=Z_THRESHOLD, vmax=10,
+                                     display_mode="z", cut_coords=8, title=title, black_bg=True)
+    display.savefig(path, dpi=110)
+    display.close()
+
+
+def sagittal_slices(dseg_file):
+    """Left-hemisphere sagittal positions (mm) across the precentral gyrus, lateral to medial,
+    plus one near the midline for the supplementary motor area."""
+    img = nib.load(dseg_file)
+    data = np.asarray(img.dataobj)
+    x_of = lambda label: apply_affine(img.affine, np.argwhere(data == label))[:, 0]
+    left, right = x_of(1000 + PRECENTRAL), x_of(2000 + PRECENTRAL)
+    lateral_end = np.percentile(left, 2) if left.mean() < right.mean() else np.percentile(left, 98)
+    medial_end = np.percentile(left, 60) if left.mean() < right.mean() else np.percentile(left, 40)
+    midline = (left.mean() + right.mean()) / 2
+    sma = midline - 5 if left.mean() < right.mean() else midline + 5
+    return [round(float(x), 1) for x in np.linspace(lateral_end, medial_end, 6)] + [round(float(sma), 1)]
+
+
+def sagittal_figure(zmap_img, t1w, precentral_img, cuts, path, title):
+    import matplotlib.pyplot as plt
+    from nilearn import plotting
+
+    fig = plt.figure(figsize=(3.2 * len(cuts), 3.6), facecolor="black")
+    display = plotting.plot_stat_map(zmap_img, bg_img=t1w, threshold=Z_THRESHOLD, vmax=10, figure=fig,
+                                     display_mode="x", cut_coords=cuts, title=title, black_bg=True,
+                                     annotate=True)
+    display.add_contours(precentral_img, levels=[0.5], colors="cyan", linewidths=1.0)
+    display.savefig(path, dpi=130)
+    display.close()
+    plt.close(fig)
+
+
+def fit_subject(sub):
+    from nilearn.glm.first_level import FirstLevelModel
+    from nilearn.image import resample_to_img
+    from nilearn.masking import intersect_masks
+
+    out = OUT / f"sub-{sub}"
+    (out / "figures").mkdir(parents=True, exist_ok=True)
+    t1w = anat_file(sub, "desc-preproc_T1w.nii.gz")
+    dseg_file = anat_file(sub, "desc-aparcaseg_dseg.nii.gz")
+    rows, zmaps, grid_masks = [], {}, {}
+    if dseg_file is not None:
+        from nilearn.image import math_img
+
+        cuts = sagittal_slices(dseg_file)
+        precentral_img = math_img(f"img == {1000 + PRECENTRAL}", img=str(dseg_file))
+
+    for task, spec in TASKS.items():
+        bolds = runs_for(sub, task)
+        if not bolds:
+            continue
+        mask = intersect_masks([str(b).replace("desc-preproc_bold", "desc-brain_mask") for b in bolds],
+                               threshold=1)
+        brain = np.asarray(mask.dataobj) > 0
+        events, confounds, spikes = [], [], []
+        for bold in bolds:
+            events.append(task_events(bold, spec["conditions"]))
+            tsv = Path(str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv")
+            conf, n = confounds_for(tsv)
+            confounds.append(conf)
+            spikes.append(n)
+
+        t_r, slice_ref = timing(bolds[0])
+
+        def model():
+            return FirstLevelModel(t_r=t_r, slice_time_ref=slice_ref, hrf_model="spm",
+                                   drift_model="cosine", high_pass=HIGH_PASS_HZ, mask_img=mask,
+                                   smoothing_fwhm=SMOOTHING_FWHM, noise_model="ar1", minimize_memory=True,
+                                   n_jobs=1)
+
+        glm = model().fit([str(b) for b in bolds], events=events, confounds=confounds)
+        per_run = []
+        if len(bolds) > 1:
+            per_run = [model().fit(str(b), events=e, confounds=c) for b, e, c in zip(bolds, events, confounds)]
+
+        for name, expr in spec["contrasts"].items():
+            z = glm.compute_contrast(expr, output_type="z_score")
+            stem = f"sub-{sub}_task-{task}_contrast-{name}"
+            z.to_filename(out / f"{stem}_stat-z.nii.gz")
+            grid = (z.shape, z.affine.tobytes())
+            if grid not in grid_masks and dseg_file is not None:
+                dseg = np.asarray(resample_to_img(dseg_file, z, interpolation="nearest",
+                                                  force_resample=True, copy_header=True).dataobj)
+                grid_masks[grid] = roi_masks(dseg, z.affine)
+            masks = grid_masks.get(grid)
+            zdata = z.get_fdata()
+            zmaps[(task, name)] = zdata
+            row = {"subject": sub, "task": task, "contrast": name, "runs": len(bolds),
+                   "fd_spikes": sum(spikes), "nvox_z>3.1": int((zdata > Z_THRESHOLD).sum()),
+                   "peak_z": round(float(zdata.max()), 2)}
+            if masks is not None:
+                row.update(laterality(zdata, masks, brain))
+            if per_run:
+                run_maps = [m.compute_contrast(expr, output_type="z_score") for m in per_run]
+                for i, rz in enumerate(run_maps, 1):
+                    rz.to_filename(out / f"{stem}_run-{i:02d}_stat-z.nii.gz")
+                pairs = [dice(a.get_fdata(), b.get_fdata()) for a, b in combinations(run_maps, 2)]
+                row["run_dice"] = round(float(np.nanmean(pairs)), 2) if pairs else np.nan
+            figure(z, str(t1w) if t1w else None, out / "figures" / f"{stem}.png",
+                   f"sub-{sub} {task}: {name}")
+            if dseg_file is not None:
+                sagittal_figure(z, str(t1w) if t1w else None, precentral_img, cuts,
+                                out / "figures" / f"{stem}_view-sagittal.png",
+                                f"sub-{sub} {task}: {name} (left hemisphere; cyan = precentral gyrus)")
+            rows.append(row)
+        print(f"sub-{sub} {task}: {len(bolds)} run(s) done", flush=True)
+
+    summary = pd.DataFrame(rows)
+    overlap = []
+    available = [k for k in LANGUAGE_CONTRASTS if k in zmaps]
+    for a, b in combinations(available, 2):
+        overlap.append({"subject": sub, "map_a": f"{a[0]}:{a[1]}", "map_b": f"{b[0]}:{b[1]}",
+                        "dice": dice(zmaps[a], zmaps[b])})
+    summary.to_csv(out / f"sub-{sub}_summary.tsv", sep="\t", index=False)
+    pd.DataFrame(overlap).to_csv(out / f"sub-{sub}_task-overlap.tsv", sep="\t", index=False)
+    return summary, pd.DataFrame(overlap)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check-design", action="store_true")
+    parser.add_argument("subjects", nargs="*")
+    args = parser.parse_args()
+    subjects = [s.removeprefix("sub-") for s in args.subjects] or sorted(p.name[4:] for p in (ROOT / "rawdata").glob("sub-*") if p.is_dir())
+    warnings.filterwarnings("ignore", category=FutureWarning)
+    warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+    if args.check_design:
+        check_design(subjects)
+        return
+
+    from concurrent.futures import ProcessPoolExecutor
+
+    OUT.mkdir(parents=True, exist_ok=True)
+    with ProcessPoolExecutor(max_workers=len(subjects)) as pool:
+        list(pool.map(fit_subject, subjects))
+    # Group tables cover every subject analysed so far, not only this invocation's.
+    for name, pattern in [("summary.tsv", "sub-*/sub-*_summary.tsv"), ("task_overlap.tsv", "sub-*/sub-*_task-overlap.tsv")]:
+        tables = [pd.read_csv(f, sep="\t") for f in sorted(OUT.glob(pattern)) if f.stat().st_size > 3]
+        if tables:
+            pd.concat(tables).to_csv(OUT / name, sep="\t", index=False)
+    print(f"done: {OUT / 'summary.tsv'}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

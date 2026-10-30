@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Checks that the maps are right, not just plausible-looking.
+
+1. Positive controls - effects whose location is known in advance:
+   - button presses (ALM tasks; press = trial onset + response time) > baseline: hand area of one
+     hemisphere's sensorimotor cortex, plus the opposite cerebellar hemisphere
+   - any sound (auditory localizer, intact + degraded) > fixation: Heschl's gyrus on both sides
+   - any written stimulus (reading localizer, sentence + nonword) > fixation: occipital cortex
+2. Null test - block labels shuffled within each run and modelled alongside the real design, so
+   the shuffled regressors carry no task signal of their own (alternating designs would otherwise
+   leak the real effect into the "null"). The fraction of brain voxels passing z > 3.1 should be
+   near the nominal 0.1%; much more means the statistics are miscalibrated.
+3. Timing test - the main contrast refit with onsets shifted -4.5 to +4.5 s from the scanner
+   trigger. With the canonical HRF the fit peaks 0-2 s early when the trigger marks the first volume.
+
+Usage: validate.py [SUBJECT ...]     writes derivatives/validation/
+"""
+
+import json
+import sys
+import warnings
+from concurrent.futures import ProcessPoolExecutor
+
+import nibabel as nib
+import numpy as np
+import pandas as pd
+
+import firstlevel as fl
+
+OUT = fl.ROOT / "derivatives" / "validation"
+N_PERMUTATIONS = 20
+SHIFTS = [-4.52, -3.39, -2.26, -1.13, 0.0, 1.13, 2.26, 3.39, 4.52]
+TIMING_TASKS = {"readinglocalizer": "sentence - nonword", "almsemanticvisual": "language",
+                "almrhymevisual": "language", "almsentencecompletion": "task"}
+OCCIPITAL = [5, 11, 13, 21]      # cuneus, lateral occipital, lingual, pericalcarine
+SENSORIMOTOR = [22, 24]          # postcentral, precentral (dorsal half = hand area)
+HESCHL = [34]                    # transverse temporal
+CEREBELLUM = {"L": 8, "R": 47}   # aseg cerebellar cortex
+
+
+class Run:
+    def __init__(self, bold):
+        from nilearn.image import smooth_img
+
+        self.bold = bold
+        self.img = smooth_img(str(bold), fl.SMOOTHING_FWHM)
+        self.n = self.img.shape[3]
+        self.tr, self.slice_ref = fl.timing(bold)
+        self.mask = str(bold).replace("desc-preproc_bold", "desc-brain_mask")
+        self.confounds = fl.confounds_for(str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv")[0]
+        rel = bold.parent.relative_to(fl.FMRIPREP)
+        name = bold.name.split("_space-")[0] + "_events.tsv"
+        self.raw_events = pd.read_csv(fl.ROOT / "rawdata" / rel / name, sep="\t")   # trigger-relative
+        self.events = pd.read_csv(fl.EVENTS / rel / name, sep="\t")                 # pipeline onsets (shift_events.py)
+
+    def shifted(self, seconds):
+        ev = self.raw_events.assign(onset=self.raw_events["onset"] + seconds)
+        return ev[ev["onset"] < self.n * self.tr]
+
+
+def fit(runs, events):
+    from nilearn.glm.first_level import FirstLevelModel
+    from nilearn.masking import intersect_masks
+
+    mask = intersect_masks([r.mask for r in runs], threshold=1)
+    model = FirstLevelModel(t_r=runs[0].tr, slice_time_ref=runs[0].slice_ref, hrf_model="spm", drift_model="cosine", high_pass=fl.HIGH_PASS_HZ,
+                            mask_img=mask, smoothing_fwhm=None, noise_model="ar1",
+                            minimize_memory=True)
+    return model.fit([r.img for r in runs], events=events, confounds=[r.confounds for r in runs])
+
+
+def roi(dseg, labels):
+    return np.isin(dseg, labels)
+
+
+def dorsal(dseg, affine, labels):
+    height = fl.apply_affine(affine, np.indices(dseg.shape).reshape(3, -1).T)[:, 2].reshape(dseg.shape)
+    out = np.zeros(dseg.shape, bool)
+    for label in labels:
+        gyrus = dseg == label
+        if gyrus.any():
+            out |= gyrus & (height >= np.median(height[gyrus]))
+    return out
+
+
+def count(z, mask):
+    return int((z[mask] > fl.Z_THRESHOLD).sum()), round(float(z[mask].max()), 2) if mask.any() else np.nan
+
+
+def press_events(run):
+    ev = fl.blocks(run.events, {"language": ["language_match", "language_mismatch"]})
+    resp = pd.to_numeric(run.events["response"].astype(str).str.rstrip("!"), errors="coerce")  # KbName "1!" = 1
+    rt = pd.to_numeric(run.events["rt"], errors="coerce")
+    hit = (resp == 1) & rt.notna()
+    press = pd.DataFrame({"onset": run.events["onset"][hit] + rt[hit], "duration": 0.0, "trial_type": "press"})
+    return pd.concat([ev, press], ignore_index=True)
+
+
+def shuffled(run, conditions, keep, rng):
+    """Block labels permuted across this run's task blocks; the `keep` conditions are modelled
+    twice, with their real labels (as real_<condition>) and with the shuffled ones."""
+    real = fl.blocks(run.events, conditions)
+    labels = real["trial_type"].to_numpy()
+    perm = rng.permutation(labels)
+    while np.array_equal(perm, labels):
+        perm = rng.permutation(labels)
+    fake = real.assign(trial_type=perm)
+    real = real.assign(trial_type="real_" + real["trial_type"])
+    return pd.concat([real[real["trial_type"].isin(["real_" + k for k in keep])], fake[fake["trial_type"].isin(keep)]],
+                     ignore_index=True)
+
+
+def validate(sub):
+    from nilearn import plotting
+    from nilearn.image import resample_to_img
+    from nilearn.plotting import find_xyz_cut_coords
+
+    warnings.filterwarnings("ignore")
+    out = OUT / f"sub-{sub}"
+    out.mkdir(parents=True, exist_ok=True)
+    runs = {task: [Run(b) for b in fl.runs_for(sub, task)] for task in fl.TASKS}
+    runs = {t: r for t, r in runs.items() if r}
+    any_run = next(iter(runs.values()))[0]
+    ref = nib.load(any_run.mask)
+    dseg_file = fl.anat_file(sub, "desc-aparcaseg_dseg.nii.gz")   # absent after fMRIPrep --fs-no-reconall
+    dseg = None if dseg_file is None else np.asarray(resample_to_img(
+        dseg_file, ref, interpolation="nearest", force_resample=True, copy_header=True).dataobj)
+    brain = np.asarray(ref.dataobj) > 0
+    t1w = str(fl.anat_file(sub, "desc-preproc_T1w.nii.gz"))
+    rows = []
+
+    def figure(z, name, title):
+        display = plotting.plot_stat_map(z, bg_img=t1w, threshold=fl.Z_THRESHOLD, vmax=12, title=title,
+                                         display_mode="ortho", cut_coords=find_xyz_cut_coords(z),
+                                         black_bg=True)
+        display.savefig(out / f"sub-{sub}_check-{name}.png", dpi=110)
+        display.close()
+
+    # 1. Positive controls
+    alm = runs.get("almsemanticvisual", []) + runs.get("almrhymevisual", [])
+    alm_events = [press_events(r) for r in alm]
+    if dseg is None:
+        rows.append({"check": "positive controls", "result": "SKIP",
+                     "detail": "no FreeSurfer segmentation (fMRIPrep --fast), so no anatomical ROIs"})
+        alm = []
+    elif alm and not any((e["trial_type"] == "press").any() for e in alm_events):
+        rows.append({"check": "positive: button press", "result": "FAIL",
+                     "detail": "no button presses recorded in the ALM runs (check the response box)"})
+        alm = []
+    if alm:
+        z = fit(alm, alm_events).compute_contrast("press", output_type="z_score")
+        figure(z, "buttonpress", f"sub-{sub} button press > baseline")
+        zd = z.get_fdata()
+        hand = {h: count(zd, dorsal(dseg, ref.affine, [off + n for n in SENSORIMOTOR]))
+                for h, off in (("L", 1000), ("R", 2000))}
+        cereb = {h: count(zd, dseg == label) for h, label in CEREBELLUM.items()}
+        side = "L" if hand["L"][0] > hand["R"][0] else "R"
+        other = "R" if side == "L" else "L"
+        crossed = cereb[other][0] > cereb[side][0]
+        rows.append({"check": "positive: button press", "result": "PASS" if hand[side][0] >= 20 and crossed else "FAIL",
+                     "detail": f"hand area z>3.1 voxels L={hand['L'][0]} R={hand['R'][0]} (peak {hand[side][1]}); "
+                               f"cerebellum L={cereb['L'][0]} R={cereb['R'][0]}; "
+                               f"{'crossed' if crossed else 'NOT crossed'} -> {'right' if side == 'L' else 'left'} hand"})
+    # Conditions keep their own regressors, so their difference stays out of the residuals.
+    if "auditorylocalizer" in runs and dseg is not None:
+        r = runs["auditorylocalizer"]
+        z = fit(r, [fl.blocks(x.events, {"intact": ["intact"], "degraded": ["degraded"]}) for x in r]).compute_contrast(
+            "(intact + degraded) / 2", output_type="z_score")
+        figure(z, "sound", f"sub-{sub} any sound > fixation")
+        zd = z.get_fdata()
+        hl, hr = count(zd, roi(dseg, [1000 + n for n in HESCHL])), count(zd, roi(dseg, [2000 + n for n in HESCHL]))
+        rows.append({"check": "positive: sound", "result": "PASS" if hl[1] > 4 and hr[1] > 4 else "FAIL",
+                     "detail": f"Heschl's gyrus peak z L={hl[1]} R={hr[1]} (voxels {hl[0]}/{hr[0]})"})
+    if "readinglocalizer" in runs and dseg is not None:
+        r = runs["readinglocalizer"]
+        z = fit(r, [fl.blocks(x.events, {"sentence": ["sentence"], "nonword": ["nonword"]}) for x in r]).compute_contrast(
+            "(sentence + nonword) / 2", output_type="z_score")
+        figure(z, "visual", f"sub-{sub} written stimuli > fixation")
+        n, peak = count(z.get_fdata(), roi(dseg, [h + n for h in (1000, 2000) for n in OCCIPITAL]))
+        rows.append({"check": "positive: visual", "result": "PASS" if peak > 5 else "FAIL",
+                     "detail": f"occipital cortex peak z={peak} ({n} voxels)"})
+
+    # 2. Null test
+    rng = np.random.default_rng(0)
+    null_specs = {"readinglocalizer": ({"sentence": ["sentence"], "nonword": ["nonword"]},
+                                       ["sentence", "nonword"], "sentence - nonword"),
+                  "almsemanticvisual": ({"language": ["language_match", "language_mismatch"],
+                                         "control": ["control_match", "control_mismatch"]},
+                                        ["language"], "language")}
+    for task, (conditions, keep, expr) in null_specs.items():
+        if task not in runs:
+            continue
+        r = runs[task]
+        real = fit(r, [fl.blocks(x.events, {k: v for k, v in conditions.items() if k in keep}) for x in r])
+        real_frac = float((real.compute_contrast(expr, output_type="z_score").get_fdata()[brain] > fl.Z_THRESHOLD).mean())
+        fracs = []
+        for _ in range(N_PERMUTATIONS):
+            try:
+                z = fit(r, [shuffled(x, conditions, keep, rng) for x in r]).compute_contrast(expr, output_type="z_score")
+            except ValueError:
+                continue
+            fracs.append(float((z.get_fdata()[brain] > fl.Z_THRESHOLD).mean()))
+        fracs = np.array(fracs)
+        rows.append({"check": f"null: {task}",
+                     "result": "PASS" if np.median(fracs) < 0.005 else "WARN",
+                     "detail": f"shuffled labels: median {100 * np.median(fracs):.2f}% of brain voxels z>3.1 "
+                               f"(95th pct {100 * np.percentile(fracs, 95):.2f}%, {len(fracs)} perms; nominal 0.10%); "
+                               f"real labels {100 * real_frac:.2f}%"})
+
+    # 3. Timing test
+    for task, expr in TIMING_TASKS.items():
+        if task not in runs:
+            continue
+        r = runs[task]
+        conds = fl.TASKS[task]["conditions"]
+        scores = []
+        for s in SHIFTS:
+            z = fit(r, [fl.blocks(x.shifted(s), conds) for x in r]).compute_contrast(expr, output_type="z_score")
+            zd = np.sort(z.get_fdata()[brain])[-500:]
+            scores.append(round(float(zd.mean()), 2))
+        best = SHIFTS[int(np.argmax(scores))]
+        rows.append({"check": f"timing: {task}", "result": f"best shift {best:.2f} s",
+                     "detail": "mean z of top 500 voxels by onset shift " +
+                               ", ".join(f"{s:.2f}s={v}" for s, v in zip(SHIFTS, scores))})
+
+    df = pd.DataFrame(rows).assign(subject=sub)[["subject", "check", "result", "detail"]]
+    df.to_csv(out / f"sub-{sub}_validation.tsv", sep="\t", index=False)
+    for _, row in df.iterrows():
+        print(f"sub-{sub}  {row['check']:<34} {row['result']:<16} {row['detail']}", flush=True)
+    return df
+
+
+def main():
+    subjects = [s.removeprefix("sub-") for s in sys.argv[1:]] or sorted(p.name[4:] for p in (fl.ROOT / "rawdata").glob("sub-*") if p.is_dir())
+    OUT.mkdir(parents=True, exist_ok=True)
+    with ProcessPoolExecutor(max_workers=len(subjects)) as pool:
+        list(pool.map(validate, subjects))
+    tables = [pd.read_csv(f, sep="\t") for f in sorted(OUT.glob("sub-*/sub-*_validation.tsv"))]
+    pd.concat(tables).to_csv(OUT / "validation.tsv", sep="\t", index=False)
+
+
+if __name__ == "__main__":
+    main()

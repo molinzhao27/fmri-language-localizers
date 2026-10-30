@@ -1,0 +1,11 @@
+# Everything is excluded except the pipeline code and the shared docs.
+/*
+!/README.md
+!/.gitignore
+!/code/
+!/docs/
+__pycache__/
+*.pyc
+.DS_Store
+*.nii
+*.nii.gz

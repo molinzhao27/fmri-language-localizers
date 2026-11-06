@@ -93,23 +93,25 @@ def main(sub):
                              + table(list(csv.DictReader(f, delimiter="\t")), ["map_a", "map_b", "dice"]))
         surface = DERIV / "surface" / f"sub-{sub}"
         panels = [(r, surface / f"sub-{sub}_task-{r['task']}_contrast-{r['contrast']}{suffix}_surface.png")
-                  for r in rows for suffix in ("", "_desc-unsmoothed")]
-        panels = [(r, png) for r, png in panels if png.exists()]
-        if panels:
+                  for r in rows for suffix in ("", "_desc-surfsmooth", "_desc-unsmoothed")]
+        if any(png.exists() for _, png in panels):
             parts.append("<h2>Maps on the cortical surface</h2><p>Each task's main contrast on this subject's own "
                          "pial surface (FreeSurfer, native T1w space, full resolution; not inflated or "
                          "normalized). z-values are averaged over 6 depths between the white and pial surfaces "
-                         "and shown where |z| &gt; 3.1, uncorrected. Left: 5 mm smoothed; right: unsmoothed. "
+                         "and shown where |z| &gt; 3.1, uncorrected. Left: smoothed 5 mm in the volume; middle: fit on the "
+                         "surface and smoothed 5 mm along the cortex, which doesn't blur across the two sides of a "
+                         "sulcus; right: unsmoothed. "
                          "<b>Hatched</b> cortex has no data or weak BOLD signal (signal loss near the sinuses and "
                          "skull base, mostly ventral temporal and orbitofrontal): no color there does not mean "
                          "no activation. "
                          "The 3D model at the end shows the same maps and can be turned and zoomed.</p>")
             for r in rows:
-                pngs = [png for q, png in panels if q is r]
-                if not pngs:
+                pngs = [png for q, png in panels if q is r]  # fixed columns: volume, surface, unsmoothed
+                if not any(png.exists() for png in pngs):
                     continue
                 parts.append(f"<h3>{html.escape(r['task'])}: {html.escape(r['contrast'])}</h3><div class='pair'>"
-                             + "".join(f"<a href='{rel(png)}'><img src='{rel(png)}'></a>" for png in pngs)
+                             + "".join(f"<a href='{rel(png)}'><img src='{rel(png)}'></a>" if png.exists() else "<div></div>"
+                                       for png in pngs)
                              + "</div>")
         else:  # no FreeSurfer surfaces (fMRIPrep --fast): fall back to slices
             parts.append("<h2>Maps</h2>")
@@ -139,7 +141,7 @@ def main(sub):
 
     style = ("body{font-family:sans-serif;margin:2em;max-width:1600px} img{width:100%;margin:4px 0} "
              "table{border-collapse:collapse;font-size:13px} td,th{border:1px solid #ccc;padding:3px 6px} "
-             ".pair{display:grid;grid-template-columns:1fr 1fr;gap:8px} "
+             ".pair{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px} "
              "iframe{width:100%;height:85vh;border:1px solid #ccc}")
     out.write_text(f"<!doctype html><meta charset='utf-8'><title>sub-{sub}</title><style>{style}</style>"
                    + "\n".join(parts))

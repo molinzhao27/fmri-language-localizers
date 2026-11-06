@@ -31,7 +31,7 @@ for sub in "$@"; do
         "$FMRIPREP_SIF" "$BIDS" "$DERIV/fmriprep" participant \
         --participant-label "$sub" \
         --fs-license-file /opt/freesurfer/license.txt \
-        --output-spaces T1w MNI152NLin2009cAsym:res-2 \
+        --output-spaces T1w MNI152NLin2009cAsym:res-2 fsnative \
         --use-syn-sdc warn \
         --nprocs "$threads" --omp-nthreads "$omp" --mem-mb "$mem" \
         -w "$WORK/fmriprep" --notrack --stop-on-first-crash \

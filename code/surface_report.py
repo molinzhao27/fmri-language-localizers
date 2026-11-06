@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Each subject's main localizer maps on their own pial surface: report panels and a 3D viewer.
 
-The fixed-effects z-maps from firstlevel.py, 5 mm smoothed and unsmoothed, are sampled between the
+The fixed-effects z-maps from firstlevel.py, 5 mm smoothed in the volume and unsmoothed, are sampled between the
 subject's white and pial surfaces (6 depths) and drawn on the pial surface. The surfaces are the
 subject's own FreeSurfer reconstruction from fMRIPrep, in native T1w space, at full resolution: not
 inflated, smoothed, decimated or normalized to a template.
 
 Outputs in derivatives/surface/sub-<label>/:
-  <stem>_surface.png, <stem>_desc-unsmoothed_surface.png
+  <stem>_surface.png, <stem>_desc-surfsmooth_surface.png, <stem>_desc-unsmoothed_surface.png
+      (the surfsmooth maps come from surface_glm.py: fit on the surface, smoothed along the cortex)
       six views (both lateral, both medial, top, bottom; anterior left in the last two),
       |z| > 3.1 (uncorrected); hatched where there is no data (outside the GLM mask) or the BOLD
       signal is weak (mean reference image below 40% of the subject's median cortical signal,
@@ -40,11 +41,14 @@ import numpy as np
 
 import firstlevel as fl
 import surface_figures as sf
+import surface_glm
 
 OUT = fl.ROOT / "derivatives" / "surface"
 VENDOR = Path(__file__).resolve().parent / "vendor"
 VMAX = sf.VMAX
-VERSIONS = [("smoothed", "", "5 mm smoothed"), ("unsmoothed", "_desc-unsmoothed", "unsmoothed")]
+# (key, file suffix, label). "surface" is fit on the surface (surface_glm.py), smoothed along the cortex.
+VERSIONS = [("smoothed", "", "5 mm smoothed in the volume"), ("surface", "_desc-surfsmooth", "5 mm smoothed on the surface"),
+            ("unsmoothed", "_desc-unsmoothed", "unsmoothed")]
 WEAK_SIGNAL = 0.4  # fraction of the subject's median cortical BOLD signal
 HATCH_MM = 4.0  # period of the stripes that mark no-data / weak-signal cortex
 NO_DATA = -32768  # int16 code for no-data vertices in the viewer
@@ -330,7 +334,8 @@ def maps_for(sub):
     found = []
     for task, contrast, title in sf.MAPS:
         stem = fl.OUT / f"sub-{sub}" / f"sub-{sub}_task-{task}_contrast-{contrast}"
-        paths = {v: Path(f"{stem}{suffix}_stat-z.nii.gz") for v, suffix, _ in VERSIONS}
+        paths = {v: Path(f"{stem}{suffix}_stat-z.nii.gz") for v, suffix, _ in VERSIONS if v != "surface"}
+        paths["surface"] = Path(f"{stem}_hemi-L_{surface_glm.SUFFIX}")
         paths = {v: p for v, p in paths.items() if p.exists()}
         if paths:
             found.append((task, contrast, title, paths))
@@ -394,6 +399,12 @@ def subject(sub):
     sampled, no_data = {}, {}
     for task, contrast, _, paths in maps:
         for v, p in paths.items():
+            if v == "surface":  # already on the surface: one GIFTI per hemisphere, NaN = no data
+                z = {h: nib.load(str(p).replace("_hemi-L_", f"_hemi-{h}_")).darrays[0].data.astype(np.float64)
+                     for h in "LR"}
+                no_data[task, contrast, v] = {h: np.isnan(z[h]) for h in "LR"}
+                sampled[task, contrast, v] = {h: np.nan_to_num(z[h]) for h in "LR"}
+                continue
             sampled[task, contrast, v] = {h: np.asarray(sf.sample(sub, p, h), dtype=np.float64) for h in "LR"}
             img = nib.load(p)
             inside = nib.Nifti1Image((np.asarray(img.dataobj) != 0).astype(np.float32), img.affine)
@@ -480,7 +491,8 @@ select{font-size:14px;padding:4px}
 <label class="block" for="map">Map</label>
 <select id="map"></select>
 <div class="row" style="margin-top:8px">
-<label><input type="radio" name="version" value="smoothed" checked> 5 mm smoothed</label>
+<label><input type="radio" name="version" value="smoothed" checked> 5 mm, volume</label>
+<label><input type="radio" name="version" value="surface"> 5 mm, surface</label>
 <label><input type="radio" name="version" value="unsmoothed"> unsmoothed</label>
 </div>
 <label class="block" for="thr">Threshold: |z| &gt; <span id="thrv"></span></label>
@@ -500,7 +512,7 @@ select{font-size:14px;padding:4px}
 <button data-view="front">Front</button><button data-view="back">Back</button>
 </div>
 <div id="readout">Drag to spin, scroll to zoom, right-drag to pan. Click the brain to read the z-value there.</div>
-<p class="note">z-values are averaged over 6 depths between the white and pial surfaces and drawn on the pial surface, the subject's own FreeSurfer reconstruction at full resolution. Thresholds are uncorrected; shuffled-label tests found more false positives than z &gt; 3.1 implies. Hatched cortex has no data (outside the analysis mask) or weak BOLD signal (below 40% of this subject's median), mostly from signal loss near the sinuses and skull base: no color there does not mean no activation.</p>
+<p class="note">z-values are averaged over 6 depths between the white and pial surfaces and drawn on the pial surface, the subject's own FreeSurfer reconstruction at full resolution. “5 mm, volume” is smoothed in 3D before the fit; “5 mm, surface” is fit on the surface and smoothed along the cortex, so it doesn’t blur across the two sides of a sulcus. Thresholds are uncorrected; shuffled-label tests found more false positives than z &gt; 3.1 implies. Hatched cortex has no data (outside the analysis mask) or weak BOLD signal (below 40% of this subject's median), mostly from signal loss near the sinuses and skull base: no color there does not mean no activation.</p>
 </div>
 <div id="view"><div id="loading">Loading surfaces…</div></div>
 </div>
@@ -694,9 +706,10 @@ function start(buffer) {
     const p = hemis[h].verts;
     const lines = [`<b>${h === "L" ? "Left" : "Right"} hemisphere</b>, vertex ${i}`,
       `T1w (mm): <b>${p[3*i].toFixed(1)}, ${p[3*i+1].toFixed(1)}, ${p[3*i+2].toFixed(1)}</b>`];
-    for (const v of ["smoothed", "unsmoothed"]) {
+    const names = {smoothed: "5 mm smoothed in the volume", surface: "5 mm smoothed on the surface", unsmoothed: "unsmoothed"};
+    for (const v of ["smoothed", "surface", "unsmoothed"]) {
       const z = zvalues(v, h);
-      if (z) lines.push(`${v === "smoothed" ? "5 mm smoothed" : "unsmoothed"}: ` +
+      if (z) lines.push(`${names[v]}: ` +
         (z[i] === META.noData ? "<b>no data</b> (outside the analysis mask)" : `z = <b>${(z[i] / 100).toFixed(2)}</b>`));
     }
     if (META.myelin) {

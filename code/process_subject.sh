@@ -49,8 +49,10 @@ step "2/7 preprocessing (fMRIPrep)"
 step "3/7 events (trigger offset, trimming)"
 python3 "$here/shift_events.py" --subject "$sub"
 
-step "4/7 task GLMs"
+step "4/7 task GLMs (volume, then on the cortical surface)"
 "$here/run_firstlevel.sh" "$sub"
+# Needs fMRIPrep's fsnative output (not with --fast); the report shows two map versions without it.
+"$here/run_surface_glm.sh" "$sub" || echo "surface GLM skipped or failed; continuing"
 
 step "5/7 sanity checks (positive controls, null, timing)"
 "$here/run_validate.sh" "$sub"

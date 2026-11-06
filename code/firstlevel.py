@@ -4,8 +4,9 @@
 Inputs: fMRIPrep outputs (derivatives/fmriprep) and onset-shifted events (derivatives/events,
 from shift_events.py). Consecutive trials of one condition are merged into a block regressor.
 Outputs, per subject and task, in derivatives/firstlevel/sub-*/: a z-map per contrast (fixed
-effects across runs), per-run z-maps when there are several runs, slice figures, and a
-summary.tsv with suprathreshold extent, laterality and run-to-run / task-to-task overlap.
+effects across runs), per-run z-maps when there are several runs, the same maps fitted without
+smoothing (desc-unsmoothed), slice figures, and a summary.tsv with suprathreshold extent,
+laterality and run-to-run / task-to-task overlap.
 
 Usage: firstlevel.py [--check-design] [SUBJECT ...]
   --check-design  build design matrices from the raw BOLD lengths and events only (no fMRIPrep
@@ -70,8 +71,6 @@ TASKS = {
         # The block order is mirrored, so a condition's two blocks in a run can be ~250 s apart: at a
         # 128 s cutoff the drift terms absorb most of their signal (check with --check-design).
         "high_pass_s": 256,
-        # Maps without volumetric smoothing, for array-site scoring on the cortical surface.
-        "unsmoothed": True,
         "contrasts": {
             "sprod_gt_wprod": "sprod - wprod",
             "wprod_gt_artic": "wprod - artic",
@@ -365,7 +364,7 @@ def fit_subject(sub):
             return joint, runs
 
         glm, per_run = fit()
-        unsmoothed = fit(None) if spec.get("unsmoothed") else None
+        unsmoothed = fit(None)  # for the surface maps and array-site scoring
 
         for name, expr in spec["contrasts"].items():
             z = glm.compute_contrast(expr, output_type="z_score")
@@ -373,13 +372,12 @@ def fit_subject(sub):
             for old in out.glob(f"{stem}_run-*_stat-z.nii.gz"):  # from an earlier analysis with other runs
                 old.unlink()
             z.to_filename(out / f"{stem}_stat-z.nii.gz")
-            if unsmoothed:
-                joint, runs = unsmoothed
-                joint.compute_contrast(expr, output_type="z_score").to_filename(
-                    out / f"{stem}_desc-unsmoothed_stat-z.nii.gz")
-                for i, (bold, m) in enumerate(zip(bolds, runs), 1):
-                    m.compute_contrast(expr, output_type="z_score").to_filename(
-                        out / f"{stem}_run-{run_label(bold, i)}_desc-unsmoothed_stat-z.nii.gz")
+            joint, runs = unsmoothed
+            joint.compute_contrast(expr, output_type="z_score").to_filename(
+                out / f"{stem}_desc-unsmoothed_stat-z.nii.gz")
+            for i, (bold, m) in enumerate(zip(bolds, runs), 1):
+                m.compute_contrast(expr, output_type="z_score").to_filename(
+                    out / f"{stem}_run-{run_label(bold, i)}_desc-unsmoothed_stat-z.nii.gz")
             grid = (z.shape, z.affine.tobytes())
             if grid not in grid_masks and dseg_file is not None:
                 dseg = np.asarray(resample_to_img(dseg_file, z, interpolation="nearest",

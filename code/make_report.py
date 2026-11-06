@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One HTML page per subject linking every quality report and showing every activation map.
+"""One HTML page per subject linking every quality report and showing the activation maps.
 
 Writes derivatives/reports/sub-<label>.html. Links are relative, so the whole derivatives/ folder
 can be copied elsewhere and opened in a browser.
@@ -129,17 +129,43 @@ def main(sub):
             with overlap.open() as f:
                 parts.append("<p>Cross-task overlap (Dice at z &gt; 3.1):</p>"
                              + table(list(csv.DictReader(f, delimiter="\t")), ["map_a", "map_b", "dice"]))
-        parts.append("<h2>Maps</h2>")
-        for r in rows:
-            stem = f"sub-{sub}_task-{r['task']}_contrast-{r['contrast']}"
-            parts.append(f"<h3>{html.escape(r['task'])}: {html.escape(r['contrast'])}</h3>")
-            for suffix in ("", "_view-sagittal"):
-                png = first / "figures" / f"{stem}{suffix}.png"
-                if png.exists():
-                    parts.append(f"<a href='{rel(png)}'><img src='{rel(png)}'></a>")
+        surface = DERIV / "surface" / f"sub-{sub}"
+        panels = [(r, surface / f"sub-{sub}_task-{r['task']}_contrast-{r['contrast']}{suffix}_surface.png")
+                  for r in rows for suffix in ("", "_desc-unsmoothed")]
+        panels = [(r, png) for r, png in panels if png.exists()]
+        if panels:
+            parts.append("<h2>Maps on the cortical surface</h2><p>Each task's main contrast on this subject's own "
+                         "pial surface (FreeSurfer, native T1w space, full resolution; not inflated or "
+                         "normalized). z-values are averaged over 6 depths between the white and pial surfaces "
+                         "and shown where |z| &gt; 3.1, uncorrected. Left: 5 mm smoothed; right: unsmoothed. "
+                         "The 3D model at the end shows the same maps and can be turned and zoomed.</p>")
+            for r in rows:
+                pngs = [png for q, png in panels if q is r]
+                if not pngs:
+                    continue
+                parts.append(f"<h3>{html.escape(r['task'])}: {html.escape(r['contrast'])}</h3><div class='pair'>"
+                             + "".join(f"<a href='{rel(png)}'><img src='{rel(png)}'></a>" for png in pngs)
+                             + "</div>")
+        else:  # no FreeSurfer surfaces (fMRIPrep --fast): fall back to slices
+            parts.append("<h2>Maps</h2>")
+            for r in rows:
+                stem = f"sub-{sub}_task-{r['task']}_contrast-{r['contrast']}"
+                parts.append(f"<h3>{html.escape(r['task'])}: {html.escape(r['contrast'])}</h3>")
+                for suffix in ("", "_view-sagittal"):
+                    png = first / "figures" / f"{stem}{suffix}.png"
+                    if png.exists():
+                        parts.append(f"<a href='{rel(png)}'><img src='{rel(png)}'></a>")
+
+    viewer = DERIV / "surface" / f"sub-{sub}" / f"sub-{sub}_desc-3d_viewer.html"
+    if viewer.exists():
+        parts.append(f"<h2>3D model</h2><p>Drag to turn, scroll to zoom, click a point for its z-values and T1w "
+                     f"coordinates. <a href='{rel(viewer)}'>Open full window</a>.</p>"
+                     f"<iframe src='{rel(viewer)}' loading='lazy' title='3D model'></iframe>")
 
     style = ("body{font-family:sans-serif;margin:2em;max-width:1600px} img{width:100%;margin:4px 0} "
-             "table{border-collapse:collapse;font-size:13px} td,th{border:1px solid #ccc;padding:3px 6px}")
+             "table{border-collapse:collapse;font-size:13px} td,th{border:1px solid #ccc;padding:3px 6px} "
+             ".pair{display:grid;grid-template-columns:1fr 1fr;gap:8px} "
+             "iframe{width:100%;height:85vh;border:1px solid #ccc}")
     out.write_text(f"<!doctype html><meta charset='utf-8'><title>sub-{sub}</title><style>{style}</style>"
                    + "\n".join(parts))
     print(out)

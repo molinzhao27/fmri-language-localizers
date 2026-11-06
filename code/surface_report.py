@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""Each subject's main localizer maps on their own pial surface: report panels and a 3D viewer.
+
+The fixed-effects z-maps from firstlevel.py, 5 mm smoothed and unsmoothed, are sampled between the
+subject's white and pial surfaces (6 depths) and drawn on the pial surface. The surfaces are the
+subject's own FreeSurfer reconstruction from fMRIPrep, in native T1w space, at full resolution: not
+inflated, smoothed, decimated or normalized to a template.
+
+Outputs in derivatives/surface/sub-<label>/:
+  <stem>_surface.png, <stem>_desc-unsmoothed_surface.png
+      six views (both lateral, both medial, top, bottom; anterior left in the last two),
+      |z| > 3.1 (uncorrected)
+  sub-<label>_desc-3d_viewer.html
+      standalone viewer (works offline): spin, zoom, pick a map, smoothed/unsmoothed, threshold,
+      click a point for its z-values and T1w coordinates
+
+Usage: surface_report.py [SUBJECT ...]
+"""
+
+import base64
+import gzip
+import html
+import json
+import sys
+import warnings
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import nibabel as nib
+import numpy as np
+
+import firstlevel as fl
+import surface_figures as sf
+
+OUT = fl.ROOT / "derivatives" / "surface"
+VENDOR = Path(__file__).resolve().parent / "vendor"
+VMAX = sf.VMAX
+VERSIONS = [("smoothed", "", "5 mm smoothed"), ("unsmoothed", "_desc-unsmoothed", "unsmoothed")]
+PX_PER_MM = 3.4  # panel resolution; rendered at twice this and averaged down for smooth edges
+BACKGROUND = 1.0
+
+# (title, hemispheres shown, direction from the brain to the camera, screen up), in T1w RAS axes
+VIEWS = [
+    ("left lateral", "L", (-1, 0, 0), (0, 0, 1)),
+    ("right lateral", "R", (1, 0, 0), (0, 0, 1)),
+    ("left medial", "L", (1, 0, 0), (0, 0, 1)),
+    ("right medial", "R", (-1, 0, 0), (0, 0, 1)),
+    ("top (right hemisphere up)", "LR", (0, 0, 1), (1, 0, 0)),
+    ("bottom (left hemisphere up)", "LR", (0, 0, -1), (-1, 0, 0)),
+]
+
+
+def load_hemi(sub, hemi):
+    """Pial vertices (T1w mm), outward-wound faces, white-matter vertices and a sulcal gray level."""
+    pial = nib.load(sf.anat(sub, f"hemi-{hemi}_pial.surf.gii"))
+    verts = pial.darrays[0].data.astype(np.float64)
+    faces = pial.darrays[1].data.astype(np.int64)
+    a, b, c = (verts[faces[:, i]] for i in range(3))
+    if (np.cross(b - a, c - a) * ((a + b + c) / 3 - verts.mean(0))).sum() < 0:
+        faces = faces[:, [0, 2, 1]]  # make face normals point out of the brain
+    sulc = nib.load(sf.anat(sub, f"hemi-{hemi}_sulc.shape.gii")).darrays[0].data.astype(np.float64)
+    gray = 0.70 - 0.13 * np.tanh(sulc / (0.5 * sulc.std()))  # sulci (sulc > 0) darker than gyri
+    return {"verts": verts, "faces": faces, "gray": gray, "normals": vertex_normals(verts, faces)}
+
+
+def vertex_normals(verts, faces):
+    a, b, c = (verts[faces[:, i]] for i in range(3))
+    n = np.cross(b - a, c - a)
+    out = np.zeros_like(verts)
+    for i in range(3):
+        np.add.at(out, faces[:, i], n)
+    return out / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-12)
+
+
+def lut():
+    from nilearn.plotting.cm import cold_hot
+
+    return cold_hot(np.linspace(0, 1, 256))[:, :3]
+
+
+def colors(gray, z, threshold=fl.Z_THRESHOLD, vmax=VMAX, table=None):
+    rgb = np.repeat(gray[:, None], 3, axis=1)
+    if z is not None:
+        on = np.abs(z) > threshold
+        idx = np.clip(np.round((z[on] + vmax) / (2 * vmax) * 255), 0, 255).astype(int)
+        rgb[on] = table[idx]
+    return rgb
+
+
+class View:
+    """One camera: which triangle and barycentric weights cover each pixel (orthographic, z-buffered).
+
+    Coverage depends only on the geometry, so it is computed once and every map is drawn by
+    interpolating vertex colors."""
+
+    def __init__(self, hemis, shown, direction, up, scale):
+        d = np.asarray(direction, float)
+        u = np.asarray(up, float)
+        right = np.cross(-d, u)
+        verts = np.vstack([hemis[h]["verts"] for h in shown])
+        normals = np.vstack([hemis[h]["normals"] for h in shown])
+        offsets = np.cumsum([0] + [len(hemis[h]["verts"]) for h in shown])
+        faces = np.vstack([hemis[h]["faces"] + o for h, o in zip(shown, offsets)])
+        self.shown, self.offsets = shown, offsets
+
+        x, y, depth = verts @ right, verts @ u, verts @ d
+        x0, y1 = x.min() - 3, y.max() + 3
+        self.width = int(np.ceil((x.max() + 3 - x0) * scale))
+        self.height = int(np.ceil((y1 - (y.min() - 3)) * scale))
+        px, py = (x - x0) * scale, (y1 - y) * scale  # pixel coordinates, y down
+
+        fn = np.cross(verts[faces[:, 1]] - verts[faces[:, 0]], verts[faces[:, 2]] - verts[faces[:, 0]])
+        faces = faces[fn @ d > 0]  # back faces are hidden by front faces anyway
+        self.faces = faces
+        self.pixel, self.face, self.weights = rasterize(px, py, depth, faces, self.width, self.height)
+
+        light = d + 0.45 * u - 0.3 * right
+        light /= np.linalg.norm(light)
+        self.shade = 0.38 + 0.62 * np.clip(normals @ light, 0, 1)
+
+    def draw(self, rgb):
+        """rgb: (n_vertices, 3) over the shown hemispheres, in order. Returns an image in [0, 1]."""
+        shaded = rgb * self.shade[:, None]
+        tri = self.faces[self.face]
+        pix = (shaded[tri] * self.weights[:, :, None]).sum(1)
+        img = np.full((self.height * self.width, 3), BACKGROUND)
+        img[self.pixel] = pix
+        img = img.reshape(self.height, self.width, 3)
+        h, w = self.height // 2 * 2, self.width // 2 * 2
+        return img[:h, :w].reshape(h // 2, 2, w // 2, 2, 3).mean((1, 3))
+
+
+def rasterize(px, py, depth, faces, width, height, max_fragments=6_000_000):
+    """Nearest triangle and its barycentric weights at every covered pixel centre."""
+    tx, ty, tz = px[faces], py[faces], depth[faces]
+    xmin = np.floor(tx.min(1) - 0.5).astype(np.int64)
+    ymin = np.floor(ty.min(1) - 0.5).astype(np.int64)
+    span = np.maximum(np.ceil(tx.max(1) - 0.5) - xmin, np.ceil(ty.max(1) - 0.5) - ymin).astype(np.int64) + 1
+    denom = (ty[:, 1] - ty[:, 2]) * (tx[:, 0] - tx[:, 2]) + (tx[:, 2] - tx[:, 1]) * (ty[:, 0] - ty[:, 2])
+    keep = np.abs(denom) > 1e-12
+    pix_all, depth_all, face_all, w_all = [], [], [], []
+    size = 1
+    while True:
+        group = np.flatnonzero(keep & (span <= size) & (span > size // 2 if size > 1 else True))
+        if size >= span[keep].max(initial=1) and not len(group):
+            break
+        ox, oy = np.meshgrid(np.arange(size), np.arange(size))
+        ox, oy = ox.ravel(), oy.ravel()
+        step = max(1, max_fragments // (size * size))
+        for start in range(0, len(group), step):
+            f = group[start:start + step]
+            cx = xmin[f, None] + ox[None] + 0.5
+            cy = ymin[f, None] + oy[None] + 0.5
+            x0, x1, x2 = (tx[f, i, None] for i in range(3))
+            y0, y1, y2 = (ty[f, i, None] for i in range(3))
+            den = denom[f, None]
+            w0 = ((y1 - y2) * (cx - x2) + (x2 - x1) * (cy - y2)) / den
+            w1 = ((y2 - y0) * (cx - x2) + (x0 - x2) * (cy - y2)) / den
+            w2 = 1 - w0 - w1
+            inside = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
+            inside &= (cx >= 0) & (cx < width) & (cy >= 0) & (cy < height)
+            rows, cols = np.nonzero(inside)
+            if not len(rows):
+                continue
+            fi = f[rows]
+            w = np.stack([w0[rows, cols], w1[rows, cols], w2[rows, cols]], 1)
+            pix_all.append(cy[rows, cols].astype(np.int64) * width + cx[rows, cols].astype(np.int64))
+            depth_all.append((tz[fi] * w).sum(1))
+            face_all.append(fi)
+            w_all.append(w)
+        size *= 2
+    pix, dep = np.concatenate(pix_all), np.concatenate(depth_all)
+    order = np.lexsort((-dep, pix))  # per pixel, the fragment nearest the camera first
+    first = order[np.unique(pix[order], return_index=True)[1]]
+    return pix[first], np.concatenate(face_all)[first], np.concatenate(w_all)[first].astype(np.float32)
+
+
+def panel_figure(images, titles, title, path):
+    h = max(i.shape[0] for i in images)
+    w = max(i.shape[1] for i in images)
+    padded = []
+    for img in images:  # same scale in every view: pad, don't stretch
+        canvas = np.full((h, w, 3), BACKGROUND)
+        y, x = (h - img.shape[0]) // 2, (w - img.shape[1]) // 2
+        canvas[y:y + img.shape[0], x:x + img.shape[1]] = img
+        padded.append(canvas)
+    dpi = 100
+    total = 3 * h + 190  # pixels: three rows of views, the title and the colorbar
+    fig = plt.figure(figsize=(2 * w / dpi, total / dpi), dpi=dpi, facecolor="white")
+    top = 1 - 70 / total
+    bottom = 120 / total
+    for k, (img, label) in enumerate(zip(padded, titles)):
+        r, c = divmod(k, 2)
+        cell_h = (top - bottom) / 3
+        ax = fig.add_axes([c / 2, top - (r + 1) * cell_h, 0.5, cell_h])
+        ax.imshow(np.clip(img, 0, 1), interpolation="lanczos")
+        ax.set_axis_off()
+        ax.text(0.02, 0.97, label, transform=ax.transAxes, va="top", fontsize=11, color="#444444")
+    fig.text(0.5, 1 - 30 / total, title, ha="center", va="center", fontsize=15, weight="bold")
+    cax = fig.add_axes([0.3, 60 / total, 0.4, 18 / total])
+    sm = plt.cm.ScalarMappable(cmap=matplotlib.colors.ListedColormap(lut()), norm=plt.Normalize(-VMAX, VMAX))
+    cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
+    cb.set_ticks([-VMAX, -fl.Z_THRESHOLD, fl.Z_THRESHOLD, VMAX])
+    cb.set_label(f"z (shown where |z| > {fl.Z_THRESHOLD}, uncorrected)", fontsize=10)
+    fig.savefig(path, dpi=dpi)
+    plt.close(fig)
+
+
+def maps_for(sub):
+    """[(task, contrast, title, {version: z-map path})] for the main contrasts this subject has."""
+    found = []
+    for task, contrast, title in sf.MAPS:
+        stem = fl.OUT / f"sub-{sub}" / f"sub-{sub}_task-{task}_contrast-{contrast}"
+        paths = {v: Path(f"{stem}{suffix}_stat-z.nii.gz") for v, suffix, _ in VERSIONS}
+        paths = {v: p for v, p in paths.items() if p.exists()}
+        if paths:
+            found.append((task, contrast, title, paths))
+    return found
+
+
+def chunk(parts, name, array):
+    data = np.ascontiguousarray(array).tobytes()
+    offset = sum(len(p) for p in parts)
+    parts.append(data + b"\0" * (-len(data) % 4))  # keep every typed array 4-byte aligned
+    return {"name": name, "offset": offset, "length": len(array.ravel()), "dtype": array.dtype.name}
+
+
+def viewer(sub, hemis, maps, sampled, path):
+    parts = []
+    meta = {"subject": sub, "threshold": fl.Z_THRESHOLD, "vmax": VMAX,
+            "lut": np.round(lut() * 255).astype(int).tolist(), "hemis": {}, "maps": []}
+    for h, d in hemis.items():
+        meta["hemis"][h] = {
+            "verts": chunk(parts, f"{h}.verts", d["verts"].astype(np.float32)),
+            "faces": chunk(parts, f"{h}.faces", d["faces"].astype(np.uint32)),
+            "gray": chunk(parts, f"{h}.gray", np.round(d["gray"] * 255).astype(np.uint8)),
+        }
+    for task, contrast, title, paths in maps:
+        entry = {"title": title, "versions": {}}
+        for v in paths:
+            entry["versions"][v] = {h: chunk(parts, f"{task}.{contrast}.{v}.{h}",
+                                             np.round(np.clip(sampled[task, contrast, v][h], -327, 327) * 100)
+                                             .astype(np.int16)) for h in hemis}
+        meta["maps"].append(entry)
+    payload = base64.b64encode(gzip.compress(b"".join(parts), compresslevel=6)).decode()
+    page = (TEMPLATE.replace("__SUBJECT__", html.escape(sub))
+            .replace("__META__", json.dumps(meta, separators=(",", ":")))
+            .replace("__DATA__", payload)
+            .replace("__THREE__", (VENDOR / "three.min.js").read_text())
+            .replace("__ORBIT__", (VENDOR / "OrbitControls.js").read_text()))
+    path.write_text(page)
+
+
+def subject(sub):
+    maps = maps_for(sub)
+    if not maps:
+        print(f"sub-{sub}: no z-maps; run firstlevel.py first", flush=True)
+        return
+    out = OUT / f"sub-{sub}"
+    out.mkdir(parents=True, exist_ok=True)
+    hemis = {h: load_hemi(sub, h) for h in "LR"}
+    table = lut()
+    sampled = {}
+    for task, contrast, _, paths in maps:
+        for v, p in paths.items():
+            sampled[task, contrast, v] = {h: np.asarray(sf.sample(sub, p, h), dtype=np.float64) for h in "LR"}
+    print(f"sub-{sub}: {len(sampled)} maps sampled", flush=True)
+
+    views = [View(hemis, shown, d, u, 2 * PX_PER_MM) for _, shown, d, u in VIEWS]
+    for task, contrast, title, paths in maps:
+        for v, suffix, label in VERSIONS:
+            if v not in paths:
+                continue
+            images = []
+            for view in views:
+                rgb = np.vstack([colors(hemis[h]["gray"], sampled[task, contrast, v][h], table=table)
+                                 for h in view.shown])
+                images.append(view.draw(rgb))
+            panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  {title}  ({label})",
+                         out / f"sub-{sub}_task-{task}_contrast-{contrast}{suffix}_surface.png")
+    viewer(sub, hemis, maps, sampled, out / f"sub-{sub}_desc-3d_viewer.html")
+    print(f"sub-{sub}: done ({out})", flush=True)
+
+
+TEMPLATE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>sub-__SUBJECT__ 3D brain</title>
+<style>
+:root{--bg:#f4f4f2;--panel:#ffffff;--text:#222;--muted:#666;--line:#ddd;--accent:#b2182b}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+#app{display:flex;height:100%}
+#panel{width:300px;flex:none;overflow-y:auto;background:var(--panel);border-right:1px solid var(--line);padding:16px}
+#view{flex:1;position:relative;min-width:0}
+#view canvas{display:block;width:100%;height:100%;cursor:grab}
+h1{font-size:18px;margin:0 0 2px}
+.sub{color:var(--muted);font-size:12px;margin-bottom:14px}
+label.block{display:block;margin:12px 0 4px;font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+select,input[type=range]{width:100%}
+select{font-size:14px;padding:4px}
+.row{display:flex;gap:12px;flex-wrap:wrap}
+.row label{font-size:13px}
+.views{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.views button{font-size:12px;padding:5px 4px;border:1px solid var(--line);background:#fafafa;border-radius:4px;cursor:pointer}
+.views button:hover{background:#eee}
+#cbar{width:100%;height:12px;display:block;border:1px solid var(--line)}
+.ticks{display:flex;justify-content:space-between;font-size:11px;color:var(--muted)}
+#readout{margin-top:14px;padding:8px;border:1px solid var(--line);border-radius:4px;font-size:13px;min-height:3em;background:#fafafa}
+#readout b{font-variant-numeric:tabular-nums}
+.note{font-size:12px;color:var(--muted);margin-top:14px}
+#loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:16px}
+@media (max-width:700px){#app{flex-direction:column}#panel{width:auto;height:45%;border-right:none;border-bottom:1px solid var(--line)}}
+</style></head>
+<body><div id="app">
+<div id="panel">
+<h1>sub-__SUBJECT__</h1>
+<div class="sub">Own pial surface, native T1w space</div>
+<label class="block" for="map">Map</label>
+<select id="map"></select>
+<div class="row" style="margin-top:8px">
+<label><input type="radio" name="version" value="smoothed" checked> 5 mm smoothed</label>
+<label><input type="radio" name="version" value="unsmoothed"> unsmoothed</label>
+</div>
+<label class="block" for="thr">Threshold: |z| &gt; <span id="thrv"></span></label>
+<input id="thr" type="range" min="0" max="8" step="0.1">
+<label class="block" for="vmax">Color scale to ±<span id="vmaxv"></span></label>
+<input id="vmax" type="range" min="4" max="20" step="0.5">
+<canvas id="cbar" width="256" height="1"></canvas>
+<div class="ticks"><span id="t0"></span><span>0</span><span id="t1"></span></div>
+<label class="block">Hemispheres</label>
+<div class="row"><label><input type="checkbox" id="showL" checked> left</label><label><input type="checkbox" id="showR" checked> right</label></div>
+<label class="block">Views</label>
+<div class="views">
+<button data-view="Llat">Left lateral</button><button data-view="Rlat">Right lateral</button>
+<button data-view="Lmed">Left medial</button><button data-view="Rmed">Right medial</button>
+<button data-view="top">Top</button><button data-view="bottom">Bottom</button>
+<button data-view="front">Front</button><button data-view="back">Back</button>
+</div>
+<div id="readout">Drag to spin, scroll to zoom, right-drag to pan. Click the brain to read the z-value there.</div>
+<p class="note">z-values are averaged over 6 depths between the white and pial surfaces and drawn on the pial surface, the subject's own FreeSurfer reconstruction at full resolution. Thresholds are uncorrected; shuffled-label tests found more false positives than z &gt; 3.1 implies.</p>
+</div>
+<div id="view"><div id="loading">Loading surfaces…</div></div>
+</div>
+<script id="payload" type="application/octet-stream">__DATA__</script>
+<script>__THREE__</script>
+<script>__ORBIT__</script>
+<script>
+const META = __META__;
+const DIRS = {Llat:[[-1,0,0],[0,0,1],"LR"], Rlat:[[1,0,0],[0,0,1],"LR"], Lmed:[[1,0,0],[0,0,1],"L"],
+  Rmed:[[-1,0,0],[0,0,1],"R"], top:[[0,0,1],[0,1,0],"LR"], bottom:[[0,0,-1],[0,1,0],"LR"],
+  front:[[0,1,0],[0,0,1],"LR"], back:[[0,-1,0],[0,0,1],"LR"]};
+const TYPES = {float32:Float32Array, uint32:Uint32Array, uint8:Uint8Array, int16:Int16Array};
+
+async function unpack() {
+  const text = document.getElementById("payload").textContent.trim();
+  const bin = atob(text);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return await new Response(stream).arrayBuffer();
+}
+
+unpack().then(start).catch(err => {
+  document.getElementById("loading").textContent = "Could not load the surfaces: " + err;
+});
+
+function start(buffer) {
+  const arr = c => new TYPES[c.dtype](buffer, c.offset, c.length);
+  const view = document.getElementById("view");
+  document.getElementById("loading").remove();
+  const renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setClearColor(0xf4f4f2);
+  view.appendChild(renderer.domElement);
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(30, 1, 1, 5000);
+  camera.up.set(0, 0, 1);
+  scene.add(camera);
+  scene.add(new THREE.AmbientLight(0xffffff, 0.32));
+  const light = new THREE.DirectionalLight(0xffffff, 0.78);
+  light.position.set(0.3, 0.5, 1);
+  camera.add(light);
+
+  const group = new THREE.Group();
+  scene.add(group);
+  const hemis = {};
+  const box = new THREE.Box3();
+  for (const [h, c] of Object.entries(META.hemis)) {
+    const verts = arr(c.verts);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(verts, 3));
+    geo.setIndex(new THREE.BufferAttribute(arr(c.faces), 1));
+    geo.computeVertexNormals();
+    const colors = new Float32Array(verts.length);
+    geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({vertexColors:true}));
+    group.add(mesh);
+    geo.computeBoundingBox();
+    box.union(geo.boundingBox);
+    hemis[h] = {mesh, verts, colors, gray:arr(c.gray), attr:geo.getAttribute("color")};
+  }
+  const center = box.getCenter(new THREE.Vector3());
+  group.position.copy(center).negate();
+  const radius = box.getSize(new THREE.Vector3()).length() / 2;
+  const controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.addEventListener("change", draw);
+  const marker = new THREE.Mesh(new THREE.SphereGeometry(1.2, 16, 12), new THREE.MeshBasicMaterial({color:0x00a650}));
+  marker.visible = false;
+  group.add(marker);
+
+  const $ = id => document.getElementById(id);
+  const mapSel = $("map");
+  META.maps.forEach((m, i) => mapSel.add(new Option(m.title, i)));
+  $("thr").value = META.threshold;
+  $("vmax").value = META.vmax;
+  const lut = META.lut;
+  let picked = null;
+
+  function version() {
+    const m = META.maps[mapSel.value];
+    const want = document.querySelector("input[name=version]:checked").value;
+    for (const r of document.querySelectorAll("input[name=version]")) r.disabled = !(r.value in m.versions);
+    return want in m.versions ? want : Object.keys(m.versions)[0];
+  }
+
+  function zvalues(v, h) {
+    const c = META.maps[mapSel.value].versions[v];
+    return c ? arr(c[h]) : null;
+  }
+
+  function recolor() {
+    const thr = +$("thr").value, vmax = +$("vmax").value, v = version();
+    $("thrv").textContent = thr.toFixed(1);
+    $("vmaxv").textContent = vmax.toFixed(1);
+    $("t0").textContent = "-" + vmax.toFixed(0);
+    $("t1").textContent = "+" + vmax.toFixed(0);
+    for (const [h, d] of Object.entries(hemis)) {
+      const z = zvalues(v, h), c = d.colors, g = d.gray;
+      for (let i = 0; i < g.length; i++) {
+        const zi = z ? z[i] / 100 : 0;
+        if (Math.abs(zi) > thr) {
+          const k = Math.max(0, Math.min(255, Math.round((zi + vmax) / (2 * vmax) * 255)));
+          c[3*i] = lut[k][0] / 255; c[3*i+1] = lut[k][1] / 255; c[3*i+2] = lut[k][2] / 255;
+        } else {
+          const gi = g[i] / 255;
+          c[3*i] = gi; c[3*i+1] = gi; c[3*i+2] = gi;
+        }
+      }
+      d.attr.needsUpdate = true;
+    }
+    drawColorbar(thr, vmax);
+    if (picked) showPick();
+    draw();
+  }
+
+  function drawColorbar(thr, vmax) {
+    const ctx = $("cbar").getContext("2d");
+    const img = ctx.createImageData(256, 1);
+    for (let x = 0; x < 256; x++) {
+      const z = (x / 255) * 2 * vmax - vmax;
+      const k = Math.round((z + vmax) / (2 * vmax) * 255);
+      const col = Math.abs(z) > thr ? lut[k] : [200, 200, 200];
+      img.data.set([col[0], col[1], col[2], 255], 4 * x);
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  function setView(name) {
+    const [dir, up, shown] = DIRS[name];
+    $("showL").checked = shown.includes("L");
+    $("showR").checked = shown.includes("R");
+    visibility();
+    camera.up.set(...up);
+    camera.position.set(...dir).multiplyScalar(radius / Math.tan(Math.PI * 15 / 180) * 0.8);
+    controls.target.set(0, 0, 0);
+    controls.update();
+    draw();
+  }
+
+  function visibility() {
+    hemis.L.mesh.visible = $("showL").checked;
+    hemis.R.mesh.visible = $("showR").checked;
+    draw();
+  }
+
+  function showPick() {
+    const {h, i} = picked;
+    const p = hemis[h].verts;
+    const lines = [`<b>${h === "L" ? "Left" : "Right"} hemisphere</b>, vertex ${i}`,
+      `T1w (mm): <b>${p[3*i].toFixed(1)}, ${p[3*i+1].toFixed(1)}, ${p[3*i+2].toFixed(1)}</b>`];
+    for (const v of ["smoothed", "unsmoothed"]) {
+      const z = zvalues(v, h);
+      if (z) lines.push(`${v === "smoothed" ? "5 mm smoothed" : "unsmoothed"}: z = <b>${(z[i] / 100).toFixed(2)}</b>`);
+    }
+    $("readout").innerHTML = lines.join("<br>");
+  }
+
+  const raycaster = new THREE.Raycaster();
+  let down = null;
+  renderer.domElement.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY]; });
+  renderer.domElement.addEventListener("pointerup", e => {
+    if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
+    const r = renderer.domElement.getBoundingClientRect();
+    raycaster.setFromCamera({x:(e.clientX - r.left) / r.width * 2 - 1, y:-(e.clientY - r.top) / r.height * 2 + 1}, camera);
+    const targets = Object.values(hemis).filter(d => d.mesh.visible).map(d => d.mesh);
+    const hit = raycaster.intersectObjects(targets, false)[0];
+    if (!hit) return;
+    const h = Object.keys(hemis).find(k => hemis[k].mesh === hit.object);
+    const p = hemis[h].verts;
+    const local = hit.object.worldToLocal(hit.point.clone());
+    let best = hit.face.a, bestD = Infinity;
+    for (const i of [hit.face.a, hit.face.b, hit.face.c]) {
+      const dd = (p[3*i] - local.x) ** 2 + (p[3*i+1] - local.y) ** 2 + (p[3*i+2] - local.z) ** 2;
+      if (dd < bestD) { bestD = dd; best = i; }
+    }
+    picked = {h, i:best};
+    marker.position.set(p[3*best], p[3*best+1], p[3*best+2]);
+    marker.visible = true;
+    showPick();
+    draw();
+  });
+
+  function resize() {
+    const w = view.clientWidth, h = view.clientHeight;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    draw();
+  }
+
+  let queued = false;
+  function draw() {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; renderer.render(scene, camera); });
+  }
+
+  mapSel.addEventListener("change", recolor);
+  for (const r of document.querySelectorAll("input[name=version]")) r.addEventListener("change", recolor);
+  $("thr").addEventListener("input", recolor);
+  $("vmax").addEventListener("input", recolor);
+  $("showL").addEventListener("change", visibility);
+  $("showR").addEventListener("change", visibility);
+  for (const b of document.querySelectorAll("[data-view]")) b.addEventListener("click", () => setView(b.dataset.view));
+  window.addEventListener("resize", resize);
+  resize();
+  recolor();
+  setView("Llat");
+}
+</script>
+</body></html>
+"""
+
+
+def main():
+    warnings.filterwarnings("ignore")
+    subjects = [s.removeprefix("sub-") for s in sys.argv[1:]] or sorted(
+        p.name[4:] for p in (fl.ROOT / "rawdata").glob("sub-*") if p.is_dir())
+    for sub in subjects:
+        if sf.anat(sub, "hemi-L_pial.surf.gii") is None:
+            print(f"sub-{sub}: no FreeSurfer surfaces (fMRIPrep --fast?), skipped", flush=True)
+            continue
+        subject(sub)
+
+
+if __name__ == "__main__":
+    main()

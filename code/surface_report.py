@@ -12,6 +12,10 @@ Outputs in derivatives/surface/sub-<label>/:
       |z| > 3.1 (uncorrected); hatched where there is no data (outside the GLM mask) or the BOLD
       signal is weak (mean reference image below 40% of the subject's median cortical signal,
       usually from susceptibility dropout near the sinuses and skull base)
+  sub-<label>_desc-myelin_surface.png, sub-<label>_hemi-{L,R}_desc-myelin.shape.gii
+      T1w/T2w myelin map (HCP approach: the raw T1w over the raw T2w, so the receive-coil bias
+      cancels; a linear trend left in white matter is divided out; sampled at 20-80% cortical depth;
+      4 mm FWHM on the surface; 1 = the subject's median over cortex)
   sub-<label>_desc-3d_viewer.html
       standalone viewer (works offline): spin, zoom, pick a map, smoothed/unsmoothed, threshold,
       click a point for its z-values and T1w coordinates
@@ -210,7 +214,8 @@ def rasterize(px, py, depth, faces, width, height, max_fragments=6_000_000):
     return pix[first], np.concatenate(face_all)[first], np.concatenate(w_all)[first].astype(np.float32)
 
 
-def panel_figure(images, titles, title, path):
+def panel_figure(images, titles, title, path, colorbar=None):
+    """colorbar: None for the z-map scale, or (colors (n, 3), vmin, vmax, ticks, label)."""
     h = max(i.shape[0] for i in images)
     w = max(i.shape[1] for i in images)
     padded = []
@@ -233,6 +238,15 @@ def panel_figure(images, titles, title, path):
         ax.text(0.02, 0.97, label, transform=ax.transAxes, va="top", fontsize=11, color="#444444")
     fig.text(0.5, 1 - 30 / total, title, ha="center", va="center", fontsize=15, weight="bold")
     cax = fig.add_axes([0.3, 60 / total, 0.4, 18 / total])
+    if colorbar is not None:
+        cols, vmin, vmax, ticks, label = colorbar
+        sm = plt.cm.ScalarMappable(cmap=matplotlib.colors.ListedColormap(cols), norm=plt.Normalize(vmin, vmax))
+        cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
+        cb.set_ticks(ticks)
+        cb.set_label(label, fontsize=10)
+        fig.savefig(path, dpi=dpi)
+        plt.close(fig)
+        return
     sm = plt.cm.ScalarMappable(cmap=matplotlib.colors.ListedColormap(lut()), norm=plt.Normalize(-VMAX, VMAX))
     cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
     cb.set_ticks([-VMAX, -fl.Z_THRESHOLD, fl.Z_THRESHOLD, VMAX])
@@ -240,6 +254,75 @@ def panel_figure(images, titles, title, path):
                  fontsize=10)
     fig.savefig(path, dpi=dpi)
     plt.close(fig)
+
+
+MYELIN_DEPTHS = [0.2, 0.35, 0.5, 0.65, 0.8]  # fraction of the way from pial to white
+MYELIN_FWHM = 4.0  # mm on the surface, as in HCP's MyelinMap
+
+
+def myelin_lut():
+    return matplotlib.colormaps["inferno"](np.linspace(0.08, 0.98, 256))[:, :3]
+
+
+def smooth_on_surface(values, verts, faces, fwhm):
+    """Repeated half-neighbour averaging along the mesh until the kernel reaches `fwhm`; NaNs ignored."""
+    from scipy import sparse
+
+    n = len(verts)
+    edges = np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    adj = sparse.coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(n, n)).tocsr()
+    adj = ((adj + adj.T) > 0).astype(float)
+    step = adj.multiply(1 / np.maximum(adj.sum(1), 1)).tocsr()
+    sq = np.mean(np.sum((verts[edges[:, 0]] - verts[edges[:, 1]]) ** 2, 1))
+    iters = int(round((fwhm / 2.3548) ** 2 / (sq / 4)))  # each step adds edge^2 / 4 of variance per axis
+    ok = np.isfinite(values)
+    v, w = np.where(ok, values, 0.0), ok.astype(float)
+    for _ in range(iters):
+        v, w = 0.5 * v + 0.5 * (step @ v), 0.5 * w + 0.5 * (step @ w)
+    return np.where(w > 1e-3, v / np.maximum(w, 1e-12), np.nan)
+
+
+def myelin(sub):
+    """{hemi: T1w/T2w per vertex (1 = median over cortex), NaN off cortex}, or None without a T2w."""
+    from nilearn import surface
+
+    t1w = fl.ROOT / "rawdata"
+    raw_t1 = sorted(t1w.glob(f"sub-{sub}/**/anat/sub-{sub}_*T1w.nii.gz"))
+    t2 = sf.anat(sub, "desc-preproc_T2w.nii.gz")  # the T2w resampled to T1w space, not bias-corrected
+    ref = sf.anat(sub, "desc-preproc_T1w.nii.gz")
+    seg_file = sf.anat(sub, "desc-aparcaseg_dseg.nii.gz")
+    if not raw_t1 or t2 is None or ref is None or seg_file is None:
+        return None
+    ref = nib.load(ref)
+    t1 = nib.load(raw_t1[0])
+    if t1.shape != ref.shape or not np.allclose(t1.affine, ref.affine, atol=1e-3):
+        from nilearn.image import resample_to_img
+        t1 = resample_to_img(t1, ref, force_resample=True, copy_header=True)
+    a, b = t1.get_fdata(), nib.load(t2).get_fdata()
+    seg = np.asarray(nib.load(seg_file).dataobj)
+    brain = seg > 0
+    ok = brain & (b > np.percentile(b[brain], 1))
+    ratio = np.where(ok, a / np.maximum(b, 1e-6), 0.0)
+    wm = np.isin(seg, [2, 41]) & ok  # divide out a linear trend left in white matter
+    xyz = lambda m: np.argwhere(m) @ ref.affine[:3, :3].T + ref.affine[:3, 3]
+    coef = np.linalg.lstsq(np.c_[xyz(wm), np.ones(wm.sum())], ratio[wm], rcond=None)[0]
+    trend = np.c_[xyz(ok), np.ones(ok.sum())] @ coef
+    ratio[ok] = ratio[ok] / (trend / ratio[wm].mean())
+    img = nib.Nifti1Image(ratio.astype(np.float32), ref.affine)
+    out = {}
+    for h in "LR":
+        pial, white = sf.anat(sub, f"hemi-{h}_pial.surf.gii"), sf.anat(sub, f"hemi-{h}_white.surf.gii")
+        v = np.asarray(surface.vol_to_surf(img, str(pial), inner_mesh=str(white), kind="depth",
+                                           depth=MYELIN_DEPTHS), dtype=np.float64)
+        cortex = sf.anat(sub, f"hemi-{h}_desc-cortex_mask.label.gii")
+        keep = np.asarray(nib.load(cortex).darrays[0].data) > 0 if cortex else np.ones(len(v), bool)
+        v[~keep | (v <= 0)] = np.nan
+        mid = nib.load(sf.anat(sub, f"hemi-{h}_midthickness.surf.gii"))
+        out[h] = smooth_on_surface(v, mid.darrays[0].data.astype(np.float64),
+                                   mid.darrays[1].data.astype(np.int64), MYELIN_FWHM)
+        out[h][~keep] = np.nan
+    med = np.nanmedian(np.concatenate(list(out.values())))
+    return {h: v / med for h, v in out.items()}
 
 
 def maps_for(sub):
@@ -261,7 +344,7 @@ def chunk(parts, name, array):
     return {"name": name, "offset": offset, "length": len(array.ravel()), "dtype": array.dtype.name}
 
 
-def viewer(sub, hemis, maps, sampled, no_data, path):
+def viewer(sub, hemis, maps, sampled, no_data, path, my=None, my_range=None):
     parts = []
     meta = {"subject": sub, "threshold": fl.Z_THRESHOLD, "vmax": VMAX, "noData": NO_DATA,
             "hatchMm": HATCH_MM, "weakSignal": WEAK_SIGNAL,
@@ -283,6 +366,10 @@ def viewer(sub, hemis, maps, sampled, no_data, path):
                 z[no_data[task, contrast, v][h]] = NO_DATA
                 entry["versions"][v][h] = chunk(parts, f"{task}.{contrast}.{v}.{h}", z)
         meta["maps"].append(entry)
+    if my is not None:  # uint16: 0 = off cortex, else 1 + value * 1000
+        meta["myelin"] = {"range": my_range, "lut": np.round(myelin_lut() * 255).astype(int).tolist(),
+                          "hemis": {h: chunk(parts, f"myelin.{h}", np.where(np.isfinite(v), 1 + np.round(
+                              np.nan_to_num(v) * 1000), 0).astype(np.uint16)) for h, v in my.items()}}
     payload = base64.b64encode(gzip.compress(b"".join(parts), compresslevel=6)).decode()
     page = (TEMPLATE.replace("__SUBJECT__", html.escape(sub))
             .replace("__META__", json.dumps(meta, separators=(",", ":")))
@@ -328,7 +415,31 @@ def subject(sub):
                 images.append(view.draw(rgb))
             panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  {title}  ({label})",
                          out / f"sub-{sub}_task-{task}_contrast-{contrast}{suffix}_surface.png")
-    viewer(sub, hemis, maps, sampled, no_data, out / f"sub-{sub}_desc-3d_viewer.html")
+    my = myelin(sub)
+    my_range = None
+    if my is not None:
+        allv = np.concatenate(list(my.values()))
+        lo, hi = (float(np.round(x, 2)) for x in np.nanpercentile(allv, [2, 98]))
+        my_range = (lo, hi)
+        mtable = myelin_lut()
+        images = []
+        for view in views:
+            rgb = []
+            for h in view.shown:
+                c = np.repeat(hemis[h]["gray"][:, None], 3, 1)
+                ok = np.isfinite(my[h])
+                c[ok] = mtable[np.clip(np.round((my[h][ok] - lo) / (hi - lo) * 255), 0, 255).astype(int)]
+                rgb.append(c)
+            images.append(view.draw(np.vstack(rgb)))
+        panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  myelin (T1w/T2w)",
+                     out / f"sub-{sub}_desc-myelin_surface.png",
+                     colorbar=(mtable, lo, hi, [lo, 1.0, hi],
+                               "T1w/T2w relative to the median over cortex (higher = more myelin); gray = medial wall"))
+        for h, v in my.items():
+            nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(v.astype(np.float32))]),
+                     out / f"sub-{sub}_hemi-{h}_desc-myelin.shape.gii")
+        print(f"sub-{sub}: myelin map, 2-98% range {lo}-{hi}", flush=True)
+    viewer(sub, hemis, maps, sampled, no_data, out / f"sub-{sub}_desc-3d_viewer.html", my, my_range)
     print(f"sub-{sub}: done ({out})", flush=True)
 
 
@@ -377,7 +488,7 @@ select{font-size:14px;padding:4px}
 <label class="block" for="vmax">Color scale to ±<span id="vmaxv"></span></label>
 <input id="vmax" type="range" min="4" max="20" step="0.5">
 <canvas id="cbar" width="256" height="1"></canvas>
-<div class="ticks"><span id="t0"></span><span>0</span><span id="t1"></span></div>
+<div class="ticks"><span id="t0"></span><span id="cbarMid">0</span><span id="t1"></span></div>
 <label class="block">Hemispheres</label>
 <div class="row"><label><input type="checkbox" id="showL" checked> left</label><label><input type="checkbox" id="showR" checked> right</label></div>
 <div class="row" style="margin-top:8px"><label><input type="checkbox" id="hatch" checked> hatch no data / weak signal</label></div>
@@ -401,7 +512,7 @@ const META = __META__;
 const DIRS = {Llat:[[-1,0,0],[0,0,1],"LR"], Rlat:[[1,0,0],[0,0,1],"LR"], Lmed:[[1,0,0],[0,0,1],"L"],
   Rmed:[[-1,0,0],[0,0,1],"R"], top:[[0,0,1],[0,1,0],"LR"], bottom:[[0,0,-1],[0,1,0],"LR"],
   front:[[0,1,0],[0,0,1],"LR"], back:[[0,-1,0],[0,0,1],"LR"]};
-const TYPES = {float32:Float32Array, uint32:Uint32Array, uint8:Uint8Array, int16:Int16Array};
+const TYPES = {float32:Float32Array, uint32:Uint32Array, uint8:Uint8Array, int16:Int16Array, uint16:Uint16Array};
 
 async function unpack() {
   const text = document.getElementById("payload").textContent.trim();
@@ -466,12 +577,18 @@ function start(buffer) {
   const $ = id => document.getElementById(id);
   const mapSel = $("map");
   META.maps.forEach((m, i) => mapSel.add(new Option(m.title, i)));
+  if (META.myelin) mapSel.add(new Option("Myelin (T1w/T2w), not a task map", "myelin"));
+  const isMyelin = () => mapSel.value === "myelin";
   $("thr").value = META.threshold;
   $("vmax").value = META.vmax;
   const lut = META.lut;
   let picked = null;
 
   function version() {
+    if (isMyelin()) {
+      for (const r of document.querySelectorAll("input[name=version]")) r.disabled = true;
+      return null;
+    }
     const m = META.maps[mapSel.value];
     const want = document.querySelector("input[name=version]:checked").value;
     const shown = want in m.versions ? want : Object.keys(m.versions)[0];
@@ -483,11 +600,37 @@ function start(buffer) {
   }
 
   function zvalues(v, h) {
+    if (isMyelin()) return null;
     const c = META.maps[mapSel.value].versions[v];
     return c ? arr(c[h]) : null;
   }
 
+  function myelinColor() {
+    const [lo, hi] = META.myelin.range, mlut = META.myelin.lut;
+    for (const id of ["thr", "vmax", "hatch"]) $(id).disabled = true;
+    $("t0").textContent = lo.toFixed(2);
+    $("t1").textContent = hi.toFixed(2);
+    for (const [h, d] of Object.entries(hemis)) {
+      const m = arr(META.myelin.hemis[h]), c = d.colors, g = d.gray;
+      for (let i = 0; i < g.length; i++) {
+        if (m[i] === 0) { const gi = g[i] / 255; c[3*i] = c[3*i+1] = c[3*i+2] = gi; continue; }
+        const k = Math.max(0, Math.min(255, Math.round(((m[i] - 1) / 1000 - lo) / (hi - lo) * 255)));
+        c[3*i] = mlut[k][0] / 255; c[3*i+1] = mlut[k][1] / 255; c[3*i+2] = mlut[k][2] / 255;
+      }
+      d.attr.needsUpdate = true;
+    }
+    const ctx = $("cbar").getContext("2d"), img = ctx.createImageData(256, 1);
+    for (let x = 0; x < 256; x++) img.data.set([...mlut[x], 255], 4 * x);
+    ctx.putImageData(img, 0, 0);
+    $("cbarMid").textContent = "1 = median";
+    if (picked) showPick();
+    draw();
+  }
+
   function recolor() {
+    if (isMyelin()) { version(); return myelinColor(); }
+    for (const id of ["thr", "vmax", "hatch"]) $(id).disabled = false;
+    $("cbarMid").textContent = "0";
     const thr = +$("thr").value, vmax = +$("vmax").value, v = version();
     $("thrv").textContent = thr.toFixed(1);
     $("vmaxv").textContent = vmax.toFixed(1);
@@ -555,6 +698,10 @@ function start(buffer) {
       const z = zvalues(v, h);
       if (z) lines.push(`${v === "smoothed" ? "5 mm smoothed" : "unsmoothed"}: ` +
         (z[i] === META.noData ? "<b>no data</b> (outside the analysis mask)" : `z = <b>${(z[i] / 100).toFixed(2)}</b>`));
+    }
+    if (META.myelin) {
+      const m = arr(META.myelin.hemis[h])[i];
+      lines.push(m === 0 ? "myelin: medial wall" : `myelin (T1w/T2w): <b>${((m - 1) / 1000).toFixed(2)}</b> × median`);
     }
     if (hemis[h].weak[i]) lines.push("<b>weak BOLD signal</b> here (below 40% of the median): a missing response may be signal loss");
     $("readout").innerHTML = lines.join("<br>");

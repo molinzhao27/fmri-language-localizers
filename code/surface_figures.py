@@ -41,7 +41,9 @@ MAPS = [
 
 
 def anat(sub, suffix):
-    return next(fl.FMRIPREP.glob(f"sub-{sub}/**/anat/sub-{sub}*_{suffix}"), None)
+    """The subject's native-space anatomical file ending in `suffix` (template-space copies skipped)."""
+    hits = sorted(fl.FMRIPREP.glob(f"sub-{sub}/**/anat/sub-{sub}*_{suffix}"))
+    return next((h for h in hits if "_space-" not in h.name or "space-" in suffix), None)
 
 
 def sample(sub, zmap, hemi):

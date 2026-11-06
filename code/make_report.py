@@ -121,6 +121,16 @@ def main(sub):
                     if png.exists():
                         parts.append(f"<a href='{rel(png)}'><img src='{rel(png)}'></a>")
 
+    myelin_png = DERIV / "surface" / f"sub-{sub}" / f"sub-{sub}_desc-myelin_surface.png"
+    if myelin_png.exists():
+        parts.append("<h2>Myelin map (T1w/T2w)</h2><p>Ratio of the T1w to the T2w image on this subject's own "
+                     "surface, a standard proxy for cortical myelin (HCP approach: raw images, so the coil bias "
+                     "cancels; a linear trend left in white matter is divided out; sampled at 20-80% cortical depth; "
+                     "4 mm FWHM on the surface). 1 = the subject's median over cortex. Heavily myelinated cortex "
+                     "(primary motor, somatosensory, auditory and visual) should stand out and can help mark the "
+                     "precentral gyrus's borders. Also in the 3D model (last item in the map menu).</p>"
+                     f"<a href='{rel(myelin_png)}'><img src='{rel(myelin_png)}' style='max-width:800px'></a>")
+
     viewer = DERIV / "surface" / f"sub-{sub}" / f"sub-{sub}_desc-3d_viewer.html"
     if viewer.exists():
         parts.append(f"<h2>3D model</h2><p>Drag to turn, scroll to zoom, click a point for its z-values and T1w "

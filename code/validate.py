@@ -11,6 +11,8 @@
    leak the real effect into the "null"). The fraction of brain voxels passing z > 3.1 should be
    near the nominal 0.1%; much more means the statistics are miscalibrated. Run with the
    pipeline's noise model and a higher-order AR model for comparison.
+   A positive control that fails for a known reason recorded in KNOWN_ISSUES (a problem in the
+   session, not the pipeline) is reported as "FAIL (known cause)" with the reason.
 3. Timing test - the main contrast refit with onsets shifted -4.5 to +4.5 s from the scanner
    trigger. With the SPM HRF the fit peaks 0-2 s early when the trigger marks the first volume.
 
@@ -38,6 +40,11 @@ OCCIPITAL = [5, 11, 13, 21]      # cuneus, lateral occipital, lingual, pericalca
 SENSORIMOTOR = [22, 24]          # postcentral, precentral (dorsal half = hand area)
 HESCHL = [34]                    # transverse temporal
 CEREBELLUM = {"L": 8, "R": 47}   # aseg cerebellar cortex
+# Session problems that explain a failed check: {subject: {check: reason}}.
+KNOWN_ISSUES = {
+    "NNC003": {"positive: sound": "earbuds not inserted properly (operator's recollection): the sound "
+                                  "response is weak on both sides and stronger on the left"},
+}
 
 
 class Run:
@@ -278,6 +285,11 @@ def validate(sub):
                      "detail": "mean z of top 500 voxels by onset shift " +
                                ", ".join(f"{s:.2f}s={v}" for s, v in zip(SHIFTS, scores))})
 
+    for row in rows:
+        reason = KNOWN_ISSUES.get(sub, {}).get(row["check"])
+        if reason and row["result"] == "FAIL":
+            row["result"] = "FAIL (known cause)"
+            row["detail"] += f"; {reason}"
     df = pd.DataFrame(rows, columns=columns[1:]).assign(subject=sub)[columns]
     df.to_csv(out / f"sub-{sub}_validation.tsv", sep="\t", index=False)
     for _, row in df.iterrows():

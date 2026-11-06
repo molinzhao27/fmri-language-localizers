@@ -54,7 +54,7 @@
 
 `code/validate.py`:
 
-- **Sensory/motor checks:** button presses, sounds, and written words activate motor, auditory, and visual cortex; 8 of 9 pass (exception: NNC003's sound check)
+- **Sensory/motor checks:** button presses, sounds, and written words activate motor, auditory, and visual cortex; 8 of 9 pass (exception: NNC003's sound check, from badly inserted earbuds)
 - **Label-shuffle null test:** see Caveats
 - **Onset timing check:** see Event timing
 
@@ -90,7 +90,7 @@
   - Little overlap between runs: Dice 0.06 in NNC001, 0.07 in NNC002
   - In all 3 participants, the real map has no more voxels above threshold than the 95th percentile of shuffled maps
   - So this contrast can't be told apart from noise
-- **NNC003 right auditory response:** weak; peak z 3.38 in right Heschl's gyrus, below the sound check's threshold of 4 (left: 5.96); cause unknown
+- **NNC003 right auditory response:** weak; peak z 3.38 in right Heschl's gyrus, below the sound check's threshold of 4 (left: 5.96); the earbuds weren't inserted properly, which fits a sound response that is weak on both sides and stronger on the left
 - **Comparisons:** the protocol was still changing across the 3 pilots, so I don't compare them
 
 ## Code

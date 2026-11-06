@@ -9,7 +9,9 @@ inflated, smoothed, decimated or normalized to a template.
 Outputs in derivatives/surface/sub-<label>/:
   <stem>_surface.png, <stem>_desc-unsmoothed_surface.png
       six views (both lateral, both medial, top, bottom; anterior left in the last two),
-      |z| > 3.1 (uncorrected)
+      |z| > 3.1 (uncorrected); hatched where there is no data (outside the GLM mask) or the BOLD
+      signal is weak (mean reference image below 40% of the subject's median cortical signal,
+      usually from susceptibility dropout near the sinuses and skull base)
   sub-<label>_desc-3d_viewer.html
       standalone viewer (works offline): spin, zoom, pick a map, smoothed/unsmoothed, threshold,
       click a point for its z-values and T1w coordinates
@@ -39,6 +41,9 @@ OUT = fl.ROOT / "derivatives" / "surface"
 VENDOR = Path(__file__).resolve().parent / "vendor"
 VMAX = sf.VMAX
 VERSIONS = [("smoothed", "", "5 mm smoothed"), ("unsmoothed", "_desc-unsmoothed", "unsmoothed")]
+WEAK_SIGNAL = 0.4  # fraction of the subject's median cortical BOLD signal
+HATCH_MM = 4.0  # period of the stripes that mark no-data / weak-signal cortex
+NO_DATA = -32768  # int16 code for no-data vertices in the viewer
 PX_PER_MM = 3.4  # panel resolution; rendered at twice this and averaged down for smooth edges
 BACKGROUND = 1.0
 
@@ -79,6 +84,33 @@ def lut():
     from nilearn.plotting.cm import cold_hot
 
     return cold_hot(np.linspace(0, 1, 256))[:, :3]
+
+
+def stripes(verts):
+    """Alternating bands across the surface, used to hatch no-data / weak-signal cortex."""
+    return (np.floor(verts.sum(1) / np.sqrt(3) / (HATCH_MM / 2)) % 2).astype(bool)
+
+
+def signal_ratio(sub, hemi):
+    """Mean BOLD reference intensity per vertex (all runs) relative to the median over cortex."""
+    from nilearn.image import mean_img, resample_to_img
+
+    refs = sorted(fl.FMRIPREP.glob(f"sub-{sub}/**/func/sub-{sub}_*space-T1w_boldref.nii.gz"))
+    if not refs:
+        return None
+    imgs = [nib.load(r) for r in refs]
+    imgs = [i if i.shape == imgs[0].shape and np.allclose(i.affine, imgs[0].affine) else
+            resample_to_img(i, imgs[0], force_resample=True, copy_header=True) for i in imgs]
+    s = np.asarray(sf.sample(sub, mean_img(imgs, copy_header=True), hemi), dtype=np.float64)
+    return s / np.median(s)
+
+
+def flagged(gray, verts, no_data, weak):
+    """Gray level with hatching where a vertex has no data or weak signal."""
+    out = gray.copy()
+    mark = no_data | (weak if weak is not None else False)
+    out[mark & stripes(verts)] = 0.38
+    return out
 
 
 def colors(gray, z, threshold=fl.Z_THRESHOLD, vmax=VMAX, table=None):
@@ -204,7 +236,8 @@ def panel_figure(images, titles, title, path):
     sm = plt.cm.ScalarMappable(cmap=matplotlib.colors.ListedColormap(lut()), norm=plt.Normalize(-VMAX, VMAX))
     cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
     cb.set_ticks([-VMAX, -fl.Z_THRESHOLD, fl.Z_THRESHOLD, VMAX])
-    cb.set_label(f"z (shown where |z| > {fl.Z_THRESHOLD}, uncorrected)", fontsize=10)
+    cb.set_label(f"z (shown where |z| > {fl.Z_THRESHOLD}, uncorrected); hatched = no data or weak BOLD signal",
+                 fontsize=10)
     fig.savefig(path, dpi=dpi)
     plt.close(fig)
 
@@ -228,22 +261,27 @@ def chunk(parts, name, array):
     return {"name": name, "offset": offset, "length": len(array.ravel()), "dtype": array.dtype.name}
 
 
-def viewer(sub, hemis, maps, sampled, path):
+def viewer(sub, hemis, maps, sampled, no_data, path):
     parts = []
-    meta = {"subject": sub, "threshold": fl.Z_THRESHOLD, "vmax": VMAX,
+    meta = {"subject": sub, "threshold": fl.Z_THRESHOLD, "vmax": VMAX, "noData": NO_DATA,
+            "hatchMm": HATCH_MM, "weakSignal": WEAK_SIGNAL,
             "lut": np.round(lut() * 255).astype(int).tolist(), "hemis": {}, "maps": []}
     for h, d in hemis.items():
         meta["hemis"][h] = {
             "verts": chunk(parts, f"{h}.verts", d["verts"].astype(np.float32)),
             "faces": chunk(parts, f"{h}.faces", d["faces"].astype(np.uint32)),
             "gray": chunk(parts, f"{h}.gray", np.round(d["gray"] * 255).astype(np.uint8)),
+            "weak": chunk(parts, f"{h}.weak", (d["weak"] if d["weak"] is not None
+                                               else np.zeros(len(d["verts"]), bool)).astype(np.uint8)),
         }
     for task, contrast, title, paths in maps:
         entry = {"title": title, "versions": {}}
         for v in paths:
-            entry["versions"][v] = {h: chunk(parts, f"{task}.{contrast}.{v}.{h}",
-                                             np.round(np.clip(sampled[task, contrast, v][h], -327, 327) * 100)
-                                             .astype(np.int16)) for h in hemis}
+            entry["versions"][v] = {}
+            for h in hemis:
+                z = np.round(np.clip(sampled[task, contrast, v][h], -327, 327) * 100).astype(np.int16)
+                z[no_data[task, contrast, v][h]] = NO_DATA
+                entry["versions"][v][h] = chunk(parts, f"{task}.{contrast}.{v}.{h}", z)
         meta["maps"].append(entry)
     payload = base64.b64encode(gzip.compress(b"".join(parts), compresslevel=6)).decode()
     page = (TEMPLATE.replace("__SUBJECT__", html.escape(sub))
@@ -263,11 +301,19 @@ def subject(sub):
     out.mkdir(parents=True, exist_ok=True)
     hemis = {h: load_hemi(sub, h) for h in "LR"}
     table = lut()
-    sampled = {}
+    for h, d in hemis.items():
+        ratio = signal_ratio(sub, h)
+        d["weak"] = None if ratio is None else ratio < WEAK_SIGNAL
+    sampled, no_data = {}, {}
     for task, contrast, _, paths in maps:
         for v, p in paths.items():
             sampled[task, contrast, v] = {h: np.asarray(sf.sample(sub, p, h), dtype=np.float64) for h in "LR"}
-    print(f"sub-{sub}: {len(sampled)} maps sampled", flush=True)
+            img = nib.load(p)
+            inside = nib.Nifti1Image((np.asarray(img.dataobj) != 0).astype(np.float32), img.affine)
+            no_data[task, contrast, v] = {h: np.asarray(sf.sample(sub, inside, h)) < 0.5 for h in "LR"}
+    print(f"sub-{sub}: {len(sampled)} maps sampled; weak signal at "
+          + ", ".join(f"{h} {np.mean(d['weak']):.1%}" for h, d in hemis.items() if d["weak"] is not None)
+          + " of vertices", flush=True)
 
     views = [View(hemis, shown, d, u, 2 * PX_PER_MM) for _, shown, d, u in VIEWS]
     for task, contrast, title, paths in maps:
@@ -276,12 +322,13 @@ def subject(sub):
                 continue
             images = []
             for view in views:
-                rgb = np.vstack([colors(hemis[h]["gray"], sampled[task, contrast, v][h], table=table)
+                rgb = np.vstack([colors(flagged(hemis[h]["gray"], hemis[h]["verts"], no_data[task, contrast, v][h],
+                                                hemis[h]["weak"]), sampled[task, contrast, v][h], table=table)
                                  for h in view.shown])
                 images.append(view.draw(rgb))
             panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  {title}  ({label})",
                          out / f"sub-{sub}_task-{task}_contrast-{contrast}{suffix}_surface.png")
-    viewer(sub, hemis, maps, sampled, out / f"sub-{sub}_desc-3d_viewer.html")
+    viewer(sub, hemis, maps, sampled, no_data, out / f"sub-{sub}_desc-3d_viewer.html")
     print(f"sub-{sub}: done ({out})", flush=True)
 
 
@@ -333,6 +380,7 @@ select{font-size:14px;padding:4px}
 <div class="ticks"><span id="t0"></span><span>0</span><span id="t1"></span></div>
 <label class="block">Hemispheres</label>
 <div class="row"><label><input type="checkbox" id="showL" checked> left</label><label><input type="checkbox" id="showR" checked> right</label></div>
+<div class="row" style="margin-top:8px"><label><input type="checkbox" id="hatch" checked> hatch no data / weak signal</label></div>
 <label class="block">Views</label>
 <div class="views">
 <button data-view="Llat">Left lateral</button><button data-view="Rlat">Right lateral</button>
@@ -341,7 +389,7 @@ select{font-size:14px;padding:4px}
 <button data-view="front">Front</button><button data-view="back">Back</button>
 </div>
 <div id="readout">Drag to spin, scroll to zoom, right-drag to pan. Click the brain to read the z-value there.</div>
-<p class="note">z-values are averaged over 6 depths between the white and pial surfaces and drawn on the pial surface, the subject's own FreeSurfer reconstruction at full resolution. Thresholds are uncorrected; shuffled-label tests found more false positives than z &gt; 3.1 implies.</p>
+<p class="note">z-values are averaged over 6 depths between the white and pial surfaces and drawn on the pial surface, the subject's own FreeSurfer reconstruction at full resolution. Thresholds are uncorrected; shuffled-label tests found more false positives than z &gt; 3.1 implies. Hatched cortex has no data (outside the analysis mask) or weak BOLD signal (below 40% of this subject's median), mostly from signal loss near the sinuses and skull base: no color there does not mean no activation.</p>
 </div>
 <div id="view"><div id="loading">Loading surfaces…</div></div>
 </div>
@@ -401,7 +449,10 @@ function start(buffer) {
     group.add(mesh);
     geo.computeBoundingBox();
     box.union(geo.boundingBox);
-    hemis[h] = {mesh, verts, colors, gray:arr(c.gray), attr:geo.getAttribute("color")};
+    const stripe = new Uint8Array(verts.length / 3);
+    for (let i = 0; i < stripe.length; i++)
+      stripe[i] = Math.floor((verts[3*i] + verts[3*i+1] + verts[3*i+2]) / Math.sqrt(3) / (META.hatchMm / 2)) % 2 !== 0 ? 1 : 0;
+    hemis[h] = {mesh, verts, colors, gray:arr(c.gray), weak:arr(c.weak), stripe, attr:geo.getAttribute("color")};
   }
   const center = box.getCenter(new THREE.Vector3());
   group.position.copy(center).negate();
@@ -442,11 +493,15 @@ function start(buffer) {
     $("vmaxv").textContent = vmax.toFixed(1);
     $("t0").textContent = "-" + vmax.toFixed(0);
     $("t1").textContent = "+" + vmax.toFixed(0);
+    const hatch = $("hatch").checked;
     for (const [h, d] of Object.entries(hemis)) {
       const z = zvalues(v, h), c = d.colors, g = d.gray;
       for (let i = 0; i < g.length; i++) {
-        const zi = z ? z[i] / 100 : 0;
-        if (Math.abs(zi) > thr) {
+        const none = z && z[i] === META.noData;
+        const zi = z && !none ? z[i] / 100 : 0;
+        if (hatch && (none || d.weak[i]) && d.stripe[i] && Math.abs(zi) <= thr) {
+          c[3*i] = c[3*i+1] = c[3*i+2] = 0.38;
+        } else if (Math.abs(zi) > thr) {
           const k = Math.max(0, Math.min(255, Math.round((zi + vmax) / (2 * vmax) * 255)));
           c[3*i] = lut[k][0] / 255; c[3*i+1] = lut[k][1] / 255; c[3*i+2] = lut[k][2] / 255;
         } else {
@@ -498,8 +553,10 @@ function start(buffer) {
       `T1w (mm): <b>${p[3*i].toFixed(1)}, ${p[3*i+1].toFixed(1)}, ${p[3*i+2].toFixed(1)}</b>`];
     for (const v of ["smoothed", "unsmoothed"]) {
       const z = zvalues(v, h);
-      if (z) lines.push(`${v === "smoothed" ? "5 mm smoothed" : "unsmoothed"}: z = <b>${(z[i] / 100).toFixed(2)}</b>`);
+      if (z) lines.push(`${v === "smoothed" ? "5 mm smoothed" : "unsmoothed"}: ` +
+        (z[i] === META.noData ? "<b>no data</b> (outside the analysis mask)" : `z = <b>${(z[i] / 100).toFixed(2)}</b>`));
     }
+    if (hemis[h].weak[i]) lines.push("<b>weak BOLD signal</b> here (below 40% of the median): a missing response may be signal loss");
     $("readout").innerHTML = lines.join("<br>");
   }
 
@@ -549,6 +606,7 @@ function start(buffer) {
   $("vmax").addEventListener("input", recolor);
   $("showL").addEventListener("change", visibility);
   $("showR").addEventListener("change", visibility);
+  $("hatch").addEventListener("change", recolor);
   for (const b of document.querySelectorAll("[data-view]")) b.addEventListener("click", () => setView(b.dataset.view));
   window.addEventListener("resize", resize);
   resize();

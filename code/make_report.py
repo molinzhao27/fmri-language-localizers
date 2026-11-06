@@ -100,6 +100,9 @@ def main(sub):
                          "pial surface (FreeSurfer, native T1w space, full resolution; not inflated or "
                          "normalized). z-values are averaged over 6 depths between the white and pial surfaces "
                          "and shown where |z| &gt; 3.1, uncorrected. Left: 5 mm smoothed; right: unsmoothed. "
+                         "<b>Hatched</b> cortex has no data or weak BOLD signal (signal loss near the sinuses and "
+                         "skull base, mostly ventral temporal and orbitofrontal): no color there does not mean "
+                         "no activation. "
                          "The 3D model at the end shows the same maps and can be turned and zoomed.</p>")
             for r in rows:
                 pngs = [png for q, png in panels if q is r]

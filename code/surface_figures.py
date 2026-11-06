@@ -47,7 +47,8 @@ def anat(sub, suffix):
 def sample(sub, zmap, hemi):
     from nilearn import surface
 
-    return surface.vol_to_surf(str(zmap), str(anat(sub, f"hemi-{hemi}_pial.surf.gii")),
+    img = zmap if hasattr(zmap, "affine") else str(zmap)  # a path or an image
+    return surface.vol_to_surf(img, str(anat(sub, f"hemi-{hemi}_pial.surf.gii")),
                                inner_mesh=str(anat(sub, f"hemi-{hemi}_white.surf.gii")),
                                kind="depth", n_samples=6)
 

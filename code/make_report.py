@@ -76,46 +76,6 @@ def main(sub):
         for png in sorted(checks.glob(f"sub-{sub}_check-*.png")):
             parts.append(f"<a href='{rel(png)}'><img src='{rel(png)}' style='width:49%'></a>")
 
-    targeting = DERIV / "targeting" / f"sub-{sub}"
-    site_table = targeting / f"sub-{sub}_hemi-L_desc-arraysites.tsv"
-    if site_table.exists():
-        with site_table.open() as f:
-            rows = list(csv.DictReader(f, delimiter="\t"))
-        with (targeting / f"sub-{sub}_hemi-L_desc-atlascheck.tsv").open() as f:
-            check = list(csv.DictReader(f, delimiter="\t"))
-        present = rows[0].keys() if rows else []
-        cols = ["rank", "area", "T1w_x", "T1w_y", "T1w_z", "score_speech", "score_task", "reselected",
-                "articulation", "word_production", "sentence_production", "artic_vs_reading", "sentence_vs_event",
-                "rhyme_language"]
-        cols = [c for c in cols if c in present] + [c for c in present if c.endswith("_per_run")] + ["border_mm"]
-        parts.append("<h2>Candidate array sites (left precentral)</h2><p>4 x 4 mm footprints on the gyral crown "
-                     "inside HCP-MMP1 areas 6v, 55b and ventral 4 (next to 6v / 55b). <b>score_task</b> = mean "
-                     "footprint z of articulation, word and sentence production vs fixation (includes seeing, "
-                     "reading and eye movements); <b>score_speech</b> = articulation vs reading words and sentence "
-                     "production vs event judgment (visually matched). Sites need score_task &ge; 3.1 and are "
-                     "ranked by score_speech; no two footprints overlap. <b>reselected</b> = held-out folds that "
-                     "choose a site at the same place; per-run values are not independent (those runs chose the "
-                     "site). Treat these as candidate zones, not exact placements: maps are from 2.6 mm voxels "
-                     "and imagined speech. Coordinates are the footprint centre on the pial surface in T1w scanner space; "
-                     "the T1w-space site mask is <code>"
-                     f"{html.escape(rel(targeting / f'sub-{sub}_space-T1w_desc-arraysites_dseg.nii.gz'))}</code>. "
-                     "The atlas is placed by folding-based registration until MSMAll is available.</p>"
-                     + (table(rows, cols) if rows else "<p><b>No footprint meets the site rules.</b></p>"))
-        cv = targeting / f"sub-{sub}_hemi-L_desc-crossval.tsv"
-        if cv.exists():
-            with cv.open() as f:
-                parts.append("<p>Leave-one-run-out check: sites chosen without one ProdLoc run, scored on it "
-                             "(heldout_percentile = rank of the held-out score among all footprints):</p>"
-                             + table(list(csv.DictReader(f, delimiter="\t")),
-                                     ["heldout_run", "train_rank", "area", "train_score_speech",
-                                      "heldout_score_speech", "heldout_score_task", "heldout_percentile"]))
-        parts.append("<p>Atlas check (each area on its expected FreeSurfer gyrus; coarse: it cannot detect a "
-                     "misplaced border between areas on the same gyrus):</p>"
-                     + table(check, ["area", "fraction_in_expected", "result"]))
-        png = targeting / f"sub-{sub}_hemi-L_desc-arraysites.png"
-        if png.exists():
-            parts.append(f"<a href='{rel(png)}'><img src='{rel(png)}'></a>")
-
     first = DERIV / "firstlevel" / f"sub-{sub}"
     summary = first / f"sub-{sub}_summary.tsv"
     if summary.exists():

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Process one subject end to end, from BIDS data to a report page:
 #   scan quality (MRIQC) -> preprocessing (fMRIPrep) -> onset correction -> task GLMs -> sanity checks
-#   -> candidate array sites -> maps on the cortical surface -> report.
+#   -> maps on the cortical surface -> report.
 #
 # Usage, on the processing machine:
 #   code/process_subject.sh NNC004            start in the background and return immediately
@@ -40,30 +40,26 @@ step() { echo; echo "=== $(date '+%F %T') $*"; }
 trap 'step "FAILED (exit $?) - see the step log above"; echo FAILED >"$LOGS/sub-${sub}_status"' ERR
 echo RUNNING >"$LOGS/sub-${sub}_status"
 
-step "1/8 scan quality (MRIQC)"
+step "1/7 scan quality (MRIQC)"
 "$here/run_mriqc.sh" "$sub"
 
-step "2/8 preprocessing (fMRIPrep)"
+step "2/7 preprocessing (fMRIPrep)"
 "$here/run_fmriprep.sh" "${fast[@]}" "$sub"
 
-step "3/8 events (trigger offset, trimming)"
+step "3/7 events (trigger offset, trimming)"
 python3 "$here/shift_events.py" --subject "$sub"
 
-step "4/8 task GLMs"
+step "4/7 task GLMs"
 "$here/run_firstlevel.sh" "$sub"
 
-step "5/8 sanity checks (positive controls, null, timing)"
+step "5/7 sanity checks (positive controls, null, timing)"
 "$here/run_validate.sh" "$sub"
 
-step "6/8 candidate array sites (left precentral)"
-# Needs FreeSurfer surfaces (not with --fast) and the production task; the report omits it otherwise.
-"$here/run_target.sh" "$sub" || echo "array-site step skipped or failed; continuing to the report"
-
-step "7/8 maps on the cortical surface (report panels, 3D viewer)"
+step "6/7 maps on the cortical surface (report panels, 3D viewer)"
 # Needs FreeSurfer surfaces (not with --fast); the report falls back to slices without them.
 "$here/run_surface_report.sh" "$sub" || echo "surface step skipped or failed; continuing to the report"
 
-step "8/8 report"
+step "7/7 report"
 python3 "$here/make_report.py" "$sub"
 
 echo DONE >"$LOGS/sub-${sub}_status"

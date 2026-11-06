@@ -357,14 +357,14 @@ def fit_subject(sub):
                                    smoothing_fwhm=smoothing, noise_model=NOISE_MODEL, minimize_memory=True,
                                    n_jobs=1)
 
-        def fit(smoothing=SMOOTHING_FWHM):
+        def fit(smoothing=SMOOTHING_FWHM, per_run=True):
             joint = model(smoothing).fit([str(b) for b in bolds], events=events, confounds=confounds)
             runs = [model(smoothing).fit(str(b), events=e, confounds=c) for b, e, c in zip(bolds, events, confounds)
-                    ] if len(bolds) > 1 else []
+                    ] if per_run and len(bolds) > 1 else []
             return joint, runs
 
         glm, per_run = fit()
-        unsmoothed = fit(None)  # for the surface maps and array-site scoring
+        unsmoothed, _ = fit(None, per_run=False)  # for the surface maps
 
         for name, expr in spec["contrasts"].items():
             z = glm.compute_contrast(expr, output_type="z_score")
@@ -372,12 +372,8 @@ def fit_subject(sub):
             for old in out.glob(f"{stem}_run-*_stat-z.nii.gz"):  # from an earlier analysis with other runs
                 old.unlink()
             z.to_filename(out / f"{stem}_stat-z.nii.gz")
-            joint, runs = unsmoothed
-            joint.compute_contrast(expr, output_type="z_score").to_filename(
+            unsmoothed.compute_contrast(expr, output_type="z_score").to_filename(
                 out / f"{stem}_desc-unsmoothed_stat-z.nii.gz")
-            for i, (bold, m) in enumerate(zip(bolds, runs), 1):
-                m.compute_contrast(expr, output_type="z_score").to_filename(
-                    out / f"{stem}_run-{run_label(bold, i)}_desc-unsmoothed_stat-z.nii.gz")
             grid = (z.shape, z.affine.tobytes())
             if grid not in grid_masks and dseg_file is not None:
                 dseg = np.asarray(resample_to_img(dseg_file, z, interpolation="nearest",

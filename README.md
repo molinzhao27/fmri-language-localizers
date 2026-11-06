@@ -20,11 +20,12 @@ resumes after a failure. Each step can also be run on its own.
 | 3 | `shift_events.py` | analysis-ready events (onsets relative to the first volume; events after the scan dropped) |
 | 4 | `run_firstlevel.sh` → `firstlevel.py` | nilearn GLMs per task in T1w space: block regressors, SPM HRF, 5 mm smoothing, cosine high-pass (128 s; 256 s for ProdLoc, whose mirrored block order puts a condition's blocks ~250 s apart), AR(1), 12 motion + 5 aCompCor + FD > 0.9 mm spike regressors; fixed effects across runs. Every task is also fitted without smoothing (for step 6). `--check-design` reports how much the high-pass inflates each contrast's standard error |
 | 5 | `run_validate.sh` → `validate.py` | sensory/motor QC (button press, sound, written stimuli), label-shuffle null test (100 shuffles with the real design modelled; AR(1) vs AR(3)), onset-timing test |
-| 6 | `run_surface_report.sh` → `surface_report.py` | the main maps (5 mm smoothed and unsmoothed) on the participant's own pial surface: six-view panels for the report and a standalone 3D viewer (turn, zoom, threshold, click for z-values) |
+| 6 | `run_surface_report.sh` → `surface_report.py` | the main maps (5 mm smoothed and unsmoothed) on the participant's own pial surface: six-view panels for the report, a T1w/T2w myelin map, and a standalone 3D viewer (turn, zoom, threshold, click for z-values) |
 | 7 | `make_report.py` | one HTML page per participant linking every report and map |
 
 `run_figures.sh` → `surface_figures.py` draws each task's main contrast on every participant's
-inflated surface (the figures in `docs/figures/`). `code/extras/` holds animation scripts that
+inflated surface (the figures in `docs/figures/`). `package_reports.py OUT.zip` zips the report pages with everything they link to (no image volumes) for
+sharing; open `index.html` after unzipping. `code/extras/` holds animation scripts that
 are not part of the pipeline. `code/vendor/` has three.js r147 (MIT license), which the 3D viewer embeds
 so it works offline.
 

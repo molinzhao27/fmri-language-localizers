@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Zip the per-subject report pages with every file they link to, for sharing.
+
+Starts from derivatives/reports/sub-*.html, follows each local src/href (and the links inside any
+HTML page it reaches, such as the fMRIPrep and MRIQC reports and the 3D viewers), and writes a zip
+with an index.html at the top. Image volumes (NIfTI, GIFTI) are left out. Every link inside the zip
+is checked to resolve; missing targets are listed and the zip is not written.
+
+Usage: package_reports.py OUT.zip
+"""
+
+import html
+import os
+import re
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parent.parent)
+DERIV = ROOT / "derivatives"
+LINK = re.compile(r"""(?:src|href)\s*=\s*["']([^"'#?]+)""", re.I)
+SKIP = (".nii", ".nii.gz", ".gii", ".mgz", ".h5")
+
+
+def links(page):
+    text = page.read_text(errors="ignore")
+    for target in LINK.findall(text):
+        if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I):  # http:, data:, mailto:, javascript:
+            continue
+        yield (page.parent / html.unescape(target)).resolve()
+
+
+def main():
+    out = Path(sys.argv[1])
+    reports = sorted((DERIV / "reports").glob("sub-*.html"))
+    files, missing, todo = set(reports), set(), list(reports)
+    while todo:
+        page = todo.pop()
+        for target in links(page):
+            if target.name.endswith(SKIP) or target in files:
+                continue
+            if not target.is_file():
+                missing.add((page.relative_to(ROOT), target))
+                continue
+            if ROOT not in target.parents:
+                continue
+            files.add(target)
+            if target.suffix == ".html":
+                todo.append(target)
+    if missing:
+        for page, target in sorted(missing):
+            print(f"missing: {target} (linked from {page})")
+        sys.exit(1)
+    index = ("<!doctype html><meta charset='utf-8'><title>fMRI reports</title>"
+             "<body style='font-family:sans-serif;margin:2em'><h1>fMRI reports</h1><ul>"
+             + "".join(f"<li><a href='derivatives/reports/{r.name}'>{r.stem}</a></li>" for r in reports)
+             + "</ul><p>Each page has the surface maps, the myelin map and, at the end, an interactive 3D "
+               "model (drag to turn, scroll to zoom). The 3D model also opens on its own from "
+               "derivatives/surface/. Unzip first, then open in Chrome, Firefox or Safari.</p></body>")
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        z.writestr("index.html", index)
+        for f in sorted(files):
+            z.write(f, f.relative_to(ROOT))
+    print(f"{out}: {len(files)} files + index.html, {out.stat().st_size / 1e6:.0f} MB")
+
+
+if __name__ == "__main__":
+    main()

@@ -164,9 +164,16 @@ def runs_for(sub, task):
     return sorted(FMRIPREP.glob(f"sub-{sub}/**/func/sub-{sub}_*task-{task}_*space-T1w_desc-preproc_bold.nii.gz"))
 
 
-def run_label(bold, index):
-    match = re.search(r"_run-([a-zA-Z0-9]+)_", bold.name)
-    return match.group(1) if match else f"{index:02d}"
+def run_labels(bolds):
+    """Output label per run: run-XX, plus ses/acq/dir/echo where they differ between the runs, so
+    run-01 of two sessions doesn't overwrite the other."""
+    ents = [dict(re.findall(r"_(ses|acq|dir|rec|echo|run)-([a-zA-Z0-9]+)", "_" + b.name.split("_space-")[0]))
+            for b in bolds]
+    for i, e in enumerate(ents, 1):
+        e.setdefault("run", f"{i:02d}")
+    keys = [k for k in ("ses", "acq", "dir", "rec", "echo") if len({e.get(k) for e in ents}) > 1] + ["run"]
+    labels = ["_".join(f"{k}-{e[k]}" for k in keys if k in e) for e in ents]
+    return labels if len(set(labels)) == len(labels) else [f"run-{i:02d}" for i in range(1, len(bolds) + 1)]
 
 
 def contrast_conditions(spec):
@@ -263,9 +270,10 @@ def laterality(zmap, masks, brain):
 
 
 def dice(a, b):
-    if a.shape != b.shape:  # tasks acquired at different resolutions
+    """Overlap of z > threshold between two z-map images; NaN if they are on different grids."""
+    if a.shape != b.shape or not np.allclose(a.affine, b.affine, atol=1e-3):
         return np.nan
-    a, b = a > Z_THRESHOLD, b > Z_THRESHOLD
+    a, b = a.get_fdata() > Z_THRESHOLD, b.get_fdata() > Z_THRESHOLD
     return round(2 * (a & b).sum() / (a.sum() + b.sum()), 2) if a.sum() + b.sum() else np.nan
 
 
@@ -369,8 +377,10 @@ def fit_subject(sub):
         for name, expr in spec["contrasts"].items():
             z = glm.compute_contrast(expr, output_type="z_score")
             stem = f"sub-{sub}_task-{task}_contrast-{name}"
-            for old in out.glob(f"{stem}_run-*_stat-z.nii.gz"):  # from an earlier analysis with other runs
-                old.unlink()
+            per_run_name = re.compile(rf"{re.escape(stem)}(_(ses|acq|dir|rec|echo|run)-[a-zA-Z0-9]+)+_stat-z\.nii\.gz")
+            for old in out.iterdir():  # from an earlier analysis with other runs
+                if per_run_name.fullmatch(old.name):
+                    old.unlink()
             z.to_filename(out / f"{stem}_stat-z.nii.gz")
             unsmoothed.compute_contrast(expr, output_type="z_score").to_filename(
                 out / f"{stem}_desc-unsmoothed_stat-z.nii.gz")
@@ -381,7 +391,7 @@ def fit_subject(sub):
                 grid_masks[grid] = roi_masks(dseg, z.affine)
             masks = grid_masks.get(grid)
             zdata = z.get_fdata()
-            zmaps[(task, name)] = zdata
+            zmaps[(task, name)] = z
             row = {"subject": sub, "task": task, "contrast": name, "runs": len(bolds),
                    "fd_spikes": sum(spikes), "nvox_z>3.1": int((zdata > Z_THRESHOLD).sum()),
                    "peak_z": round(float(zdata.max()), 2),
@@ -390,9 +400,9 @@ def fit_subject(sub):
                 row.update(laterality(zdata, masks, brain))
             if per_run:
                 run_maps = [m.compute_contrast(expr, output_type="z_score") for m in per_run]
-                for i, (bold, rz) in enumerate(zip(bolds, run_maps), 1):
-                    rz.to_filename(out / f"{stem}_run-{run_label(bold, i)}_stat-z.nii.gz")
-                pairs = [dice(a.get_fdata(), b.get_fdata()) for a, b in combinations(run_maps, 2)]
+                for label, rz in zip(run_labels(bolds), run_maps):
+                    rz.to_filename(out / f"{stem}_{label}_stat-z.nii.gz")
+                pairs = [dice(a, b) for a, b in combinations(run_maps, 2)]
                 row["run_dice"] = round(float(np.nanmean(pairs)), 2) if pairs else np.nan
             figure(z, str(t1w) if t1w else None, out / "figures" / f"{stem}.png",
                    f"sub-{sub} {task}: {name}")

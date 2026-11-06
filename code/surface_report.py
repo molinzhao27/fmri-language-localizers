@@ -423,8 +423,12 @@ function start(buffer) {
   function version() {
     const m = META.maps[mapSel.value];
     const want = document.querySelector("input[name=version]:checked").value;
-    for (const r of document.querySelectorAll("input[name=version]")) r.disabled = !(r.value in m.versions);
-    return want in m.versions ? want : Object.keys(m.versions)[0];
+    const shown = want in m.versions ? want : Object.keys(m.versions)[0];
+    for (const r of document.querySelectorAll("input[name=version]")) {
+      r.disabled = !(r.value in m.versions);
+      r.checked = r.value === shown;  // the checked button always names the map on screen
+    }
+    return shown;
   }
 
   function zvalues(v, h) {

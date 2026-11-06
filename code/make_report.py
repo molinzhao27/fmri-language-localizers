@@ -17,7 +17,8 @@ from pathlib import Path
 ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parent.parent)
 DERIV = ROOT / "derivatives"
 COLUMNS = ["task", "contrast", "runs", "fd_spikes", "nvox_z>3.1", "peak_z", "LI_all", "LI_IFG",
-           "LI_temporal", "LI_precentral", "LI_ventral_precentral", "peakz_L_ventral_precentral", "run_dice"]
+           "LI_temporal", "nvox_R_precentral", "peakz_R_precentral", "nvox_L_temporal_lobe",
+           "peakz_L_temporal_lobe", "nvox_R_temporal_lobe", "peakz_R_temporal_lobe", "run_dice"]
 IQMS = [("fd_mean", "mean FD (mm)", "{:.2f}"), ("fd_perc", "% vols FD>0.2", "{:.0f}"),
         ("tsnr", "tSNR", "{:.0f}"), ("aor", "outlier fraction", "{:.3f}"),
         ("cnr", "CNR (anat)", "{:.2f}"), ("cjv", "CJV (anat)", "{:.2f}"), ("snr_total", "SNR (anat)", "{:.1f}")]
@@ -82,8 +83,9 @@ def main(sub):
         with summary.open() as f:
             rows = list(csv.DictReader(f, delimiter="\t"))
         parts.append("<h2>Activation summary</h2><p>Voxels at z &gt; 3.1. LI = laterality index "
-                     "(+1 left only, -1 right only) over suprathreshold voxels; run_dice = overlap between "
-                     "runs of the same task.</p>" + table(rows, COLUMNS))
+                     "(+1 left only, -1 right only) over suprathreshold voxels; nvox/peakz_R_precentral = right "
+                     "precentral gyrus; temporal_lobe = all FreeSurfer temporal labels, per hemisphere; "
+                     "run_dice = overlap between runs of the same task.</p>" + table(rows, COLUMNS))
         overlap = first / f"sub-{sub}_task-overlap.tsv"
         if overlap.exists() and overlap.stat().st_size > 3:
             with overlap.open() as f:

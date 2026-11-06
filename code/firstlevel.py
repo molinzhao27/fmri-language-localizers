@@ -109,6 +109,10 @@ LANGUAGE_ROIS = {
     "precentral": [24],
     "insula": [35],
 }
+# Areas for surgical planning, reported per hemisphere but kept out of LI_all.
+PLANNING_ROIS = {
+    "temporal_lobe": [1, 6, 7, 9, 15, 16, 30, 33, 34],  # all Desikan-Killiany temporal labels
+}
 PRECENTRAL = 24  # its ventral half (below the gyrus's median height) holds the face/larynx motor areas
 
 CONFOUNDS = [f"{p}{a}" for p in ("trans_", "rot_") for a in "xyz"]
@@ -243,8 +247,10 @@ def check_design(subjects):
 
 
 def roi_masks(dseg, affine):
-    """(left, right) boolean masks per ROI on the z-map grid, plus all ROIs and ventral precentral."""
+    """(left, right) boolean masks per ROI on the z-map grid, plus all language ROIs, the planning
+    ROIs and ventral precentral."""
     rois = dict(LANGUAGE_ROIS, all=sum(LANGUAGE_ROIS.values(), []))
+    rois.update(PLANNING_ROIS)
     masks = {name: (np.isin(dseg, [1000 + n for n in labels]), np.isin(dseg, [2000 + n for n in labels]))
              for name, labels in rois.items()}
     height = apply_affine(affine, np.indices(dseg.shape).reshape(3, -1).T)[:, 2].reshape(dseg.shape)
@@ -287,16 +293,17 @@ def figure(zmap_img, t1w, path, title):
 
 
 def sagittal_slices(dseg_file):
-    """Left-hemisphere sagittal positions (mm) across the precentral gyrus, lateral to medial,
+    """Right-hemisphere sagittal positions (mm) across the precentral gyrus, lateral to medial,
     plus one near the midline for the supplementary motor area."""
     img = nib.load(dseg_file)
     data = np.asarray(img.dataobj)
     x_of = lambda label: apply_affine(img.affine, np.argwhere(data == label))[:, 0]
     left, right = x_of(1000 + PRECENTRAL), x_of(2000 + PRECENTRAL)
-    lateral_end = np.percentile(left, 2) if left.mean() < right.mean() else np.percentile(left, 98)
-    medial_end = np.percentile(left, 60) if left.mean() < right.mean() else np.percentile(left, 40)
+    outward = 1 if right.mean() > left.mean() else -1  # +1 when right is +x (RAS)
+    lateral_end = np.percentile(right, 98 if outward > 0 else 2)
+    medial_end = np.percentile(right, 40 if outward > 0 else 60)
     midline = (left.mean() + right.mean()) / 2
-    sma = midline - 5 if left.mean() < right.mean() else midline + 5
+    sma = midline + 5 * outward
     return [round(float(x), 1) for x in np.linspace(lateral_end, medial_end, 6)] + [round(float(sma), 1)]
 
 
@@ -328,7 +335,7 @@ def fit_subject(sub):
         from nilearn.image import math_img
 
         cuts = sagittal_slices(dseg_file)
-        precentral_img = math_img(f"img == {1000 + PRECENTRAL}", img=str(dseg_file))
+        precentral_img = math_img(f"img == {2000 + PRECENTRAL}", img=str(dseg_file))
 
     for task, spec in TASKS.items():
         bolds = runs_for(sub, task)
@@ -409,7 +416,7 @@ def fit_subject(sub):
             if dseg_file is not None:
                 sagittal_figure(z, str(t1w) if t1w else None, precentral_img, cuts,
                                 out / "figures" / f"{stem}_view-sagittal.png",
-                                f"sub-{sub} {task}: {name} (left hemisphere; cyan = precentral gyrus)")
+                                f"sub-{sub} {task}: {name} (right hemisphere; cyan = precentral gyrus)")
             rows.append(row)
         print(f"sub-{sub} {task}: {len(bolds)} run(s) done", flush=True)
 

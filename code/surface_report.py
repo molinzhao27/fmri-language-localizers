@@ -553,7 +553,7 @@ function start(buffer) {
   window.addEventListener("resize", resize);
   resize();
   recolor();
-  setView("Llat");
+  setView("Rlat");
 }
 </script>
 </body></html>

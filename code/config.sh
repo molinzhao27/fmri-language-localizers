@@ -13,7 +13,7 @@ DERIV="$PROJECT/derivatives"
 WORK="$PROJECT/work"
 LOGS="$PROJECT/logs"
 CONTAINERS="$SOFTWARE/containers"
-FS_LICENSE="$HOME/.freesurfer/license.txt"
+FS_LICENSE=${FS_LICENSE:-$HOME/.freesurfer/license.txt}
 
 FMRIPREP_VERSION=25.2.7
 MRIQC_VERSION=24.0.2
@@ -29,6 +29,30 @@ export APPTAINERENV_PROJECT="$PROJECT"
 BINDS=(-B "$PROJECT" -B "$SOFTWARE/cache" -B "$CODE")
 mkdir -p "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR" "$APPTAINERENV_TEMPLATEFLOW_HOME" \
     "$APPTAINERENV_MPLCONFIGDIR" "$DERIV" "$WORK" "$LOGS"
+
+# How the tools are started. Where Apptainer is installed (the PC), each step runs in an image.
+# Elsewhere the script is taken to be running inside the fMRIPrep or MRIQC Docker container already
+# (vast-3, where the job queue starts each job with `docker exec`), so the tools are called directly.
+if command -v apptainer >/dev/null 2>&1; then
+    FMRIPREP=(apptainer run --cleanenv "${BINDS[@]}" -B "$FS_LICENSE":/opt/freesurfer/license.txt "$FMRIPREP_SIF")
+    MRIQC=(apptainer run --cleanenv "${BINDS[@]}" "$MRIQC_SIF")
+    FS_LICENSE_IN_IMAGE=/opt/freesurfer/license.txt
+else
+    FMRIPREP=(fmriprep)
+    MRIQC=(mriqc)
+    FS_LICENSE_IN_IMAGE=$FS_LICENSE
+    export MPLCONFIGDIR="$APPTAINERENV_MPLCONFIGDIR"  # the images' own TemplateFlow copy is used as it is
+fi
+
+# Python in the fMRIPrep image (it ships nilearn), with code/ importable and 4 threads per process.
+image_python() {
+    if command -v apptainer >/dev/null 2>&1; then
+        APPTAINERENV_OMP_NUM_THREADS=4 APPTAINERENV_OPENBLAS_NUM_THREADS=4 APPTAINERENV_MKL_NUM_THREADS=4 \
+            APPTAINERENV_PYTHONPATH="$CODE" apptainer exec --cleanenv "${BINDS[@]}" "$FMRIPREP_SIF" python "$@"
+    else
+        OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONPATH="$CODE" python "$@"
+    fi
+}
 
 # Ryzen 7 9800X3D: 16 threads, 30 GB RAM. Override to share the machine between jobs,
 # e.g. TOTAL_THREADS=4 TOTAL_MEM_MB=6000 code/run_mriqc.sh

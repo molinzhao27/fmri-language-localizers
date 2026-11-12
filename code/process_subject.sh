@@ -7,6 +7,7 @@
 #   code/process_subject.sh NNC004            start in the background and return immediately
 #   code/process_subject.sh --fast NNC004     same, skipping FreeSurfer surfaces (~1 h instead of ~4 h)
 #   PROJECT=/mnt/bigd/patients code/process_subject.sh P001    use a different dataset folder
+#   code/process_subject.sh --foreground NNC004   stay in the foreground and write to the terminal, for a job queue
 #
 # The subject must already be in $PROJECT/rawdata as BIDS (sub-<label>/ses-*/...).
 # Progress: $PROJECT/logs/sub-<label>_pipeline.log. Result: $PROJECT/derivatives/reports/sub-<label>.html
@@ -16,8 +17,15 @@ here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/config.sh"
 
 fast=()
-if [[ "${1:-}" == --fast ]]; then fast=(--fast); shift; fi
-(($# == 1)) || { sed -n '2,13p' "$0" >&2; exit 1; }
+while [[ "${1:-}" == --* ]]; do
+    case $1 in
+        --fast) fast=(--fast) ;;
+        --foreground) _PIPELINE_CHILD=1 ;;
+        *) sed -n '2,14p' "$0" >&2; exit 1 ;;
+    esac
+    shift
+done
+(($# == 1)) || { sed -n '2,14p' "$0" >&2; exit 1; }
 sub=${1#sub-}
 [[ -d "$BIDS/sub-$sub" ]] || { echo "no $BIDS/sub-$sub" >&2; exit 1; }
 
@@ -41,7 +49,13 @@ trap 'step "FAILED (exit $?) - see the step log above"; echo FAILED >"$LOGS/sub-
 echo RUNNING >"$LOGS/sub-${sub}_status"
 
 step "1/7 scan quality (MRIQC)"
-"$here/run_mriqc.sh" "$sub"
+if command -v apptainer >/dev/null 2>&1 || command -v mriqc >/dev/null 2>&1; then
+    "$here/run_mriqc.sh" "$sub"
+else
+    # Inside the fMRIPrep container there is no MRIQC; its metrics appear in the report once
+    # run_mriqc.sh has run in the MRIQC container and make_report.py is run again.
+    echo "skipped here: run code/run_mriqc.sh $sub in the MRIQC container, then code/make_report.py $sub"
+fi
 
 step "2/7 preprocessing (fMRIPrep)"
 "$here/run_fmriprep.sh" "${fast[@]}" "$sub"

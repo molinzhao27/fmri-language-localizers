@@ -34,10 +34,9 @@ for sub in "$@"; do
         sdc=(--ignore fieldmaps)
     fi
     echo "sub-$sub: $threads threads ($omp per step), $mem MB, log $log${sdc:+ (no linked fieldmaps: fieldmap-less correction)}"
-    apptainer run --cleanenv "${BINDS[@]}" -B "$FS_LICENSE":/opt/freesurfer/license.txt \
-        "$FMRIPREP_SIF" "$BIDS" "$DERIV/fmriprep" participant \
+    "${FMRIPREP[@]}" "$BIDS" "$DERIV/fmriprep" participant \
         --participant-label "$sub" \
-        --fs-license-file /opt/freesurfer/license.txt \
+        --fs-license-file "$FS_LICENSE_IN_IMAGE" \
         --output-spaces T1w MNI152NLin2009cAsym:res-2 fsnative \
         --use-syn-sdc warn "${sdc[@]}" \
         --nprocs "$threads" --omp-nthreads "$omp" --mem-mb "$mem" \

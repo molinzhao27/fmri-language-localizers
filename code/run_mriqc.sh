@@ -8,7 +8,7 @@ common=(--nprocs "$TOTAL_THREADS" --omp-nthreads $((TOTAL_THREADS < 4 ? TOTAL_TH
     -w "$WORK/mriqc" --no-sub --notrack)
 
 run() {
-    apptainer run --cleanenv "${BINDS[@]}" "$MRIQC_SIF" "$BIDS" "$out" "$@"
+    "${MRIQC[@]}" "$BIDS" "$out" "$@"
 }
 
 if (($#)); then

@@ -45,3 +45,20 @@ PROJECT=/path/to/other/dataset code/process_subject.sh P001
 ```
 
 Progress goes to `logs/sub-<label>_pipeline.log`, the report to `derivatives/reports/sub-<label>.html`.
+
+### Without Apptainer: inside the Docker images
+
+Where Apptainer is not installed, the scripts assume they are already running inside the
+`nipreps/fmriprep` image (or, for `run_mriqc.sh`, the `nipreps/mriqc` image) and call the tools
+directly. Start one long-lived container from each image with the dataset folder mounted, set
+`PROJECT`, `SOFTWARE` and `FS_LICENSE` (path of the FreeSurfer license inside the container), and run
+one job per participant so participants are processed side by side:
+
+```
+docker exec -e PROJECT=/workspace/fMRI -e SOFTWARE=/workspace/fMRI -e FS_LICENSE=/workspace/freesurfer_license.txt \
+    -e TOTAL_THREADS=6 -e TOTAL_MEM_MB=9000 fmri /workspace/fMRI/code/process_subject.sh --foreground NNC004
+docker exec ... fmri-mriqc /workspace/fMRI/code/run_mriqc.sh NNC004     # MRIQC has its own image
+docker exec ... fmri python3 /workspace/fMRI/code/make_report.py NNC004  # again, to add MRIQC's table
+```
+
+`--foreground` keeps the run attached and writes progress to the terminal, for a job queue.

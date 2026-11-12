@@ -3,5 +3,4 @@
 set -euo pipefail
 source "$(dirname "$0")/config.sh"
 
-export APPTAINERENV_OMP_NUM_THREADS=4 APPTAINERENV_OPENBLAS_NUM_THREADS=4 APPTAINERENV_MKL_NUM_THREADS=4
-apptainer exec --cleanenv "${BINDS[@]}" "$FMRIPREP_SIF" python "$CODE/firstlevel.py" "$@"
+image_python "$CODE/firstlevel.py" "$@"

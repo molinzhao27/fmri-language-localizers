@@ -39,32 +39,54 @@ FD_SPIKE_MM = 0.9
 Z_THRESHOLD = 3.1  # voxelwise p < 0.001, one-sided
 
 # Conditions not listed are left unmodelled and form the implicit baseline.
+# "contrasts" are the named maps that get a row in the summary table, figures and per-run maps.
+# "labels" names the conditions that can be compared and "baseline" the unmodelled one (key, name):
+# pairs() lists every pair of them, and each pair's z-map is written for the 3D viewer.
 TASKS = {
     "readinglocalizer": {
+        "title": "Reading localizer",
         "conditions": {"sentence": ["sentence"], "nonword": ["nonword"]},
         "contrasts": {"sentence_gt_nonword": "sentence - nonword"},
+        "labels": {"sentence": "sentences", "nonword": "nonwords"},
+        "baseline": ("fix", "fixation"),
     },
     "auditorylocalizer": {
+        "title": "Auditory localizer",
         "conditions": {"intact": ["intact"], "degraded": ["degraded"]},
         "contrasts": {"intact_gt_degraded": "intact - degraded"},
+        "labels": {"intact": "intact speech", "degraded": "degraded speech"},
+        "baseline": ("fix", "fixation"),
     },
     "almsemanticvisual": {
+        "title": "ALM semantic",
         "conditions": {"language": ["language_match", "language_mismatch"]},
         "contrasts": {"language_gt_control": "language"},
+        "labels": {"language": "language blocks"},
+        "baseline": ("control", "control blocks"),
     },
     "almrhymevisual": {
+        "title": "ALM rhyme",
         "conditions": {"language": ["language_match", "language_mismatch"]},
         "contrasts": {"language_gt_control": "language"},
+        "labels": {"language": "language blocks"},
+        "baseline": ("control", "control blocks"),
     },
     "almsentencecompletion": {
+        "title": "ALM sentence completion",
         "conditions": {"task": ["task"]},
         "contrasts": {"task_gt_control": "task"},
+        "labels": {"task": "sentence completion blocks"},
+        "baseline": ("control", "control blocks"),
     },
     "almwordgeneration": {
+        "title": "ALM word generation",
         "conditions": {"task": ["task"]},
         "contrasts": {"task_gt_control": "task"},
+        "labels": {"task": "word generation blocks"},
+        "baseline": ("control", "control blocks"),
     },
     "production": {
+        "title": "ProdLoc (production localizer)",
         # The 2 s instruction before each block is logged inside the row before it (the previous
         # block's last trial, or a fixation period); instruction_screens() splits it out so it gets
         # its own nuisance regressor.
@@ -77,7 +99,6 @@ TASKS = {
             "wprod_gt_artic": "wprod - artic",
             "sprod_gt_scomp": "sprod - scomp",
             "scomp_gt_wcomp": "scomp - wcomp",
-            "sprod_gt_evsem": "sprod - evsem",
             # Speech production against a visually matched condition: nonwords vs read word lists
             # (both 3-4 item letter strings), event description vs event judgment (same photographs).
             "artic_gt_wcomp": "artic - wcomp",
@@ -87,14 +108,21 @@ TASKS = {
             "wprod_gt_fix": "wprod",
             "speech_gt_comprehension": "(sprod + wprod + artic) / 3 - (scomp + wcomp) / 2",
         },
+        "labels": {"sprod": "sentence production", "wprod": "word production", "artic": "nonword articulation",
+                   "scomp": "sentence reading", "wcomp": "word-list reading",
+                   "evsem": "event judgment (indoor/outdoor)"},
+        "baseline": ("fix", "fixation"),
     },
     "syllableseq": {
+        "title": "Syllable sequencing",
         # Four heard syllables repeated covertly, as a whole sequence after the fourth or one at a
         # time. A block is a 1 s cue sign, 1 s of silence and two 4 s trials, then 10 s of rest; the
         # cue is the same in both conditions and is left unmodelled with the rest.
         "conditions": {"repeat_sequence": ["repeat_sequence"], "repeat_unit": ["repeat_unit"]},
         "contrasts": {"sequence_gt_unit": "repeat_sequence - repeat_unit",
                       "sequence_gt_rest": "repeat_sequence", "unit_gt_rest": "repeat_unit"},
+        "labels": {"repeat_sequence": "whole sequence", "repeat_unit": "one syllable at a time"},
+        "baseline": ("rest", "rest"),
     },
 }
 
@@ -200,9 +228,31 @@ def run_labels(bolds):
     return labels if len(set(labels)) == len(labels) else [f"run-{i:02d}" for i in range(1, len(bolds) + 1)]
 
 
+def pairs(spec):
+    """Every pair of the task's labelled conditions and its baseline, as (a, b, contrast, expression)
+    for the map a > b. A pair that is already one of the task's contrasts keeps that name and
+    direction; the others are named a_gt_b. The map for b > a is the same map with the sign flipped."""
+    base = spec["baseline"][0]
+    named = {expr.replace(" ", ""): name for name, expr in spec["contrasts"].items()}
+    out = []
+    for a, b in combinations([*spec["labels"], base], 2):  # the baseline comes last, so it is always b
+        if b == base:
+            out.append((a, b, named.get(a, f"{a}_gt_{b}"), a))
+        elif f"{b}-{a}" in named:
+            out.append((b, a, named[f"{b}-{a}"], f"{b} - {a}"))
+        else:
+            out.append((a, b, named.get(f"{a}-{b}", f"{a}_gt_{b}"), f"{a} - {b}"))
+    return out
+
+
+def all_contrasts(spec):
+    """The task's named contrasts plus one for every pair of conditions (see pairs)."""
+    return {**spec["contrasts"], **{name: expr for _, _, name, expr in pairs(spec)}}
+
+
 def contrast_conditions(spec):
     """Conditions named in any of the task's contrasts; every run needs all of them."""
-    return {c for c in spec["conditions"] if any(re.search(rf"\b{c}\b", e) for e in spec["contrasts"].values())}
+    return {c for c in spec["conditions"] if any(re.search(rf"\b{c}\b", e) for e in all_contrasts(spec).values())}
 
 
 def events_for(bold):
@@ -438,6 +488,12 @@ def fit_subject(sub):
                                 out / "figures" / f"{stem}_view-sagittal.png",
                                 f"sub-{sub} {task}: {name} (right hemisphere; cyan = precentral gyrus)")
             rows.append(row)
+        for name, expr in all_contrasts(spec).items():  # the other pairs of conditions: maps only
+            if name not in spec["contrasts"]:
+                stem = f"sub-{sub}_task-{task}_contrast-{name}"
+                glm.compute_contrast(expr, output_type="z_score").to_filename(out / f"{stem}_stat-z.nii.gz")
+                unsmoothed.compute_contrast(expr, output_type="z_score").to_filename(
+                    out / f"{stem}_desc-unsmoothed_stat-z.nii.gz")
         print(f"sub-{sub} {task}: {len(bolds)} run(s) done", flush=True)
 
     summary = pd.DataFrame(rows)

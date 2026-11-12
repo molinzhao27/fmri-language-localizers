@@ -108,7 +108,7 @@ def fit_subject(sub):
                                                    high_pass=fl.high_pass(spec), add_regs=conf.to_numpy(),
                                                    add_reg_names=list(conf.columns))
                 labels, results = run_glm(y[valid].T, X.to_numpy(), noise_model=fl.NOISE_MODEL)
-                for name, expr in spec["contrasts"].items():
+                for name, expr in fl.all_contrasts(spec).items():
                     con = compute_contrast(labels, results, expression_to_contrast_vector(expr, list(X.columns)))
                     totals.setdefault(name, []).append((con, valid))
             for name, runs in totals.items():

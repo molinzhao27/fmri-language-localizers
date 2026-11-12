@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """One HTML page per subject linking every quality report and showing the activation maps.
 
-Writes derivatives/reports/sub-<label>.html. Links are relative, so the whole derivatives/ folder
-can be copied elsewhere and opened in a browser.
+Writes derivatives/reports/sub-<label>.html, copies docs/report_guide.html (a reading guide
+whose images point at these reports) to derivatives/reports/guide.html, and writes
+derivatives/reports/viewer.html: every participant's 3D viewer on one page, with a menu to switch
+between them. Links are relative, so
+the whole derivatives/ folder can be copied elsewhere and opened in a browser.
 
 Usage: make_report.py SUBJECT
 """
@@ -11,6 +14,7 @@ import csv
 import html
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -19,7 +23,7 @@ DERIV = ROOT / "derivatives"
 COLUMNS = ["task", "contrast", "runs", "fd_spikes", "nvox_z>3.1", "peak_z", "LI_all", "LI_IFG",
            "LI_temporal", "nvox_R_precentral", "peakz_R_precentral", "nvox_L_temporal_lobe",
            "peakz_L_temporal_lobe", "nvox_R_temporal_lobe", "peakz_R_temporal_lobe", "run_dice"]
-IQMS = [("fd_mean", "mean FD (mm)", "{:.2f}"), ("fd_perc", "% vols FD>0.2", "{:.0f}"),
+IQMS = [("fd_mean", "mean FD (mm)", "{:.2f}"), ("fd_perc", "% vols FD>0.2", "{:.1f}"),
         ("tsnr", "tSNR", "{:.0f}"), ("aor", "outlier fraction", "{:.3f}"),
         ("cnr", "CNR (anat)", "{:.2f}"), ("cjv", "CJV (anat)", "{:.2f}"), ("snr_total", "SNR (anat)", "{:.1f}")]
 
@@ -35,10 +39,113 @@ def table(rows, columns):
     return f"<table><tr>{head}</tr>{body}</table>"
 
 
+VIEWER_PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D viewer</title>
+<style>
+html,body{margin:0;height:100%}
+body{display:flex;flex-direction:column;font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;color:#222}
+#bar{flex:none;display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:6px 14px;background:#fff;border-bottom:1px solid #ddd}
+#bar select{font-size:15px;padding:3px 6px}
+#bar button{font-size:15px;padding:2px 10px;border:1px solid #ccc;background:#fafafa;border-radius:4px;cursor:pointer}
+#bar .hint{color:#666;font-size:12px}
+#frames{flex:1;position:relative;background:#f4f4f2}
+#wait{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#666;font-size:16px}
+iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+</style></head><body>
+<div id="bar">
+<label for="who"><b>Participant</b></label>
+<button id="prev" type="button" title="Previous participant">&#8249;</button>
+<select id="who"></select>
+<button id="next" type="button" title="Next participant">&#8250;</button>
+<a id="report" href="#">Report</a>
+<span class="hint">The task, conditions, threshold and camera angle are kept when you switch participant.</span>
+</div>
+<div id="frames"><div id="wait"></div></div>
+<div id="list" hidden>__LIST__</div>
+<script>
+const items = [...document.querySelectorAll("#list a")].map(a => ({sub:a.textContent, url:a.getAttribute("href")}));
+const who = document.getElementById("who"), holder = document.getElementById("frames");
+for (const it of items) who.add(new Option("sub-" + it.sub, it.sub));
+const KEEP = 3;  // viewers kept loaded, so going back to a recent participant is instant
+const frames = {};  // participant -> {el, ready, pending settings, last shown}
+let current = null, clock = 0;
+
+function send(sub, state) {  // hand settings to a viewer, now or once it has loaded
+  const f = frames[sub];
+  if (f.ready) f.el.contentWindow.postMessage({type:"setState", state}, "*");
+  else f.pending = state;
+}
+
+function choose(sub) {
+  if (sub === current || !items.some(it => it.sub === sub)) return;
+  const before = frames[current];
+  current = sub;
+  who.value = sub;
+  history.replaceState(null, "", "#" + sub);
+  document.getElementById("report").setAttribute("href", "sub-" + sub + ".html");
+  document.getElementById("wait").textContent = "Loading sub-" + sub + "…";
+  if (!frames[sub]) {
+    const el = document.createElement("iframe");
+    el.title = "3D viewer, sub-" + sub;
+    el.src = items.find(it => it.sub === sub).url;
+    holder.appendChild(el);
+    frames[sub] = {el, ready:false, pending:null};
+  }
+  frames[sub].shown = ++clock;
+  for (const [k, f] of Object.entries(frames)) f.el.style.visibility = k === sub ? "visible" : "hidden";
+  const loaded = Object.keys(frames).sort((a, b) => frames[b].shown - frames[a].shown);
+  for (const k of loaded.slice(KEEP)) { frames[k].el.remove(); delete frames[k]; }
+  if (before && before.ready) before.el.contentWindow.postMessage({type:"getState"}, "*");  // answered below
+}
+
+window.addEventListener("message", e => {
+  const sub = Object.keys(frames).find(k => frames[k].el.contentWindow === e.source);
+  if (!sub || !e.data) return;
+  if (e.data.type === "ready") {
+    frames[sub].ready = true;
+    if (frames[sub].pending) send(sub, frames[sub].pending);
+    frames[sub].pending = null;
+  }
+  if (e.data.type === "state" && sub !== current) send(current, e.data.state);
+});
+
+const step = d => choose(items[(items.findIndex(it => it.sub === current) + d + items.length) % items.length].sub);
+who.addEventListener("change", () => choose(who.value));
+document.getElementById("prev").addEventListener("click", () => step(-1));
+document.getElementById("next").addEventListener("click", () => step(1));
+window.addEventListener("hashchange", () => choose(location.hash.slice(1)));
+choose(items.some(it => it.sub === location.hash.slice(1)) ? location.hash.slice(1) : items[0].sub);
+</script>
+</body></html>
+"""
+
+
+def viewer_page():
+    """derivatives/reports/viewer.html: every participant's 3D viewer, one at a time, with a menu."""
+    viewers = sorted((DERIV / "surface").glob("sub-*/sub-*_desc-3d_viewer.html"))
+    if not viewers:
+        return None
+    out = DERIV / "reports" / "viewer.html"
+    links = "".join(f"<a href='{rel(v)}'>{html.escape(v.parent.name[4:])}</a>" for v in viewers)
+    out.write_text(VIEWER_PAGE.replace("__LIST__", links))
+    return out
+
+
 def main(sub):
     out = DERIV / "reports" / f"sub-{sub}.html"
     out.parent.mkdir(parents=True, exist_ok=True)
     parts = [f"<h1>sub-{sub}</h1>"]
+    viewer = DERIV / "surface" / f"sub-{sub}" / f"sub-{sub}_desc-3d_viewer.html"
+    if viewer_page() and viewer.exists():
+        parts.append(f"<p><a href='viewer.html#{sub}'>3D viewer</a>: this participant's maps on a model that "
+                     "turns and zooms, with a menu to switch to the other participants.</p>")
+    guide = ROOT / "docs" / "report_guide.html"
+    if guide.exists():  # how to read every table and figure, with images from this folder's reports
+        shutil.copyfile(guide, out.parent / "guide.html")
+        parts.append("<p><a href='guide.html'>How to read this report</a>: every table, figure and "
+                     "viewer control explained.</p>")
 
     fmriprep = DERIV / "fmriprep" / f"sub-{sub}.html"
     parts.append("<h2>Preprocessing</h2><ul>")
@@ -104,7 +211,8 @@ def main(sub):
                          "<b>Hatched</b> cortex has no data or weak BOLD signal (signal loss near the sinuses and "
                          "skull base, mostly ventral temporal and orbitofrontal): no color there does not mean "
                          "no activation. "
-                         "The 3D model at the end shows the same maps and can be turned and zoomed.</p>")
+                         f"The <a href='viewer.html#{sub}'>3D viewer</a> can be turned and zoomed, and shows any "
+                         "two conditions of a task against each other, not only the contrasts pictured here.</p>")
             for r in rows:
                 pngs = [png for q, png in panels if q is r]  # fixed columns: volume, surface, unsmoothed
                 if not any(png.exists() for png in pngs):
@@ -130,19 +238,12 @@ def main(sub):
                      "cancels; a linear trend left in white matter is divided out; sampled at 20-80% cortical depth; "
                      "4 mm FWHM on the surface). 1 = the subject's median over cortex. Heavily myelinated cortex "
                      "(primary motor, somatosensory, auditory and visual) should stand out and can help mark the "
-                     "precentral gyrus's borders. Also in the 3D model (last item in the map menu).</p>"
+                     "precentral gyrus's borders. Also in the 3D viewer (last item in the task menu).</p>"
                      f"<a href='{rel(myelin_png)}'><img src='{rel(myelin_png)}' style='max-width:800px'></a>")
-
-    viewer = DERIV / "surface" / f"sub-{sub}" / f"sub-{sub}_desc-3d_viewer.html"
-    if viewer.exists():
-        parts.append(f"<h2>3D model</h2><p>Drag to turn, scroll to zoom, click a point for its z-values and T1w "
-                     f"coordinates. <a href='{rel(viewer)}'>Open full window</a>.</p>"
-                     f"<iframe src='{rel(viewer)}' loading='lazy' title='3D model'></iframe>")
 
     style = ("body{font-family:sans-serif;margin:2em;max-width:1600px} img{width:100%;margin:4px 0} "
              "table{border-collapse:collapse;font-size:13px} td,th{border:1px solid #ccc;padding:3px 6px} "
-             ".pair{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px} "
-             "iframe{width:100%;height:85vh;border:1px solid #ccc}")
+             ".pair{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}")
     out.write_text(f"<!doctype html><meta charset='utf-8'><title>sub-{sub}</title><style>{style}</style>"
                    + "\n".join(parts))
     print(out)

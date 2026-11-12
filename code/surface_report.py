@@ -18,8 +18,9 @@ Outputs in derivatives/surface/sub-<label>/:
       cancels; a linear trend left in white matter is divided out; sampled at 20-80% cortical depth;
       4 mm FWHM on the surface; 1 = the subject's median over cortex)
   sub-<label>_desc-3d_viewer.html
-      standalone viewer (works offline): spin, zoom, pick a map, smoothed/unsmoothed, threshold,
-      click a point for its z-values and T1w coordinates
+      standalone viewer (works offline): spin, zoom, pick a task and the two conditions to
+      compare (every pair of a task's conditions, from firstlevel.pairs), smoothed/unsmoothed,
+      threshold, click a point for its z-values and T1w coordinates
 
 Usage: surface_report.py [SUBJECT ...]
 """
@@ -48,7 +49,8 @@ VENDOR = Path(__file__).resolve().parent / "vendor"
 VMAX = sf.VMAX
 # (key, file suffix, label). "surface" is fit on the surface (surface_glm.py), smoothed along the cortex.
 # The maps of the methods-note figure, plus tasks only some participants did.
-MAPS = sf.MAPS + [("syllableseq", "sequence_gt_unit", "Syllable sequencing: whole sequence > one at a time")]
+MAPS = sf.MAPS + [("production", "sprod_gt_evsem", "ProdLoc: sentence production > event judgment"),
+                  ("syllableseq", "sequence_gt_unit", "Syllables: whole sequence > one at a time")]
 VERSIONS = [("smoothed", "", "5 mm smoothed in the volume"), ("surface", "_desc-surfsmooth", "5 mm smoothed on the surface"),
             ("unsmoothed", "_desc-unsmoothed", "unsmoothed")]
 WEAK_SIGNAL = 0.4  # fraction of the subject's median cortical BOLD signal
@@ -331,17 +333,35 @@ def myelin(sub):
     return {h: v / med for h, v in out.items()}
 
 
+def zmap_paths(sub, task, contrast):
+    """{version: z-map path} for the versions of one contrast that exist."""
+    stem = fl.OUT / f"sub-{sub}" / f"sub-{sub}_task-{task}_contrast-{contrast}"
+    paths = {v: Path(f"{stem}{suffix}_stat-z.nii.gz") for v, suffix, _ in VERSIONS if v != "surface"}
+    paths["surface"] = Path(f"{stem}_hemi-L_{surface_glm.SUFFIX}")
+    return {v: p for v, p in paths.items() if p.exists()}
+
+
 def maps_for(sub):
     """[(task, contrast, title, {version: z-map path})] for the main contrasts this subject has."""
-    found = []
-    for task, contrast, title in MAPS:
-        stem = fl.OUT / f"sub-{sub}" / f"sub-{sub}_task-{task}_contrast-{contrast}"
-        paths = {v: Path(f"{stem}{suffix}_stat-z.nii.gz") for v, suffix, _ in VERSIONS if v != "surface"}
-        paths["surface"] = Path(f"{stem}_hemi-L_{surface_glm.SUFFIX}")
-        paths = {v: p for v, p in paths.items() if p.exists()}
-        if paths:
-            found.append((task, contrast, title, paths))
-    return found
+    found = [(task, contrast, title, zmap_paths(sub, task, contrast)) for task, contrast, title in MAPS]
+    return [m for m in found if m[3]]
+
+
+def viewer_tasks(sub):
+    """The viewer's menus: per task its title, the conditions that can be compared [(key, name)],
+    the pair shown first (a, b) and every pair with a map [(a, b, contrast, {version: path})]."""
+    tasks = []
+    for task, spec in fl.TASKS.items():
+        found = [(a, b, name, zmap_paths(sub, task, name)) for a, b, name, _ in fl.pairs(spec)]
+        found = [f for f in found if f[3]]
+        if not found:
+            continue
+        names = dict(spec["labels"], **{spec["baseline"][0]: spec["baseline"][1]})
+        used = {k for a, b, *_ in found for k in (a, b)}
+        main = next(iter(spec["contrasts"]))  # shown first if it is a pair, else the first pair
+        first = next((f for f in found if f[2] == main), found[0])
+        tasks.append((task, spec["title"], [(k, n) for k, n in names.items() if k in used], first[:2], found))
+    return tasks
 
 
 def chunk(parts, name, array):
@@ -351,11 +371,11 @@ def chunk(parts, name, array):
     return {"name": name, "offset": offset, "length": len(array.ravel()), "dtype": array.dtype.name}
 
 
-def viewer(sub, hemis, maps, sampled, no_data, path, my=None, my_range=None):
+def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None):
     parts = []
     meta = {"subject": sub, "threshold": fl.Z_THRESHOLD, "vmax": VMAX, "noData": NO_DATA,
             "hatchMm": HATCH_MM, "weakSignal": WEAK_SIGNAL,
-            "lut": np.round(lut() * 255).astype(int).tolist(), "hemis": {}, "maps": []}
+            "lut": np.round(lut() * 255).astype(int).tolist(), "hemis": {}, "tasks": []}
     for h, d in hemis.items():
         meta["hemis"][h] = {
             "verts": chunk(parts, f"{h}.verts", d["verts"].astype(np.float32)),
@@ -364,15 +384,18 @@ def viewer(sub, hemis, maps, sampled, no_data, path, my=None, my_range=None):
             "weak": chunk(parts, f"{h}.weak", (d["weak"] if d["weak"] is not None
                                                else np.zeros(len(d["verts"]), bool)).astype(np.uint8)),
         }
-    for task, contrast, title, paths in maps:
-        entry = {"title": title, "versions": {}}
-        for v in paths:
-            entry["versions"][v] = {}
-            for h in hemis:
-                z = np.round(np.clip(sampled[task, contrast, v][h], -327, 327) * 100).astype(np.int16)
-                z[no_data[task, contrast, v][h]] = NO_DATA
-                entry["versions"][v][h] = chunk(parts, f"{task}.{contrast}.{v}.{h}", z)
-        meta["maps"].append(entry)
+    for task, title, levels, first, found in tasks:  # each pair is stored once, as the map a > b
+        entry = {"title": title, "levels": levels, "first": first, "pairs": []}
+        for a, b, contrast, paths in found:
+            versions = {}
+            for v in paths:
+                versions[v] = {}
+                for h in hemis:
+                    z = np.round(np.clip(sampled[task, contrast, v][h], -327, 327) * 100).astype(np.int16)
+                    z[no_data[task, contrast, v][h]] = NO_DATA
+                    versions[v][h] = chunk(parts, f"{task}.{contrast}.{v}.{h}", z)
+            entry["pairs"].append({"a": a, "b": b, "versions": versions})
+        meta["tasks"].append(entry)
     if my is not None:  # uint16: 0 = off cortex, else 1 + value * 1000
         meta["myelin"] = {"range": my_range, "lut": np.round(myelin_lut() * 255).astype(int).tolist(),
                           "hemis": {h: chunk(parts, f"myelin.{h}", np.where(np.isfinite(v), 1 + np.round(
@@ -398,8 +421,11 @@ def subject(sub):
     for h, d in hemis.items():
         ratio = signal_ratio(sub, h)
         d["weak"] = None if ratio is None else ratio < WEAK_SIGNAL
-    sampled, no_data = {}, {}
-    for task, contrast, _, paths in maps:
+    tasks = viewer_tasks(sub)
+    wanted = {(task, contrast): paths for task, contrast, _, paths in maps}
+    wanted.update({(task, contrast): paths for task, _, _, _, found in tasks for _, _, contrast, paths in found})
+    sampled, no_data, outside = {}, {}, {}
+    for (task, contrast), paths in wanted.items():
         for v, p in paths.items():
             if v == "surface":  # already on the surface: one GIFTI per hemisphere, NaN = no data
                 z = {h: nib.load(str(p).replace("_hemi-L_", f"_hemi-{h}_")).darrays[0].data.astype(np.float64)
@@ -408,9 +434,11 @@ def subject(sub):
                 sampled[task, contrast, v] = {h: np.nan_to_num(z[h]) for h in "LR"}
                 continue
             sampled[task, contrast, v] = {h: np.asarray(sf.sample(sub, p, h), dtype=np.float64) for h in "LR"}
-            img = nib.load(p)
-            inside = nib.Nifti1Image((np.asarray(img.dataobj) != 0).astype(np.float32), img.affine)
-            no_data[task, contrast, v] = {h: np.asarray(sf.sample(sub, inside, h)) < 0.5 for h in "LR"}
+            if (task, v) not in outside:  # z is 0 outside the task's analysis mask, the same for all its contrasts
+                img = nib.load(p)
+                inside = nib.Nifti1Image((np.asarray(img.dataobj) != 0).astype(np.float32), img.affine)
+                outside[task, v] = {h: np.asarray(sf.sample(sub, inside, h)) < 0.5 for h in "LR"}
+            no_data[task, contrast, v] = outside[task, v]
     print(f"sub-{sub}: {len(sampled)} maps sampled; weak signal at "
           + ", ".join(f"{h} {np.mean(d['weak']):.1%}" for h, d in hemis.items() if d["weak"] is not None)
           + " of vertices", flush=True)
@@ -452,7 +480,7 @@ def subject(sub):
             nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(v.astype(np.float32))]),
                      out / f"sub-{sub}_hemi-{h}_desc-myelin.shape.gii")
         print(f"sub-{sub}: myelin map, 2-98% range {lo}-{hi}", flush=True)
-    viewer(sub, hemis, maps, sampled, no_data, out / f"sub-{sub}_desc-3d_viewer.html", my, my_range)
+    viewer(sub, hemis, tasks, sampled, no_data, out / f"sub-{sub}_desc-3d_viewer.html", my, my_range)
     print(f"sub-{sub}: done ({out})", flush=True)
 
 
@@ -483,6 +511,11 @@ select{font-size:14px;padding:4px}
 #readout{margin-top:14px;padding:8px;border:1px solid var(--line);border-radius:4px;font-size:13px;min-height:3em;background:#fafafa}
 #readout b{font-variant-numeric:tabular-nums}
 .note{font-size:12px;color:var(--muted);margin-top:14px}
+.vs{position:relative;display:flex;align-items:center;justify-content:center;margin:6px 0 2px;font-size:12px}
+.vs .gt{font-size:20px;font-weight:700;line-height:1;color:var(--text)}
+.vs button{position:absolute;right:0;font:inherit;padding:2px 8px;border:1px solid var(--line);background:#fafafa;border-radius:4px;cursor:pointer;color:var(--text)}
+.vs button:hover{background:#eee}
+.vs button:disabled{opacity:.5;cursor:default}
 #loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:16px}
 @media (max-width:700px){#app{flex-direction:column}#panel{width:auto;height:45%;border-right:none;border-bottom:1px solid var(--line)}}
 </style></head>
@@ -490,8 +523,13 @@ select{font-size:14px;padding:4px}
 <div id="panel">
 <h1>sub-__SUBJECT__</h1>
 <div class="sub">Own pial surface, native T1w space</div>
-<label class="block" for="map">Map</label>
-<select id="map"></select>
+<label class="block" for="task">Task</label>
+<select id="task"></select>
+<label class="block" for="condA">Condition 1</label>
+<select id="condA"></select>
+<div class="vs"><span class="gt" title="Condition 1 greater than condition 2">&gt;</span><button id="swap" type="button" title="Swap the two conditions">&#8645; swap</button></div>
+<label class="block" for="condB" style="margin-top:0">Condition 2</label>
+<select id="condB"></select>
 <div class="row" style="margin-top:8px">
 <label><input type="radio" name="version" value="smoothed" checked> 5 mm, volume</label>
 <label><input type="radio" name="version" value="surface"> 5 mm, surface</label>
@@ -514,6 +552,7 @@ select{font-size:14px;padding:4px}
 <button data-view="front">Front</button><button data-view="back">Back</button>
 </div>
 <div id="readout">Drag to spin, scroll to zoom, right-drag to pan. Click the brain to read the z-value there.</div>
+<p class="note">Pick a task, then the two conditions to compare: every pair of a task's conditions has its own map, fitted in the same model. Warm colors mark where condition 1 gives the larger response and cool colors where condition 2 does. Conditions of different tasks were scanned in different runs and cannot be compared here.</p>
 <p class="note">z-values are averaged over 6 depths between the white and pial surfaces and drawn on the pial surface, the subject's own FreeSurfer reconstruction at full resolution. “5 mm, volume” is smoothed in 3D before the fit; “5 mm, surface” is fit on the surface and smoothed along the cortex, so it doesn’t blur across the two sides of a sulcus. Thresholds are uncorrected; shuffled-label tests found more false positives than z &gt; 3.1 implies. Hatched cortex has no data (outside the analysis mask) or weak BOLD signal (below 40% of this subject's median), mostly from signal loss near the sinuses and skull base: no color there does not mean no activation.</p>
 </div>
 <div id="view"><div id="loading">Loading surfaces…</div></div>
@@ -589,10 +628,56 @@ function start(buffer) {
   group.add(marker);
 
   const $ = id => document.getElementById(id);
-  const mapSel = $("map");
-  META.maps.forEach((m, i) => mapSel.add(new Option(m.title, i)));
-  if (META.myelin) mapSel.add(new Option("Myelin (T1w/T2w), not a task map", "myelin"));
-  const isMyelin = () => mapSel.value === "myelin";
+  const taskSel = $("task"), selA = $("condA"), selB = $("condB");
+  META.tasks.forEach((t, i) => taskSel.add(new Option(t.title, i)));
+  if (META.myelin) taskSel.add(new Option("Myelin (T1w/T2w), not a task map", "myelin"));
+  const isMyelin = () => taskSel.value === "myelin";
+  const task = () => META.tasks[taskSel.value];
+  // Each pair of conditions is stored once, as the map a > b; the other direction is the same map negated.
+  const find = (a, b) => {
+    for (const p of task().pairs) {
+      if (p.a === a && p.b === b) return {versions:p.versions, sign:1};
+      if (p.a === b && p.b === a) return {versions:p.versions, sign:-1};
+    }
+    return null;
+  };
+  const pair = () => find(selA.value, selB.value);
+  const label = s => s.options[s.selectedIndex].text;
+  let before = {};
+
+  function fillTask() {
+    const my = isMyelin();
+    for (const el of [selA, selB, $("swap")]) el.disabled = my;
+    if (!my) {
+      const t = task();
+      for (const s of [selA, selB]) {
+        s.length = 0;
+        for (const [key, name] of t.levels) s.add(new Option(name, key));
+      }
+      [selA.value, selB.value] = t.first;
+      before = {a:selA.value, b:selB.value};
+    }
+    recolor();
+  }
+
+  // One side changed: if there is no map against the other side (the same condition was picked on
+  // both sides, or that pair was not fitted), move the other side to what this side showed before,
+  // which swaps the two, or failing that to the first condition that has a map against it.
+  function sideChanged(changed) {
+    const other = changed === selA ? selB : selA;
+    if (!find(changed.value, other.value)) {
+      const was = changed === selA ? before.a : before.b;
+      other.value = find(changed.value, was) ? was : task().levels.map(l => l[0]).find(k => find(changed.value, k));
+    }
+    before = {a:selA.value, b:selB.value};
+    recolor();
+  }
+
+  function swap() {
+    [selA.value, selB.value] = [selB.value, selA.value];
+    before = {a:selA.value, b:selB.value};
+    recolor();
+  }
   $("thr").value = META.threshold;
   $("vmax").value = META.vmax;
   const lut = META.lut;
@@ -603,7 +688,7 @@ function start(buffer) {
       for (const r of document.querySelectorAll("input[name=version]")) r.disabled = true;
       return null;
     }
-    const m = META.maps[mapSel.value];
+    const m = pair();
     const want = document.querySelector("input[name=version]:checked").value;
     const shown = want in m.versions ? want : Object.keys(m.versions)[0];
     for (const r of document.querySelectorAll("input[name=version]")) {
@@ -613,9 +698,9 @@ function start(buffer) {
     return shown;
   }
 
-  function zvalues(v, h) {
+  function zvalues(v, h) {  // int16 z * 100 for the stored direction; multiply by pair().sign
     if (isMyelin()) return null;
-    const c = META.maps[mapSel.value].versions[v];
+    const c = pair().versions[v];
     return c ? arr(c[h]) : null;
   }
 
@@ -650,12 +735,12 @@ function start(buffer) {
     $("vmaxv").textContent = vmax.toFixed(1);
     $("t0").textContent = "-" + vmax.toFixed(0);
     $("t1").textContent = "+" + vmax.toFixed(0);
-    const hatch = $("hatch").checked;
+    const hatch = $("hatch").checked, scale = pair().sign / 100;
     for (const [h, d] of Object.entries(hemis)) {
       const z = zvalues(v, h), c = d.colors, g = d.gray;
       for (let i = 0; i < g.length; i++) {
         const none = z && z[i] === META.noData;
-        const zi = z && !none ? z[i] / 100 : 0;
+        const zi = z && !none ? z[i] * scale : 0;
         if (hatch && (none || d.weak[i]) && d.stripe[i] && Math.abs(zi) <= thr) {
           c[3*i] = c[3*i+1] = c[3*i+2] = 0.38;
         } else if (Math.abs(zi) > thr) {
@@ -709,10 +794,11 @@ function start(buffer) {
     const lines = [`<b>${h === "L" ? "Left" : "Right"} hemisphere</b>, vertex ${i}`,
       `T1w (mm): <b>${p[3*i].toFixed(1)}, ${p[3*i+1].toFixed(1)}, ${p[3*i+2].toFixed(1)}</b>`];
     const names = {smoothed: "5 mm smoothed in the volume", surface: "5 mm smoothed on the surface", unsmoothed: "unsmoothed"};
+    if (!isMyelin()) lines.push(`${label(selA)} &gt; ${label(selB)}:`);
     for (const v of ["smoothed", "surface", "unsmoothed"]) {
       const z = zvalues(v, h);
       if (z) lines.push(`${names[v]}: ` +
-        (z[i] === META.noData ? "<b>no data</b> (outside the analysis mask)" : `z = <b>${(z[i] / 100).toFixed(2)}</b>`));
+        (z[i] === META.noData ? "<b>no data</b> (outside the analysis mask)" : `z = <b>${(z[i] * pair().sign / 100).toFixed(2)}</b>`));
     }
     if (META.myelin) {
       const m = arr(META.myelin.hemis[h])[i];
@@ -762,7 +848,50 @@ function start(buffer) {
     requestAnimationFrame(() => { queued = false; renderer.render(scene, camera); });
   }
 
-  mapSel.addEventListener("change", recolor);
+  // The all-participants page (derivatives/reports/viewer.html) shows this page in a frame. When
+  // the participant is switched it asks the page on screen for its settings and hands them to the
+  // next one, so the task, conditions, threshold and camera stay the same.
+  function getState() {
+    return {task:isMyelin() ? "myelin" : task().title, a:selA.value, b:selB.value,
+      version:document.querySelector("input[name=version]:checked").value,
+      thr:$("thr").value, vmax:$("vmax").value, hatch:$("hatch").checked, L:$("showL").checked, R:$("showR").checked,
+      camera:{position:camera.position.toArray(), up:camera.up.toArray(), target:controls.target.toArray()}};
+  }
+
+  function setState(s) {
+    const i = s.task === "myelin" ? (META.myelin ? "myelin" : -1) : META.tasks.findIndex(t => t.title === s.task);
+    if (i !== -1) {  // a task this participant did not do: keep the one on screen
+      taskSel.value = String(i);
+      fillTask();
+      if (!isMyelin() && find(s.a, s.b)) {
+        [selA.value, selB.value] = [s.a, s.b];
+        before = {a:s.a, b:s.b};
+      }
+    }
+    for (const r of document.querySelectorAll("input[name=version]")) r.checked = r.value === s.version;
+    $("thr").value = s.thr;
+    $("vmax").value = s.vmax;
+    $("hatch").checked = s.hatch;
+    $("showL").checked = s.L;
+    $("showR").checked = s.R;
+    visibility();
+    camera.up.fromArray(s.camera.up);
+    camera.position.fromArray(s.camera.position);
+    controls.target.fromArray(s.camera.target);
+    controls.update();
+    recolor();
+  }
+
+  window.addEventListener("message", e => {
+    if (e.source !== window.parent || !e.data) return;
+    if (e.data.type === "getState") window.parent.postMessage({type:"state", state:getState()}, "*");
+    if (e.data.type === "setState") setState(e.data.state);
+  });
+
+  taskSel.addEventListener("change", fillTask);
+  selA.addEventListener("change", () => sideChanged(selA));
+  selB.addEventListener("change", () => sideChanged(selB));
+  $("swap").addEventListener("click", swap);
   for (const r of document.querySelectorAll("input[name=version]")) r.addEventListener("change", recolor);
   $("thr").addEventListener("input", recolor);
   $("vmax").addEventListener("input", recolor);
@@ -772,8 +901,9 @@ function start(buffer) {
   for (const b of document.querySelectorAll("[data-view]")) b.addEventListener("click", () => setView(b.dataset.view));
   window.addEventListener("resize", resize);
   resize();
-  recolor();
+  fillTask();
   setView("Rlat");
+  if (window.parent !== window) window.parent.postMessage({type:"ready"}, "*");
 }
 </script>
 </body></html>

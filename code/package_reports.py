@@ -54,9 +54,11 @@ def main():
     index = ("<!doctype html><meta charset='utf-8'><title>fMRI reports</title>"
              "<body style='font-family:sans-serif;margin:2em'><h1>fMRI reports</h1><ul>"
              + "".join(f"<li><a href='derivatives/reports/{r.name}'>{r.stem}</a></li>" for r in reports)
-             + "</ul><p>Each page has the surface maps, the myelin map and, at the end, an interactive 3D "
-               "model (drag to turn, scroll to zoom). The 3D model also opens on its own from "
-               "derivatives/surface/. Unzip first, then open in Chrome, Firefox or Safari.</p></body>")
+             + "</ul><p><a href='derivatives/reports/viewer.html'>3D viewer</a>: every participant's maps on a "
+               "model that turns and zooms (drag to turn, scroll to zoom), with a menu to switch participant.</p>"
+               "<p><a href='derivatives/reports/guide.html'>How to read the reports</a>: every table, "
+               "figure and viewer control explained, using NNC003 as the example.</p><p>Each report page has the "
+               "surface maps and the myelin map. Unzip first, then open in Chrome, Firefox or Safari.</p></body>")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         z.writestr("index.html", index)
         for f in sorted(files):

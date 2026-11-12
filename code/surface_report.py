@@ -47,6 +47,8 @@ OUT = fl.ROOT / "derivatives" / "surface"
 VENDOR = Path(__file__).resolve().parent / "vendor"
 VMAX = sf.VMAX
 # (key, file suffix, label). "surface" is fit on the surface (surface_glm.py), smoothed along the cortex.
+# The maps of the methods-note figure, plus tasks only some participants did.
+MAPS = sf.MAPS + [("syllableseq", "sequence_gt_unit", "Syllable sequencing: whole sequence > one at a time")]
 VERSIONS = [("smoothed", "", "5 mm smoothed in the volume"), ("surface", "_desc-surfsmooth", "5 mm smoothed on the surface"),
             ("unsmoothed", "_desc-unsmoothed", "unsmoothed")]
 WEAK_SIGNAL = 0.4  # fraction of the subject's median cortical BOLD signal
@@ -332,7 +334,7 @@ def myelin(sub):
 def maps_for(sub):
     """[(task, contrast, title, {version: z-map path})] for the main contrasts this subject has."""
     found = []
-    for task, contrast, title in sf.MAPS:
+    for task, contrast, title in MAPS:
         stem = fl.OUT / f"sub-{sub}" / f"sub-{sub}_task-{task}_contrast-{contrast}"
         paths = {v: Path(f"{stem}{suffix}_stat-z.nii.gz") for v, suffix, _ in VERSIONS if v != "surface"}
         paths["surface"] = Path(f"{stem}_hemi-L_{surface_glm.SUFFIX}")

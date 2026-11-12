@@ -65,8 +65,9 @@ TASKS = {
         "contrasts": {"task_gt_control": "task"},
     },
     "production": {
-        # The 2 s instruction before each block is logged inside the previous block's last trial;
-        # instruction_screens() splits it out so it gets its own nuisance regressor.
+        # The 2 s instruction before each block is logged inside the row before it (the previous
+        # block's last trial, or a fixation period); instruction_screens() splits it out so it gets
+        # its own nuisance regressor.
         "conditions": {c: [c] for c in ["sprod", "wprod", "artic", "scomp", "wcomp", "evsem", "instruction"]},
         # The block order is mirrored, so a condition's two blocks in a run can be ~250 s apart: at a
         # 128 s cutoff the drift terms absorb most of their signal (check with --check-design).
@@ -86,6 +87,14 @@ TASKS = {
             "wprod_gt_fix": "wprod",
             "speech_gt_comprehension": "(sprod + wprod + artic) / 3 - (scomp + wcomp) / 2",
         },
+    },
+    "syllableseq": {
+        # Four heard syllables repeated covertly, as a whole sequence after the fourth or one at a
+        # time. A block is a 1 s cue sign, 1 s of silence and two 4 s trials, then 10 s of rest; the
+        # cue is the same in both conditions and is left unmodelled with the rest.
+        "conditions": {"repeat_sequence": ["repeat_sequence"], "repeat_unit": ["repeat_unit"]},
+        "contrasts": {"sequence_gt_unit": "repeat_sequence - repeat_unit",
+                      "sequence_gt_rest": "repeat_sequence", "unit_gt_rest": "repeat_unit"},
     },
 }
 
@@ -131,18 +140,29 @@ def blocks(events, conditions):
 
 
 def instruction_screens(events):
-    """Split the instruction screen off the last trial of each block that runs into another block.
+    """Give the instruction screen shown before each block its own "instruction" event.
 
-    Trials of one task run share one duration; a final trial that is longer holds the next block's
-    instruction, which becomes its own "instruction" event."""
+    ProdLoc shows a block's instruction right after the last trial of the block before it, or after
+    a fixation period, and logs no row for it. The converter sets each row's duration to the gap
+    to the next row, so the screen is the tail of the row before the block: a last trial that is
+    longer than the run's other trials, or the end of a fixation row."""
     ev = events.sort_values("onset").reset_index(drop=True)
-    trial = ev["duration"].mode().iloc[0]
+    fix = ev["trial_type"].isin(["fix", "fixation"])
+    following = ev["trial_type"].shift(-1)
+    before_block = following.notna() & (following != ev["trial_type"]) & ~following.isin(["fix", "fixation"])
+    trial = ev.loc[~fix, "duration"].mode().iloc[0]
     extra = ev["duration"] - trial
-    split = (extra > 0.5) & (ev["trial_type"] != ev["trial_type"].shift(-1)) & ev["trial_type"].shift(-1).notna()
-    split &= ~ev["trial_type"].isin(["fix", "fixation"])
-    screens = ev[split].assign(onset=ev["onset"][split] + trial, duration=extra[split], trial_type="instruction")
-    ev.loc[split, "duration"] = trial
-    return pd.concat([ev, screens]).sort_values("onset").reset_index(drop=True)
+    after_trial = before_block & ~fix & (extra > 0.5)
+    screens = [ev[after_trial].assign(onset=ev["onset"][after_trial] + trial, duration=extra[after_trial],
+                                      trial_type="instruction")]
+    ev.loc[after_trial, "duration"] = trial
+    after_fix = before_block & fix
+    if after_trial.any() and after_fix.any():
+        screen = extra[after_trial].mode().iloc[0]  # the same screen follows a fixation period
+        ev.loc[after_fix, "duration"] -= screen
+        screens.append(ev[after_fix].assign(onset=ev["onset"][after_fix] + ev["duration"][after_fix],
+                                            duration=screen, trial_type="instruction"))
+    return pd.concat([ev, *screens]).sort_values("onset").reset_index(drop=True)
 
 
 def task_events(bold, conditions):

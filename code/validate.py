@@ -13,8 +13,10 @@
    pipeline's noise model and a higher-order AR model for comparison.
    A positive control that fails for a known reason recorded in KNOWN_ISSUES (a problem in the
    session, not the pipeline) is reported as "FAIL (known cause)" with the reason.
-3. Timing test - the main contrast refit with onsets shifted -4.5 to +4.5 s from the scanner
-   trigger. With the SPM HRF the fit peaks 0-2 s early when the trigger marks the first volume.
+3. Timing test - each task refit with onsets shifted -4.5 to +4.5 s from the scanner trigger,
+   scored on stimulation > baseline where the task has a baseline (the strongest signal) and on
+   the main contrast otherwise. With the SPM HRF the fit peaks 0-2 s early when the trigger marks
+   the first volume.
 
 Usage: validate.py [SUBJECT ...]     writes derivatives/validation/
 """
@@ -27,6 +29,7 @@ import numpy as np
 import pandas as pd
 
 import firstlevel as fl
+import shift_events
 
 OUT = fl.ROOT / "derivatives" / "validation"
 N_PERMUTATIONS = 100
@@ -34,8 +37,10 @@ NULL_NOISE_MODELS = [fl.NOISE_MODEL, "ar3"]
 NOMINAL = 0.000968            # P(z > 3.1), one-sided
 NULL_PASS_RATIO = 2           # PASS if the shuffled median is at most this many times nominal
 SHIFTS = [-4.52, -3.39, -2.26, -1.13, 0.0, 1.13, 2.26, 3.39, 4.52]
-TIMING_TASKS = {"readinglocalizer": "sentence - nonword", "almsemanticvisual": "language",
-                "almrhymevisual": "language", "almsentencecompletion": "task"}
+TIMING_TASKS = {"readinglocalizer": "sentence + nonword", "auditorylocalizer": "intact + degraded",
+                "almsemanticvisual": "language", "almrhymevisual": "language", "almsentencecompletion": "task",
+                "production": "sprod + wprod + artic + scomp + wcomp + evsem",
+                "syllableseq": "repeat_sequence + repeat_unit"}
 OCCIPITAL = [5, 11, 13, 21]      # cuneus, lateral occipital, lingual, pericalcarine
 SENSORIMOTOR = [22, 24]          # postcentral, precentral (dorsal half = hand area)
 HESCHL = [34]                    # transverse temporal
@@ -60,14 +65,17 @@ class Run:
         self.confounds = fl.confounds_for(str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv")[0]
         rel = bold.parent.relative_to(fl.FMRIPREP)
         name = bold.name.split("_space-")[0] + "_events.tsv"
-        self.raw_events = pd.read_csv(fl.ROOT / "rawdata" / rel / name, sep="\t")   # trigger-relative
+        raw = fl.ROOT / "rawdata" / rel / name
+        self.raw_events = pd.read_csv(raw, sep="\t")
+        self.raw_events["onset"] -= shift_events.onset_shift_added(raw)             # trigger-relative
         self.events = pd.read_csv(fl.EVENTS / rel / name, sep="\t")                 # pipeline onsets (shift_events.py)
         if "instruction" in self.spec["conditions"]:
             self.events = fl.instruction_screens(self.events)
 
     def shifted(self, seconds):
         ev = self.raw_events.assign(onset=self.raw_events["onset"] + seconds)
-        return ev[ev["onset"] < self.n * self.tr]
+        ev = ev[(ev["onset"] < self.n * self.tr) & (ev["onset"] + ev["duration"] > 0)]
+        return fl.instruction_screens(ev) if "instruction" in self.spec["conditions"] else ev
 
 
 def joint_mask(runs):

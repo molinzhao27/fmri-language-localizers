@@ -26,13 +26,20 @@ omp=${OMP_THREADS:-$((threads < 4 ? threads : 4))}
 pids=() logs=()
 for sub in "$@"; do
     log="$LOGS/fmriprep_sub-${sub}_$(date +%Y%m%d-%H%M%S).log"
-    echo "sub-$sub: $threads threads ($omp per step), $mem MB, log $log"
+    # Fieldmaps count only when they are linked to the BOLD runs. Unlinked ones (NNC004/NNC005: one
+    # acquired AP, the other left-right) are still picked up by fMRIPrep, which then applies neither
+    # them nor the fieldmap-less correction, so they have to be ignored explicitly.
+    sdc=()
+    if ! grep -qsE '"(IntendedFor|B0FieldIdentifier)"' "$BIDS/sub-$sub"/fmap/*.json "$BIDS/sub-$sub"/ses-*/fmap/*.json; then
+        sdc=(--ignore fieldmaps)
+    fi
+    echo "sub-$sub: $threads threads ($omp per step), $mem MB, log $log${sdc:+ (no linked fieldmaps: fieldmap-less correction)}"
     apptainer run --cleanenv "${BINDS[@]}" -B "$FS_LICENSE":/opt/freesurfer/license.txt \
         "$FMRIPREP_SIF" "$BIDS" "$DERIV/fmriprep" participant \
         --participant-label "$sub" \
         --fs-license-file /opt/freesurfer/license.txt \
         --output-spaces T1w MNI152NLin2009cAsym:res-2 fsnative \
-        --use-syn-sdc warn \
+        --use-syn-sdc warn "${sdc[@]}" \
         --nprocs "$threads" --omp-nthreads "$omp" --mem-mb "$mem" \
         -w "$WORK/fmriprep" --notrack --stop-on-first-crash \
         "${extra[@]}" >"$log" 2>&1 &

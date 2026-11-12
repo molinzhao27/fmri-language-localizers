@@ -2,8 +2,8 @@
 
 Preprocessing and first-level analysis for a battery of language localizers (ALM semantic, rhyme,
 sentence completion and word generation; EvLab reading and auditory localizers; ProdLoc speech
-production), run per participant in native space. Developed on three pilot participants
-(sub-NNC001 to NNC003; 3T Siemens Prisma, TR 2.26 s, 2.6 mm isotropic, multiband 2).
+production; syllable sequencing), run per participant in native space. Developed on five pilot
+participants (sub-NNC001 to NNC005; 3T Siemens Prisma, TR 2.26 s, 2.6 mm isotropic, multiband 2).
 
 `docs/` has a short methods note and each task's maps on every pilot participant's cortex.
 Imaging data are not in this repository.
@@ -16,10 +16,10 @@ resumes after a failure. Each step can also be run on its own.
 | Step | Script | What it does |
 |---|---|---|
 | 1 | `run_mriqc.sh` | MRIQC 24.0.2 image-quality metrics and reports |
-| 2 | `run_fmriprep.sh` | fMRIPrep 25.2.7: FreeSurfer surfaces, motion and distortion correction, slice timing, BOLD to T1w registration; outputs in T1w, MNI152NLin2009cAsym (2 mm) and on each participant's own surface (fsnative) |
-| 3 | `shift_events.py` | analysis-ready events (onsets relative to the first volume; events after the scan dropped) |
+| 2 | `run_fmriprep.sh` | fMRIPrep 25.2.7: FreeSurfer surfaces, motion and distortion correction, slice timing, BOLD to T1w registration; outputs in T1w, MNI152NLin2009cAsym (2 mm) and on each participant's own surface (fsnative). Fieldmaps are used only when they are linked to the BOLD runs (`IntendedFor`); otherwise they are ignored and distortion is corrected without a fieldmap (SyN) |
+| 3 | `shift_events.py` | analysis-ready events: onsets relative to the first volume, which is where the scanner trigger falls (a constant that the conversion added to the logged onsets, recorded as `OnsetShiftAdded_s` in the events.json, is taken off again); events outside the scan dropped |
 | 4 | `run_firstlevel.sh` → `firstlevel.py` | nilearn GLMs per task in T1w space: block regressors, SPM HRF, 5 mm smoothing, cosine high-pass (128 s; 256 s for ProdLoc, whose mirrored block order puts a condition's blocks ~250 s apart), AR(1), 12 motion + 5 aCompCor + FD > 0.9 mm spike regressors; fixed effects across runs. Every task is also fitted without smoothing (for step 6). Then `run_surface_glm.sh` → `surface_glm.py` fits the same models on the participant's own surface, smoothed 5 mm along the cortex instead of in the volume, so signal doesn't blur across the two sides of a sulcus. `--check-design` reports how much the high-pass inflates each contrast's standard error |
-| 5 | `run_validate.sh` → `validate.py` | sensory/motor QC (button press, sound, written stimuli), label-shuffle null test (100 shuffles with the real design modelled; AR(1) vs AR(3)), onset-timing test |
+| 5 | `run_validate.sh` → `validate.py` | sensory/motor QC (button press, sound, written stimuli), label-shuffle null test (100 shuffles with the real design modelled; AR(1) vs AR(3)), onset-timing test (every task refit with onsets shifted by -4.5 to +4.5 s) |
 | 6 | `run_surface_report.sh` → `surface_report.py` | the main maps (5 mm smoothed and unsmoothed) on the participant's own pial surface: six-view panels for the report, a T1w/T2w myelin map, and a standalone 3D viewer (turn, zoom, threshold, click for z-values) |
 | 7 | `make_report.py` | one HTML page per participant linking every report and map |
 

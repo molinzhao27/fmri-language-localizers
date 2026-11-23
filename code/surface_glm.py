@@ -80,31 +80,43 @@ def fit_subject(sub):
     out = fl.OUT / f"sub-{sub}"
     out.mkdir(parents=True, exist_ok=True)
     smoothers = {h: smoother(sub, h, fl.SMOOTHING_FWHM) for h in "LR"}
+    cortex_masks = {}
+    for h in "LR":
+        mask_path = sf.anat(sub, f"hemi-{h}_desc-cortex_mask.label.gii")
+        cortex_masks[h] = np.asarray(nib.load(mask_path).darrays[0].data) > 0 if mask_path else None
     for task, spec in fl.TASKS.items():
         needed = fl.contrast_conditions(spec)
+        model_presses = spec.get("model_presses", False)
         bolds = [b for b in fl.runs_for(sub, task)
-                 if not needed - set(fl.task_events(b, spec["conditions"])["trial_type"])]
+                 if not needed - set(fl.task_events(b, spec["conditions"], model_presses=model_presses)["trial_type"])]
         if not bolds:
             continue
         if any(surface_run(b, h) is None for b in bolds for h in "LR"):
             print(f"sub-{sub} {task}: no fsnative BOLD; run fMRIPrep with --output-spaces fsnative", flush=True)
             continue
-        t_r, slice_ref = fl.timing(bolds[0])
+        trs = {round(fl.timing(b)[0], 3) for b in bolds}
+        if len(trs) > 1:
+            raise ValueError(f"sub-{sub} {task}: runs differ in TR {sorted(trs)}; fit them as separate tasks")
         for hemi in "LR":
             step, iters = smoothers[hemi]
+            cortex = cortex_masks[hemi]
             totals, valid_all = {}, None
             for bold in bolds:
+                t_r, slice_ref = fl.timing(bold)
                 y = np.column_stack([d.data for d in nib.load(surface_run(bold, hemi)).darrays]).astype(np.float64)
                 mean = y.mean(1)
-                valid = mean > 0.1 * np.median(mean[mean > 0])
+                ref = (cortex if cortex is not None else np.ones(len(mean), bool)) & (mean > 0)
+                valid = mean > 0.1 * np.median(mean[ref])
+                if cortex is not None:
+                    valid &= cortex  # exclude medial wall before smoothing so it never bleeds into cortex
                 valid_all = valid if valid_all is None else valid_all & valid
                 y = smooth(y, valid, step, iters)
                 mean = y.mean(1)
                 y = 100 * (y / np.where(valid, mean, 1)[:, None] - 1)  # nilearn's signal scaling
                 conf, _ = fl.confounds_for(Path(str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv"))
                 frames = t_r * (np.arange(y.shape[1]) + slice_ref)
-                X = make_first_level_design_matrix(frames, fl.task_events(bold, spec["conditions"]),
-                                                   hrf_model="spm", drift_model="cosine",
+                ev = fl.task_events(bold, spec["conditions"], model_presses=model_presses)
+                X = make_first_level_design_matrix(frames, ev, hrf_model=fl.HRF_MODEL, drift_model="cosine",
                                                    high_pass=fl.high_pass(spec), add_regs=conf.to_numpy(),
                                                    add_reg_names=list(conf.columns))
                 labels, results = run_glm(y[valid].T, X.to_numpy(), noise_model=fl.NOISE_MODEL)

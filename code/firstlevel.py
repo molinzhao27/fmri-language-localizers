@@ -34,6 +34,7 @@ OUT = ROOT / "derivatives" / "firstlevel"
 
 SMOOTHING_FWHM = 5.0
 HIGH_PASS_S = 128  # default cutoff period; a task can set its own ("high_pass_s") to suit its block timing
+HRF_MODEL = "spm + derivative"  # temporal derivative absorbs small (~1-2 s) HRF latency shifts across regions/patients
 NOISE_MODEL = "ar1"
 FD_SPIKE_MM = 0.9
 Z_THRESHOLD = 3.1  # voxelwise p < 0.001, one-sided
@@ -63,6 +64,7 @@ TASKS = {
         "contrasts": {"language_gt_control": "language"},
         "labels": {"language": "language blocks"},
         "baseline": ("control", "control blocks"),
+        "model_presses": True,
     },
     "almrhymevisual": {
         "title": "ALM rhyme",
@@ -70,6 +72,7 @@ TASKS = {
         "contrasts": {"language_gt_control": "language"},
         "labels": {"language": "language blocks"},
         "baseline": ("control", "control blocks"),
+        "model_presses": True,
     },
     "almsentencecompletion": {
         "title": "ALM sentence completion",
@@ -94,6 +97,7 @@ TASKS = {
         # The block order is mirrored, so a condition's two blocks in a run can be ~250 s apart: at a
         # 128 s cutoff the drift terms absorb most of their signal (check with --check-design).
         "high_pass_s": 256,
+        "model_presses": True,
         "contrasts": {
             "sprod_gt_wprod": "sprod - wprod",
             "wprod_gt_artic": "wprod - artic",
@@ -116,9 +120,9 @@ TASKS = {
     "syllableseq": {
         "title": "Syllable sequencing",
         # Four heard syllables repeated covertly, as a whole sequence after the fourth or one at a
-        # time. A block is a 1 s cue sign, 1 s of silence and two 4 s trials, then 10 s of rest; the
-        # cue is the same in both conditions and is left unmodelled with the rest.
-        "conditions": {"repeat_sequence": ["repeat_sequence"], "repeat_unit": ["repeat_unit"]},
+        # time. A block is a 1 s cue sign, 1 s of silence and two 4 s trials, then 10 s of rest;
+        # the cue gets its own nuisance regressor so it doesn't contaminate the rest baseline.
+        "conditions": {"repeat_sequence": ["repeat_sequence"], "repeat_unit": ["repeat_unit"], "cue": ["cue"]},
         "contrasts": {"sequence_gt_unit": "repeat_sequence - repeat_unit",
                       "sequence_gt_rest": "repeat_sequence", "unit_gt_rest": "repeat_unit"},
         "labels": {"repeat_sequence": "whole sequence", "repeat_unit": "one syllable at a time"},
@@ -178,31 +182,66 @@ def instruction_screens(events):
     fix = ev["trial_type"].isin(["fix", "fixation"])
     following = ev["trial_type"].shift(-1)
     before_block = following.notna() & (following != ev["trial_type"]) & ~following.isin(["fix", "fixation"])
-    trial = ev.loc[~fix, "duration"].mode().iloc[0]
+    trial = float(ev.loc[~fix, "duration"].round(1).mode().iloc[0])
     extra = ev["duration"] - trial
     after_trial = before_block & ~fix & (extra > 0.5)
-    screens = [ev[after_trial].assign(onset=ev["onset"][after_trial] + trial, duration=extra[after_trial],
-                                      trial_type="instruction")]
+    screens = [pd.DataFrame({"onset": ev.loc[after_trial, "onset"] + trial,
+                             "duration": extra[after_trial], "trial_type": "instruction"})]
     ev.loc[after_trial, "duration"] = trial
     after_fix = before_block & fix
     if after_trial.any() and after_fix.any():
-        screen = extra[after_trial].mode().iloc[0]  # the same screen follows a fixation period
+        screen = float(extra[after_trial].round(1).mode().iloc[0])  # the same screen follows a fixation period
         ev.loc[after_fix, "duration"] -= screen
-        screens.append(ev[after_fix].assign(onset=ev["onset"][after_fix] + ev["duration"][after_fix],
-                                            duration=screen, trial_type="instruction"))
-    return pd.concat([ev, *screens]).sort_values("onset").reset_index(drop=True)
+        screens.append(pd.DataFrame({"onset": ev.loc[after_fix, "onset"] + ev.loc[after_fix, "duration"],
+                                     "duration": screen, "trial_type": "instruction"}))
+    return pd.concat([ev, *screens], ignore_index=True).sort_values("onset").reset_index(drop=True)
 
 
-def task_events(bold, conditions):
+def press_events(events):
+    """Button presses (onset + rt, duration 0) as a 'press' nuisance event table, or empty if none.
+
+    Only call on tasks where `rt` is measured from trial `onset` (ALM, ProdLoc) — not EvLab reading,
+    where `rt` is relative to the end-of-trial button-press icon."""
+    if "response" not in events or "rt" not in events:
+        return pd.DataFrame(columns=["onset", "duration", "trial_type"])
+    resp = pd.to_numeric(events["response"].astype(str).str.rstrip("!"), errors="coerce")  # KbName "1!" = 1
+    rt = pd.to_numeric(events["rt"], errors="coerce")
+    hit = (resp == 1) & rt.notna() & (rt >= 0)
+    if not hit.any():
+        return pd.DataFrame(columns=["onset", "duration", "trial_type"])
+    return pd.DataFrame({"onset": events.loc[hit, "onset"].to_numpy(float) + rt[hit].to_numpy(float),
+                         "duration": 0.0, "trial_type": "press"})
+
+
+def task_events(bold, conditions, model_presses=False):
     ev = events_for(bold)
     if "instruction" in conditions:
         ev = instruction_screens(ev)
-    return blocks(ev, conditions)
+    out = blocks(ev, conditions)
+    if model_presses:
+        presses = press_events(ev)
+        if len(presses):
+            out = pd.concat([out, presses], ignore_index=True)
+    return out
+
+
+def acompcor_columns(tsv, conf, n=5):
+    """First `n` aCompCor columns from fMRIPrep's combined WM+CSF mask, falling back to 00..04."""
+    sidecar = Path(tsv).with_suffix(".json")
+    if sidecar.exists():
+        meta = json.loads(sidecar.read_text())
+        combined = [k for k in sorted(meta) if k.startswith("a_comp_cor_") and k in conf
+                    and meta[k].get("Mask") == "combined" and meta[k].get("Retained", True)]
+        if combined:
+            return combined[:n]
+    return [f"a_comp_cor_{i:02d}" for i in range(n) if f"a_comp_cor_{i:02d}" in conf]
 
 
 def confounds_for(tsv):
+    tsv = Path(tsv)
     conf = pd.read_csv(tsv, sep="\t")
-    keep = conf[[c for c in CONFOUNDS if c in conf]].fillna(0)
+    motion = [c for c in CONFOUNDS if not c.startswith("a_comp_cor_") and c in conf]
+    keep = conf[motion + acompcor_columns(tsv, conf)].fillna(0)
     outliers = [c for c in conf if c.startswith("non_steady_state_outlier")]
     fd = conf["framewise_displacement"].fillna(0).to_numpy()
     covered = conf[outliers].to_numpy().any(axis=1) if outliers else np.zeros(len(fd), bool)
@@ -300,13 +339,23 @@ def check_design(subjects):
             for bold in sorted(raw.glob(f"sub-{sub}/**/func/sub-{sub}_*task-{task}_*bold.nii.gz")):
                 img = nib.load(bold)
                 tr = float(img.header.get_zooms()[3])
-                frame_times = np.arange(img.shape[3]) * tr
+                sidecar = bold.with_suffix("").with_suffix(".json")
+                slice_ref = 0.0
+                if sidecar.exists():
+                    meta = json.loads(sidecar.read_text())
+                    if "SliceTiming" in meta and meta["SliceTiming"]:
+                        slice_ref = float(np.median(meta["SliceTiming"])) / tr
+                frame_times = (np.arange(img.shape[3]) + slice_ref) * tr
                 rel = bold.parent.relative_to(raw)
-                ev = pd.read_csv(EVENTS / rel / bold.name.replace("_bold.nii.gz", "_events.tsv"), sep="\t")
+                raw_ev = pd.read_csv(EVENTS / rel / bold.name.replace("_bold.nii.gz", "_events.tsv"), sep="\t")
                 if "instruction" in spec["conditions"]:
-                    ev = instruction_screens(ev)
-                ev = blocks(ev, spec["conditions"])
-                dm = make_first_level_design_matrix(frame_times, ev, hrf_model="spm", drift_model="cosine",
+                    raw_ev = instruction_screens(raw_ev)
+                ev = blocks(raw_ev, spec["conditions"])
+                if spec.get("model_presses"):
+                    presses = press_events(raw_ev)
+                    if len(presses):
+                        ev = pd.concat([ev, presses], ignore_index=True)
+                dm = make_first_level_design_matrix(frame_times, ev, hrf_model=HRF_MODEL, drift_model="cosine",
                                                     high_pass=high_pass(spec))
                 summary = ev.groupby("trial_type").agg(n=("onset", "size"), mean_s=("duration", "mean"))
                 desc = ", ".join(f"{c} {r.n}x{r.mean_s:.0f}s" for c, r in summary.iterrows())
@@ -410,9 +459,10 @@ def fit_subject(sub):
     for task, spec in TASKS.items():
         bolds = runs_for(sub, task)
         needed = contrast_conditions(spec)
+        model_presses = spec.get("model_presses", False)
         kept = []
         for bold in bolds:
-            missing = needed - set(task_events(bold, spec["conditions"])["trial_type"])
+            missing = needed - set(task_events(bold, spec["conditions"], model_presses=model_presses)["trial_type"])
             if missing:
                 print(f"sub-{sub} {task}: leaving out {bold.name} (no {', '.join(sorted(missing))} events)", flush=True)
             else:
@@ -420,29 +470,46 @@ def fit_subject(sub):
         bolds = kept
         if not bolds:
             continue
-        trs = {round(timing(b)[0], 3) for b in bolds}  # slice-timing references differ by < 1 ms between runs
+        timings = [timing(b) for b in bolds]
+        trs = {round(t, 3) for t, _ in timings}
         if len(trs) > 1:
             raise ValueError(f"sub-{sub} {task}: runs differ in TR {sorted(trs)}; fit them as separate tasks")
-        mask = intersect_masks([str(b).replace("desc-preproc_bold", "desc-brain_mask") for b in bolds],
-                               threshold=1)
+        masks_raw = [nib.load(str(b).replace("desc-preproc_bold", "desc-brain_mask")) for b in bolds]
+        ref_mask = masks_raw[0]
+        masks_aligned = [m if m.shape == ref_mask.shape and np.allclose(m.affine, ref_mask.affine, atol=1e-3)
+                         else resample_to_img(m, ref_mask, interpolation="nearest", force_resample=True, copy_header=True)
+                         for m in masks_raw]
+        mask = intersect_masks(masks_aligned, threshold=1)
         brain = np.asarray(mask.dataobj) > 0
         events, confounds, spikes = [], [], []
         for bold in bolds:
-            events.append(task_events(bold, spec["conditions"]))
+            events.append(task_events(bold, spec["conditions"], model_presses=model_presses))
             tsv = Path(str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv")
             conf, n = confounds_for(tsv)
             confounds.append(conf)
             spikes.append(n)
 
-        t_r, slice_ref = timing(bolds[0])
+        t_r, slice_ref = timings[0]
+        mixed_slice_ref = (max(sr for _, sr in timings) - min(sr for _, sr in timings)) > 0.01
 
-        def model(smoothing=SMOOTHING_FWHM):
-            return FirstLevelModel(t_r=t_r, slice_time_ref=slice_ref, hrf_model="spm",
+        def model(smoothing=SMOOTHING_FWHM, sr=slice_ref):
+            return FirstLevelModel(t_r=t_r, slice_time_ref=sr, hrf_model=HRF_MODEL,
                                    drift_model="cosine", high_pass=high_pass(spec), mask_img=mask,
                                    smoothing_fwhm=smoothing, noise_model=NOISE_MODEL, minimize_memory=True,
                                    n_jobs=1)
 
         def fit(smoothing=SMOOTHING_FWHM, per_run=True):
+            if mixed_slice_ref:
+                from nilearn.glm.first_level import make_first_level_design_matrix
+                dms = [make_first_level_design_matrix(
+                           tr * (np.arange(nib.load(b).shape[3]) + sr), e, hrf_model=HRF_MODEL,
+                           drift_model="cosine", high_pass=high_pass(spec),
+                           add_regs=c.to_numpy(), add_reg_names=list(c.columns))
+                       for b, (tr, sr), e, c in zip(bolds, timings, events, confounds)]
+                joint = model(smoothing).fit([str(b) for b in bolds], design_matrices=dms)
+                runs = [model(smoothing, sr).fit(str(b), design_matrices=dm)
+                        for b, (_, sr), dm in zip(bolds, timings, dms)] if per_run and len(bolds) > 1 else []
+                return joint, runs
             joint = model(smoothing).fit([str(b) for b in bolds], events=events, confounds=confounds)
             runs = [model(smoothing).fit(str(b), events=e, confounds=c) for b, e, c in zip(bolds, events, confounds)
                     ] if per_run and len(bolds) > 1 else []

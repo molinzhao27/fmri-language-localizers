@@ -155,7 +155,7 @@ def main(sub):
     parts.append("</ul>")
 
     qc_rows = []
-    for j in sorted((DERIV / "mriqc").glob(f"sub-{sub}/ses-*/*/sub-{sub}_*.json")):
+    for j in sorted((DERIV / "mriqc").glob(f"sub-{sub}/**/sub-{sub}_*.json")):
         if j.name.endswith("_timeseries.json"):
             continue
         report = DERIV / "mriqc" / (j.name[:-5] + ".html")

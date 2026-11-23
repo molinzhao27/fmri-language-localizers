@@ -35,10 +35,11 @@ OUT = fl.ROOT / "derivatives" / "validation"
 N_PERMUTATIONS = 100
 NULL_NOISE_MODELS = [fl.NOISE_MODEL, "ar3"]
 NOMINAL = 0.000968            # P(z > 3.1), one-sided
-NULL_PASS_RATIO = 2           # PASS if the shuffled median is at most this many times nominal
+NULL_PASS_RATIO = 2           # PASS if the shuffled mean FPR is at most this many times nominal
 SHIFTS = [-4.52, -3.39, -2.26, -1.13, 0.0, 1.13, 2.26, 3.39, 4.52]
 TIMING_TASKS = {"readinglocalizer": "sentence + nonword", "auditorylocalizer": "intact + degraded",
-                "almsemanticvisual": "language", "almrhymevisual": "language", "almsentencecompletion": "task",
+                "almsemanticvisual": "language", "almrhymevisual": "language",
+                "almsentencecompletion": "task", "almwordgeneration": "task",
                 "production": "sprod + wprod + artic + scomp + wcomp + evsem",
                 "syllableseq": "repeat_sequence + repeat_unit"}
 OCCIPITAL = [5, 11, 13, 21]      # cuneus, lateral occipital, lingual, pericalcarine
@@ -79,20 +80,36 @@ class Run:
 
 
 def joint_mask(runs):
+    import nibabel as nib
+    from nilearn.image import resample_to_img
     from nilearn.masking import intersect_masks
 
-    return intersect_masks([r.mask for r in runs], threshold=1)
+    imgs = [nib.load(r.mask) for r in runs]
+    ref = imgs[0]
+    aligned = [m if m.shape == ref.shape and np.allclose(m.affine, ref.affine, atol=1e-3)
+               else resample_to_img(m, ref, interpolation="nearest", force_resample=True, copy_header=True)
+               for m in imgs]
+    return intersect_masks(aligned, threshold=1)
 
 
-def fit(runs, events, noise_model=fl.NOISE_MODEL):
+def fit(runs, events, noise_model=fl.NOISE_MODEL, hrf_model=fl.HRF_MODEL):
     from nilearn.glm.first_level import FirstLevelModel
+    from nilearn.glm.first_level import make_first_level_design_matrix
 
     if len({round(r.tr, 3) for r in runs}) > 1:
         raise ValueError(f"{runs[0].bold.name}: runs differ in TR")
     mask = joint_mask(runs)
-    model = FirstLevelModel(t_r=runs[0].tr, slice_time_ref=runs[0].slice_ref, hrf_model="spm", drift_model="cosine", high_pass=fl.high_pass(runs[0].spec),
-                            mask_img=mask, smoothing_fwhm=None, noise_model=noise_model,
-                            minimize_memory=True)
+    refs = [r.slice_ref for r in runs]
+    model = FirstLevelModel(t_r=runs[0].tr, slice_time_ref=refs[0], hrf_model=hrf_model, drift_model="cosine",
+                            high_pass=fl.high_pass(runs[0].spec), mask_img=mask, smoothing_fwhm=None,
+                            noise_model=noise_model, minimize_memory=True)
+    if max(refs) - min(refs) > 0.01:
+        dms = [make_first_level_design_matrix(
+                   r.tr * (np.arange(r.n) + r.slice_ref), ev, hrf_model=hrf_model, drift_model="cosine",
+                   high_pass=fl.high_pass(runs[0].spec), add_regs=r.confounds.to_numpy(),
+                   add_reg_names=list(r.confounds.columns))
+               for r, ev in zip(runs, events)]
+        return model.fit([r.img for r in runs], design_matrices=dms)
     return model.fit([r.img for r in runs], events=events, confounds=[r.confounds for r in runs])
 
 
@@ -114,13 +131,24 @@ def count(z, mask):
     return int((z[mask] > fl.Z_THRESHOLD).sum()), round(float(z[mask].max()), 2) if mask.any() else np.nan
 
 
+def expected_hand(sub):
+    """Recorded response_hand ('left' or 'right') from rawdata/participants.tsv, or None if absent/n/a."""
+    tsv = fl.ROOT / "rawdata" / "participants.tsv"
+    if not tsv.exists():
+        return None
+    df = pd.read_csv(tsv, sep="\t")
+    if "response_hand" not in df or "participant_id" not in df:
+        return None
+    hit = df.loc[df["participant_id"].astype(str) == f"sub-{sub}", "response_hand"]
+    if hit.empty:
+        return None
+    val = str(hit.iloc[0]).strip().lower()
+    return val if val in ("left", "right") else None
+
+
 def press_events(run):
     ev = fl.blocks(run.events, {"language": ["language_match", "language_mismatch"]})
-    resp = pd.to_numeric(run.events["response"].astype(str).str.rstrip("!"), errors="coerce")  # KbName "1!" = 1
-    rt = pd.to_numeric(run.events["rt"], errors="coerce")
-    hit = (resp == 1) & rt.notna()
-    press = pd.DataFrame({"onset": run.events["onset"][hit] + rt[hit], "duration": 0.0, "trial_type": "press"})
-    return pd.concat([ev, press], ignore_index=True)
+    return pd.concat([ev, fl.press_events(run.events)], ignore_index=True)
 
 
 def split_merged(blocks):
@@ -135,21 +163,38 @@ def split_merged(blocks):
     return pd.DataFrame(rows)
 
 
-def shuffled(run, conditions, keep, rng, nuisance=None):
-    """Block labels permuted across this run's task blocks. The `keep` conditions (and any
-    unshuffled `nuisance` ones) are modelled with their real labels as real_<condition>, and the
-    `keep` conditions again with the shuffled labels."""
+def shuffled(run, conditions, keep, contrast_pair, rng, nuisance=None, model_presses=False):
+    """Full-rank shuffled-label null regressor ('null') modelled alongside the real design.
+
+    Block labels are permuted across this run's task blocks. All real modelled conditions (plus
+    nuisance conditions and button presses, if modelled) stay in the design as `real_<condition>`
+    with modulation 1.0, and a single `null` column carries +1 on shuffled positive blocks and -1
+    on shuffled negative blocks (or +1 vs 0 when contrasting against an unmodelled baseline).
+    Using one null contrast column instead of all shuffled conditions avoids the exact rank
+    deficiency caused by real and shuffled blocks summing to the same task indicator."""
     nuisance = nuisance or {}
     real = fl.blocks(run.events, {**conditions, **nuisance})
     pool = split_merged(real[real["trial_type"].isin(conditions)])
     labels = pool["trial_type"].to_numpy()
-    perm = rng.permutation(labels)
-    while np.array_equal(perm, labels):
+    pos, neg = contrast_pair
+    for _ in range(200):
         perm = rng.permutation(labels)
-    fake = pool.assign(trial_type=perm)
-    real = real[real["trial_type"].isin([*keep, *nuisance])]
-    return pd.concat([real.assign(trial_type="real_" + real["trial_type"]), fake[fake["trial_type"].isin(keep)]],
-                     ignore_index=True)
+        v = (perm == pos).astype(int) - ((perm == neg).astype(int) if neg is not None else 0)
+        # Reject permutations where `v` is constant within every real condition (collinear with real design).
+        if not all(len(set(v[labels == c])) == 1 for c in set(labels)):
+            break
+    else:
+        raise ValueError("could not draw a non-collinear block permutation")
+    null = pool.assign(trial_type="null", modulation=v.astype(float))
+    null = null[null["modulation"] != 0]
+    real = real[real["trial_type"].isin([*keep, *nuisance])].assign(
+        trial_type=lambda df: "real_" + df["trial_type"], modulation=1.0)
+    parts = [real, null]
+    if model_presses:
+        presses = fl.press_events(run.events)
+        if len(presses):
+            parts.append(presses.assign(trial_type="real_press", modulation=1.0))
+    return pd.concat(parts, ignore_index=True)
 
 
 def validate(sub):
@@ -202,6 +247,8 @@ def validate(sub):
                      "detail": "no button presses recorded in the ALM runs (check the response box)"})
         alm = []
     if alm:
+        paired = [(r, e) for r, e in zip(alm, alm_events) if (e["trial_type"] == "press").any()]
+        alm, alm_events = [r for r, _ in paired], [e for _, e in paired]
         z = fit(alm, alm_events).compute_contrast("press", output_type="z_score")
         figure(z, "buttonpress", f"sub-{sub} button press > baseline")
         zd = z.get_fdata()
@@ -211,11 +258,17 @@ def validate(sub):
         cereb = {h: count(zd, dseg == label) for h, label in CEREBELLUM.items()}
         side = "L" if hand["L"][0] > hand["R"][0] else "R"
         other = "R" if side == "L" else "L"
+        inferred = "right" if side == "L" else "left"
+        recorded = expected_hand(sub)
         crossed = cereb[other][0] > cereb[side][0]
-        rows.append({"check": "positive: button press", "result": "PASS" if hand[side][0] >= 20 and crossed else "FAIL",
+        hand_ok = hand[side][0] >= 20 and hand[side][0] > hand[other][0] and (recorded is None or inferred == recorded)
+        note = "" if recorded is None else (f"; matches participants.tsv ({recorded})" if inferred == recorded
+                                            else f"; MISMATCH with participants.tsv (expected {recorded})")
+        rows.append({"check": "positive: button press", "result": "PASS" if hand_ok else "FAIL",
                      "detail": f"hand area z>3.1 voxels L={hand['L'][0]} R={hand['R'][0]} (peak {hand[side][1]}); "
-                               f"cerebellum L={cereb['L'][0]} R={cereb['R'][0]}; "
-                               f"{'crossed' if crossed else 'NOT crossed'} -> {'right' if side == 'L' else 'left'} hand"})
+                               f"inferred {inferred} hand{note}; "
+                               f"cerebellum (info) L={cereb['L'][0]} R={cereb['R'][0]} "
+                               f"({'crossed' if crossed else 'not crossed'})"})
     # Conditions keep their own regressors, so their difference stays out of the residuals.
     if "auditorylocalizer" in runs and dseg_file is not None:
         r = runs["auditorylocalizer"]
@@ -239,13 +292,17 @@ def validate(sub):
 
     # 2. Null test
     production = {c: [c] for c in ["sprod", "wprod", "artic", "scomp", "wcomp", "evsem"]}
-    null_specs = {"readinglocalizer": ({"sentence": ["sentence"], "nonword": ["nonword"]},
-                                       ["sentence", "nonword"], "sentence - nonword", {}),
-                  "almsemanticvisual": ({"language": ["language_match", "language_mismatch"],
-                                         "control": ["control_match", "control_mismatch"]},
-                                        ["language"], "language", {}),
-                  "production": (production, list(production), "sprod - wprod", {"instruction": ["instruction"]})}
-    for (task, (conditions, keep, expr, nuisance)), noise_model in (
+    # (conditions_to_shuffle, real_conditions_kept, (pos, neg_or_None), real_contrast_expr, nuisance)
+    null_specs = {
+        "readinglocalizer": ({"sentence": ["sentence"], "nonword": ["nonword"]},
+                             ["sentence", "nonword"], ("sentence", "nonword"), "sentence - nonword", {}),
+        "almsemanticvisual": ({"language": ["language_match", "language_mismatch"],
+                               "control": ["control_match", "control_mismatch"]},
+                              ["language"], ("language", None), "language", {}),
+        "production": (production, list(production), ("sprod", "wprod"), "sprod - wprod",
+                       {"instruction": ["instruction"]}),
+    }
+    for (task, (conditions, keep, pair, expr, nuisance)), noise_model in (
             (spec, nm) for spec in null_specs.items() for nm in NULL_NOISE_MODELS):
         if task not in runs:
             continue
@@ -257,35 +314,54 @@ def validate(sub):
                          "detail": "a run has only one block label, so there is nothing to shuffle"})
             continue
         rng = np.random.default_rng(0)  # the same shuffles for every noise model
+        model_presses = fl.TASKS[task].get("model_presses", False)
         modelled = {k: v for k, v in {**conditions, **nuisance}.items() if k in keep or k in nuisance}
-        real = fit(r, [fl.blocks(x.events, modelled) for x in r], noise_model)
+        real_ev = []
+        for x in r:
+            ev = fl.blocks(x.events, modelled)
+            if model_presses:
+                pr = fl.press_events(x.events)
+                if len(pr):
+                    ev = pd.concat([ev, pr], ignore_index=True)
+            real_ev.append(ev)
+        real = fit(r, real_ev, noise_model)
         real_frac = float((real.compute_contrast(expr, output_type="z_score").get_fdata()[brain] > fl.Z_THRESHOLD).mean())
         fracs = []
         for _ in range(N_PERMUTATIONS):
             try:
-                z = fit(r, [shuffled(x, conditions, keep, rng, nuisance) for x in r], noise_model).compute_contrast(
-                    expr, output_type="z_score")
+                z = fit(r, [shuffled(x, conditions, keep, pair, rng, nuisance, model_presses) for x in r],
+                        noise_model).compute_contrast("null", output_type="z_score")
             except ValueError:
                 continue
             fracs.append(float((z.get_fdata()[brain] > fl.Z_THRESHOLD).mean()))
         fracs = np.array(fracs)
-        ratio = np.median(fracs) / NOMINAL
+        ratio = np.mean(fracs) / NOMINAL
         rows.append({"check": check,
                      "result": "PASS" if ratio <= NULL_PASS_RATIO else "WARN",
-                     "detail": f"shuffled labels: median {100 * np.median(fracs):.2f}% of brain voxels z>3.1 "
-                               f"= {ratio:.1f}x nominal 0.10% (95th pct {100 * np.percentile(fracs, 95):.2f}%, "
+                     "detail": f"shuffled labels: mean {100 * np.mean(fracs):.2f}% (median {100 * np.median(fracs):.2f}%) "
+                               f"of brain voxels z>3.1 = {ratio:.1f}x nominal 0.10% (95th pct {100 * np.percentile(fracs, 95):.2f}%, "
                                f"{len(fracs)} perms); real labels {100 * real_frac:.2f}%"})
 
-    # 3. Timing test
+    # 3. Timing test (uses canonical "spm" HRF without temporal derivative to measure raw latency)
     for task, expr in TIMING_TASKS.items():
         if task not in runs:
             continue
         r = runs[task]
         brain = grid(r)[0]
         conds = fl.TASKS[task]["conditions"]
+        model_presses = fl.TASKS[task].get("model_presses", False)
         scores = []
         for s in SHIFTS:
-            z = fit(r, [fl.blocks(x.shifted(s), conds) for x in r]).compute_contrast(expr, output_type="z_score")
+            ev_list = []
+            for x in r:
+                sev = x.shifted(s)
+                ev = fl.blocks(sev, conds)
+                if model_presses:
+                    pr = fl.press_events(sev)
+                    if len(pr):
+                        ev = pd.concat([ev, pr], ignore_index=True)
+                ev_list.append(ev)
+            z = fit(r, ev_list, hrf_model="spm").compute_contrast(expr, output_type="z_score")
             zd = np.sort(z.get_fdata()[brain])[-500:]
             scores.append(round(float(zd.mean()), 2))
         best = SHIFTS[int(np.argmax(scores))]

@@ -29,7 +29,10 @@ import base64
 import gzip
 import html
 import json
+import shutil
+import subprocess
 import sys
+import tempfile
 import warnings
 from pathlib import Path
 
@@ -103,18 +106,36 @@ def stripes(verts):
     return (np.floor(verts.sum(1) / np.sqrt(3) / (HATCH_MM / 2)) % 2).astype(bool)
 
 
-def signal_ratio(sub, hemi):
-    """Mean BOLD reference intensity per vertex (all runs) relative to the median over cortex."""
+def cortex_mask(sub, hemi, n):
+    """True for cortical vertices, False for the non-cortical medial wall."""
+    path = sf.anat(sub, f"hemi-{hemi}_desc-cortex_mask.label.gii")
+    return np.asarray(nib.load(path).darrays[0].data) > 0 if path else np.ones(n, bool)
+
+
+def signal_ratios(sub, hemis):
+    """Mean normalized BOLD reference intensity per vertex (all runs) relative to ONE shared
+    cortical median across both hemispheres (excluding the medial wall)."""
     from nilearn.image import mean_img, resample_to_img
 
     refs = sorted(fl.FMRIPREP.glob(f"sub-{sub}/**/func/sub-{sub}_*space-T1w_boldref.nii.gz"))
     if not refs:
         return None
-    imgs = [nib.load(r) for r in refs]
-    imgs = [i if i.shape == imgs[0].shape and np.allclose(i.affine, imgs[0].affine) else
-            resample_to_img(i, imgs[0], force_resample=True, copy_header=True) for i in imgs]
-    s = np.asarray(sf.sample(sub, mean_img(imgs, copy_header=True), hemi), dtype=np.float64)
-    return s / np.median(s)
+    imgs = []
+    ref0 = None
+    for r in refs:
+        img = nib.load(r)
+        if ref0 is None:
+            ref0 = img
+        elif img.shape != ref0.shape or not np.allclose(img.affine, ref0.affine, atol=1e-3):
+            img = resample_to_img(img, ref0, force_resample=True, copy_header=True)
+        data = img.get_fdata()
+        pos = data[data > 0]
+        scale = float(np.median(pos)) if pos.size else 1.0
+        imgs.append(nib.Nifti1Image((data / scale).astype(np.float32), ref0.affine))
+    mean_ref = mean_img(imgs, copy_header=True)
+    sampled = {h: np.asarray(sf.sample(sub, mean_ref, h), dtype=np.float64) for h in "LR"}
+    med = float(np.median(np.concatenate([sampled[h][hemis[h]["cortex"]] for h in "LR"])))
+    return {h: sampled[h] / med for h in "LR"}
 
 
 def flagged(gray, verts, no_data, weak):
@@ -297,16 +318,33 @@ def myelin(sub):
     t1w = fl.ROOT / "rawdata"
     raw_t1 = sorted(t1w.glob(f"sub-{sub}/**/anat/sub-{sub}_*T1w.nii.gz"))
     t2 = sf.anat(sub, "desc-preproc_T2w.nii.gz")  # the T2w resampled to T1w space, not bias-corrected
-    ref = sf.anat(sub, "desc-preproc_T1w.nii.gz")
+    ref_path = sf.anat(sub, "desc-preproc_T1w.nii.gz")
     seg_file = sf.anat(sub, "desc-aparcaseg_dseg.nii.gz")
-    if not raw_t1 or t2 is None or ref is None or seg_file is None:
+    if not raw_t1 or t2 is None or ref_path is None or seg_file is None:
         return None
-    ref = nib.load(ref)
-    t1 = nib.load(raw_t1[0])
-    if t1.shape != ref.shape or not np.allclose(t1.affine, ref.affine, atol=1e-3):
-        from nilearn.image import resample_to_img
-        t1 = resample_to_img(t1, ref, force_resample=True, copy_header=True)
-    a, b = t1.get_fdata(), nib.load(t2).get_fdata()
+    ref = nib.load(ref_path)
+    # Match raw T1w to fMRIPrep's T1w space via its orig->T1w rigid transform when present
+    # (critical for multi-session subjects where fMRIPrep averages T1ws into a mid-space template).
+    stem = raw_t1[0].name.replace("_T1w.nii.gz", "")
+    xfms = sorted(fl.FMRIPREP.glob(f"sub-{sub}/**/anat/{stem}_from-orig_to-T1w_mode-image_xfm.txt"))
+    if not xfms:
+        xfms = sorted(fl.FMRIPREP.glob(f"sub-{sub}/**/anat/sub-{sub}*_from-orig_to-T1w_mode-image_xfm.txt"))
+    if xfms and shutil.which("antsApplyTransforms"):
+        with tempfile.TemporaryDirectory() as tmp:
+            warped = Path(tmp) / "t1_in_ref.nii.gz"
+            subprocess.run(
+                ["antsApplyTransforms", "-d", "3", "-i", str(raw_t1[0]), "-r", str(ref_path),
+                 "-t", str(xfms[0]), "-n", "BSpline", "-o", str(warped)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            a = nib.load(warped).get_fdata()
+    else:
+        t1 = nib.load(raw_t1[0])
+        if t1.shape != ref.shape or not np.allclose(t1.affine, ref.affine, atol=1e-3):
+            from nilearn.image import resample_to_img
+            t1 = resample_to_img(t1, ref, force_resample=True, copy_header=True)
+        a = t1.get_fdata()
+    b = nib.load(t2).get_fdata()
     seg = np.asarray(nib.load(seg_file).dataobj)
     brain = seg > 0
     ok = brain & (b > np.percentile(b[brain], 1))
@@ -377,12 +415,13 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None):
             "hatchMm": HATCH_MM, "weakSignal": WEAK_SIGNAL,
             "lut": np.round(lut() * 255).astype(int).tolist(), "hemis": {}, "tasks": []}
     for h, d in hemis.items():
+        weak_bits = (d["weak"] if d["weak"] is not None else np.zeros(len(d["verts"]), bool)).astype(np.uint8)
+        flags = weak_bits | ((~d["cortex"]).astype(np.uint8) << 1)  # bit 0 = weak BOLD, bit 1 = medial wall
         meta["hemis"][h] = {
             "verts": chunk(parts, f"{h}.verts", d["verts"].astype(np.float32)),
             "faces": chunk(parts, f"{h}.faces", d["faces"].astype(np.uint32)),
             "gray": chunk(parts, f"{h}.gray", np.round(d["gray"] * 255).astype(np.uint8)),
-            "weak": chunk(parts, f"{h}.weak", (d["weak"] if d["weak"] is not None
-                                               else np.zeros(len(d["verts"]), bool)).astype(np.uint8)),
+            "weak": chunk(parts, f"{h}.weak", flags),
         }
     for task, title, levels, first, found in tasks:  # each pair is stored once, as the map a > b
         entry = {"title": title, "levels": levels, "first": first, "pairs": []}
@@ -398,8 +437,9 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None):
         meta["tasks"].append(entry)
     if my is not None:  # uint16: 0 = off cortex, else 1 + value * 1000
         meta["myelin"] = {"range": my_range, "lut": np.round(myelin_lut() * 255).astype(int).tolist(),
-                          "hemis": {h: chunk(parts, f"myelin.{h}", np.where(np.isfinite(v), 1 + np.round(
-                              np.nan_to_num(v) * 1000), 0).astype(np.uint16)) for h, v in my.items()}}
+                          "hemis": {h: chunk(parts, f"myelin.{h}", np.where(
+                              np.isfinite(v), np.clip(1 + np.round(np.nan_to_num(v) * 1000), 1, 65535), 0
+                          ).astype(np.uint16)) for h, v in my.items()}}
     payload = base64.b64encode(gzip.compress(b"".join(parts), compresslevel=6)).decode()
     page = (TEMPLATE.replace("__SUBJECT__", html.escape(sub))
             .replace("__META__", json.dumps(meta, separators=(",", ":")))
@@ -417,31 +457,41 @@ def subject(sub):
     out = OUT / f"sub-{sub}"
     out.mkdir(parents=True, exist_ok=True)
     hemis = {h: load_hemi(sub, h) for h in "LR"}
-    table = lut()
     for h, d in hemis.items():
-        ratio = signal_ratio(sub, h)
-        d["weak"] = None if ratio is None else ratio < WEAK_SIGNAL
+        d["cortex"] = cortex_mask(sub, h, len(d["verts"]))
+    table = lut()
+    ratios = signal_ratios(sub, hemis)
+    for h, d in hemis.items():
+        d["weak"] = None if ratios is None else (ratios[h] < WEAK_SIGNAL) & d["cortex"]
     tasks = viewer_tasks(sub)
     wanted = {(task, contrast): paths for task, contrast, _, paths in maps}
     wanted.update({(task, contrast): paths for task, _, _, _, found in tasks for _, _, contrast, paths in found})
-    sampled, no_data, outside = {}, {}, {}
+    sampled, no_data, coverage = {}, {}, {}
     for (task, contrast), paths in wanted.items():
         for v, p in paths.items():
-            if v == "surface":  # already on the surface: one GIFTI per hemisphere, NaN = no data
+            if v == "surface":  # already on the surface: one GIFTI per hemisphere, NaN = no data / medial wall
                 z = {h: nib.load(str(p).replace("_hemi-L_", f"_hemi-{h}_")).darrays[0].data.astype(np.float64)
                      for h in "LR"}
-                no_data[task, contrast, v] = {h: np.isnan(z[h]) for h in "LR"}
-                sampled[task, contrast, v] = {h: np.nan_to_num(z[h]) for h in "LR"}
+                no_data[task, contrast, v] = {h: np.isnan(z[h]) & hemis[h]["cortex"] for h in "LR"}
+                sampled[task, contrast, v] = {h: np.where(hemis[h]["cortex"], np.nan_to_num(z[h]), 0.0) for h in "LR"}
                 continue
-            sampled[task, contrast, v] = {h: np.asarray(sf.sample(sub, p, h), dtype=np.float64) for h in "LR"}
-            if (task, v) not in outside:  # z is 0 outside the task's analysis mask, the same for all its contrasts
+            if (task, v) not in coverage:  # z is 0 outside the task's analysis mask, the same for all its contrasts
                 img = nib.load(p)
                 inside = nib.Nifti1Image((np.asarray(img.dataobj) != 0).astype(np.float32), img.affine)
-                outside[task, v] = {h: np.asarray(sf.sample(sub, inside, h)) < 0.5 for h in "LR"}
-            no_data[task, contrast, v] = outside[task, v]
+                coverage[task, v] = {h: np.asarray(sf.sample(sub, inside, h), dtype=np.float64) for h in "LR"}
+            cov = coverage[task, v]
+            # Divide by the in-mask depth fraction where cov >= 0.5 so out-of-mask zeros don't dilute boundary z-scores.
+            s_map, nd_map = {}, {}
+            for h in "LR":
+                raw_z = np.asarray(sf.sample(sub, p, h), dtype=np.float64)
+                ok = hemis[h]["cortex"] & (cov[h] >= 0.5)
+                s_map[h] = np.where(ok, raw_z / np.maximum(cov[h], 0.5), 0.0)
+                nd_map[h] = hemis[h]["cortex"] & (cov[h] < 0.5)
+            sampled[task, contrast, v] = s_map
+            no_data[task, contrast, v] = nd_map
     print(f"sub-{sub}: {len(sampled)} maps sampled; weak signal at "
-          + ", ".join(f"{h} {np.mean(d['weak']):.1%}" for h, d in hemis.items() if d["weak"] is not None)
-          + " of vertices", flush=True)
+          + ", ".join(f"{h} {np.mean(d['weak'][d['cortex']]):.1%}" for h, d in hemis.items() if d["weak"] is not None)
+          + " of cortical vertices", flush=True)
 
     views = [View(hemis, shown, d, u, 2 * PX_PER_MM) for _, shown, d, u in VIEWS]
     for task, contrast, title, paths in maps:
@@ -739,9 +789,15 @@ function start(buffer) {
     for (const [h, d] of Object.entries(hemis)) {
       const z = zvalues(v, h), c = d.colors, g = d.gray;
       for (let i = 0; i < g.length; i++) {
+        const medial = (d.weak[i] & 2) !== 0, isWeak = (d.weak[i] & 1) !== 0;
+        if (medial) {
+          const gi = g[i] / 255;
+          c[3*i] = gi; c[3*i+1] = gi; c[3*i+2] = gi;
+          continue;
+        }
         const none = z && z[i] === META.noData;
         const zi = z && !none ? z[i] * scale : 0;
-        if (hatch && (none || d.weak[i]) && d.stripe[i] && Math.abs(zi) <= thr) {
+        if (hatch && (none || isWeak) && d.stripe[i] && Math.abs(zi) <= thr) {
           c[3*i] = c[3*i+1] = c[3*i+2] = 0.38;
         } else if (Math.abs(zi) > thr) {
           const k = Math.max(0, Math.min(255, Math.round((zi + vmax) / (2 * vmax) * 255)));
@@ -793,18 +849,23 @@ function start(buffer) {
     const p = hemis[h].verts;
     const lines = [`<b>${h === "L" ? "Left" : "Right"} hemisphere</b>, vertex ${i}`,
       `T1w (mm): <b>${p[3*i].toFixed(1)}, ${p[3*i+1].toFixed(1)}, ${p[3*i+2].toFixed(1)}</b>`];
+    const medial = (hemis[h].weak[i] & 2) !== 0, isWeak = (hemis[h].weak[i] & 1) !== 0;
     const names = {smoothed: "5 mm smoothed in the volume", surface: "5 mm smoothed on the surface", unsmoothed: "unsmoothed"};
-    if (!isMyelin()) lines.push(`${label(selA)} &gt; ${label(selB)}:`);
-    for (const v of ["smoothed", "surface", "unsmoothed"]) {
-      const z = zvalues(v, h);
-      if (z) lines.push(`${names[v]}: ` +
-        (z[i] === META.noData ? "<b>no data</b> (outside the analysis mask)" : `z = <b>${(z[i] * pair().sign / 100).toFixed(2)}</b>`));
+    if (medial) {
+      lines.push("<b>medial wall</b> (not cortex)");
+    } else {
+      if (!isMyelin()) lines.push(`${label(selA)} &gt; ${label(selB)}:`);
+      for (const v of ["smoothed", "surface", "unsmoothed"]) {
+        const z = zvalues(v, h);
+        if (z) lines.push(`${names[v]}: ` +
+          (z[i] === META.noData ? "<b>no data</b> (outside the analysis mask)" : `z = <b>${(z[i] * pair().sign / 100).toFixed(2)}</b>`));
+      }
+      if (META.myelin) {
+        const m = arr(META.myelin.hemis[h])[i];
+        lines.push(m === 0 ? "myelin: medial wall" : `myelin (T1w/T2w): <b>${((m - 1) / 1000).toFixed(2)}</b> × median`);
+      }
+      if (isWeak) lines.push("<b>weak BOLD signal</b> here (below 40% of the median): a missing response may be signal loss");
     }
-    if (META.myelin) {
-      const m = arr(META.myelin.hemis[h])[i];
-      lines.push(m === 0 ? "myelin: medial wall" : `myelin (T1w/T2w): <b>${((m - 1) / 1000).toFixed(2)}</b> × median`);
-    }
-    if (hemis[h].weak[i]) lines.push("<b>weak BOLD signal</b> here (below 40% of the median): a missing response may be signal loss");
     $("readout").innerHTML = lines.join("<br>");
   }
 

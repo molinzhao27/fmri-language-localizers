@@ -24,14 +24,28 @@ mem=$((TOTAL_MEM_MB / n))
 omp=${OMP_THREADS:-$((threads < 4 ? threads : 4))}
 
 pids=() logs=()
-for sub in "$@"; do
+for raw_sub in "$@"; do
+    sub=${raw_sub#sub-}
     log="$LOGS/fmriprep_sub-${sub}_$(date +%Y%m%d-%H%M%S).log"
     # Fieldmaps count only when they are linked to the BOLD runs. Unlinked ones (NNC004/NNC005: one
     # acquired AP, the other left-right) are still picked up by fMRIPrep, which then applies neither
     # them nor the fieldmap-less correction, so they have to be ignored explicitly.
+    linked_fmaps=0
+    unlinked_dirs=()
+    for fmap_dir in "$BIDS/sub-$sub/fmap" "$BIDS/sub-$sub"/ses-*/fmap; do
+        [[ -d "$fmap_dir" ]] || continue
+        compgen -G "$fmap_dir/*.json" >/dev/null || continue
+        if grep -qsE '"(IntendedFor|B0FieldIdentifier)"' "$fmap_dir"/*.json; then
+            linked_fmaps=1
+        else
+            unlinked_dirs+=("$fmap_dir")
+        fi
+    done
     sdc=()
-    if ! grep -qsE '"(IntendedFor|B0FieldIdentifier)"' "$BIDS/sub-$sub"/fmap/*.json "$BIDS/sub-$sub"/ses-*/fmap/*.json; then
+    if ((linked_fmaps == 0)); then
         sdc=(--ignore fieldmaps)
+    elif ((${#unlinked_dirs[@]} > 0)); then
+        echo "WARNING sub-$sub: unlinked fieldmaps in ${unlinked_dirs[*]} alongside linked fieldmaps in another session; remove or .bidsignore the unlinked pair so fMRIPrep uses SyN on that session" >&2
     fi
     echo "sub-$sub: $threads threads ($omp per step), $mem MB, log $log${sdc:+ (no linked fieldmaps: fieldmap-less correction)}"
     "${FMRIPREP[@]}" "$BIDS" "$DERIV/fmriprep" participant \
@@ -40,7 +54,7 @@ for sub in "$@"; do
         --output-spaces T1w MNI152NLin2009cAsym:res-2 fsnative \
         --use-syn-sdc warn "${sdc[@]}" \
         --nprocs "$threads" --omp-nthreads "$omp" --mem-mb "$mem" \
-        -w "$WORK/fmriprep" --notrack --stop-on-first-crash \
+        -w "$WORK/fmriprep/sub-$sub" --notrack --stop-on-first-crash \
         "${extra[@]}" >"$log" 2>&1 &
     pids+=($!) logs+=("$log")
 done

@@ -4,8 +4,32 @@
 !/.gitignore
 !/code/
 !/docs/
+
+# OS, caches, virtual environments, and secrets
 __pycache__/
 *.pyc
+*.pyo
 .DS_Store
+.venv/
+venv/
+node_modules/
+.pytest_cache/
+.ipynb_checkpoints/
+.env
+.env.*
+*.pem
+*.key
+
+# Neuroimaging volumes, surfaces, containers, and large binary/model artifacts
 *.nii
 *.nii.gz
+*.gii
+*.mgz
+*.h5
+*.hdf5
+*.pt
+*.pth
+*.npy
+*.npz
+*.sif
+*.dcm

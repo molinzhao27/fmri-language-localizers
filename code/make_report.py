@@ -150,8 +150,13 @@ def main(sub):
     fmriprep = DERIV / "fmriprep" / f"sub-{sub}.html"
     parts.append("<h2>Preprocessing</h2><ul>")
     if fmriprep.exists():
-        parts.append(f"<li><a href='{rel(fmriprep)}'>fMRIPrep report</a> (registration, distortion correction, "
+        extra_fp = sorted((DERIV / "fmriprep").glob(f"sub-{sub}_*.html"))
+        lbl = "fMRIPrep report (ses-01)" if extra_fp else "fMRIPrep report"
+        parts.append(f"<li><a href='{rel(fmriprep)}'>{lbl}</a> (registration, distortion correction, "
                      "motion, signal dropout)</li>")
+        for fp in extra_fp:
+            tag = fp.stem.split(f"sub-{sub}_", 1)[1]
+            parts.append(f"<li><a href='{rel(fp)}'>fMRIPrep report ({html.escape(tag)})</a></li>")
     parts.append("</ul>")
 
     qc_rows = []
@@ -231,6 +236,42 @@ def main(sub):
                     if png.exists():
                         parts.append(f"<a href='{rel(png)}'><img src='{rel(png)}'></a>")
 
+    rest_dir = DERIV / "rest" / f"sub-{sub}"
+    rest_summary = rest_dir / f"sub-{sub}_rest_summary.tsv"
+    if rest_summary.exists():
+        with rest_summary.open() as f:
+            rrows = list(csv.DictReader(f, delimiter="\t"))
+        parts.append("<h2>Resting-state functional connectivity (hcprest)</h2><p>Task-free seed-based functional "
+                     "connectivity computed on this participant's own cortical surface (5 mm surface smoothing, "
+                     "24 motion params, 10 combined-mask aCompCor, cortical global signal, 0.01–0.10 Hz bandpass, "
+                     "FD &gt; 0.5 mm frame censoring; Fisher-z averaged across AP and PA runs). "
+                     "<code>split_half_r</code> is the whole-cortex spatial correlation between run 1 (AP) and run 2 (PA) "
+                     "excluding the seed. Also in the <a href='viewer.html#{sub}'>3D viewer</a> (under "
+                     "<i>Resting-state FC (hcprest)</i>).</p>".format(sub=sub))
+        rest_runs_tsv = rest_dir / f"sub-{sub}_rest_runs.tsv"
+        if rest_runs_tsv.exists():
+            with rest_runs_tsv.open() as f:
+                parts.append(table(list(csv.DictReader(f, delimiter="\t")),
+                                   ["run", "tr_s", "n_trs", "duration_min", "good_trs", "censored_trs", "fd_mean_mm", "fd_thr_mm"]))
+        parts.append("<p></p>" + table(rrows, ["seed", "title", "runs", "total_min", "split_half_r",
+                                               "contra_homolog_mean_r", "contra_homolog_peak_r",
+                                               "pct_cortex_r>0.25", "top_task_match"]))
+        rest_corrob = rest_dir / f"sub-{sub}_rest_task_corrob.tsv"
+        if rest_corrob.exists() and rest_corrob.stat().st_size > 3:
+            with rest_corrob.open() as f:
+                crows = list(csv.DictReader(f, delimiter="\t"))
+            parts.append("<details><summary>Resting-state vs task surface-map spatial correlations (click to expand)</summary>"
+                         + table(crows, ["seed", "task_contrast", "r_whole_cortex", "r_R_precentral",
+                                         "r_L_temporal", "r_R_temporal"]) + "</details>")
+        surface = DERIV / "surface" / f"sub-{sub}"
+        rpngs = [(r["title"], surface / f"sub-{sub}_seed-{r['seed']}_surface.png") for r in rrows]
+        rpngs = [(t, p) for t, p in rpngs if p.exists()]
+        if rpngs:
+            parts.append("<div class='restgrid'>"
+                         + "".join(f"<div><h3>{html.escape(t)}</h3><a href='{rel(p)}'><img src='{rel(p)}'></a></div>"
+                                   for t, p in rpngs)
+                         + "</div>")
+
     myelin_png = DERIV / "surface" / f"sub-{sub}" / f"sub-{sub}_desc-myelin_surface.png"
     if myelin_png.exists():
         parts.append("<h2>Myelin map (T1w/T2w)</h2><p>Ratio of the T1w to the T2w image on this subject's own "
@@ -243,7 +284,8 @@ def main(sub):
 
     style = ("body{font-family:sans-serif;margin:2em;max-width:1600px} img{width:100%;margin:4px 0} "
              "table{border-collapse:collapse;font-size:13px} td,th{border:1px solid #ccc;padding:3px 6px} "
-             ".pair{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}")
+             ".pair{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px} "
+             ".restgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}")
     out.write_text(f"<!doctype html><meta charset='utf-8'><title>sub-{sub}</title><style>{style}</style>"
                    + "\n".join(parts))
     print(out)

@@ -44,12 +44,15 @@ import nibabel as nib
 import numpy as np
 
 import firstlevel as fl
+import resting_state
 import surface_figures as sf
 import surface_glm
 
 OUT = fl.ROOT / "derivatives" / "surface"
 VENDOR = Path(__file__).resolve().parent / "vendor"
 VMAX = sf.VMAX
+REST_THR = 0.25
+REST_VMAX = 0.8
 # (key, file suffix, label). "surface" is fit on the surface (surface_glm.py), smoothed along the cortex.
 # The maps of the methods-note figure, plus tasks only some participants did.
 MAPS = sf.MAPS + [("production", "sprod_gt_evsem", "ProdLoc: sentence production > event judgment"),
@@ -409,7 +412,26 @@ def chunk(parts, name, array):
     return {"name": name, "offset": offset, "length": len(array.ravel()), "dtype": array.dtype.name}
 
 
-def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None):
+def rest_maps_for(sub, hemis):
+    """[(key, title, {L, R} r arrays, {L, R} no-data masks)] for resting-state seed maps on disk."""
+    rdir = fl.ROOT / "derivatives" / "rest" / f"sub-{sub}"
+    if not rdir.is_dir():
+        return []
+    out = []
+    for key, title, *_ in resting_state.SEEDS:
+        paths = {h: rdir / f"sub-{sub}_seed-{key}_hemi-{h}_{resting_state.SUFFIX}" for h in "LR"}
+        if not all(p.exists() for p in paths.values()):
+            continue
+        r_vals, nd = {}, {}
+        for h in "LR":
+            raw = nib.load(paths[h]).darrays[0].data.astype(np.float64)
+            nd[h] = np.isnan(raw) & hemis[h]["cortex"]
+            r_vals[h] = np.where(hemis[h]["cortex"], np.nan_to_num(raw), 0.0)
+        out.append((key, title, r_vals, nd))
+    return out
+
+
+def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, rest=None):
     parts = []
     meta = {"subject": sub, "threshold": fl.Z_THRESHOLD, "vmax": VMAX, "noData": NO_DATA,
             "hatchMm": HATCH_MM, "weakSignal": WEAK_SIGNAL,
@@ -435,6 +457,24 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None):
                     versions[v][h] = chunk(parts, f"{task}.{contrast}.{v}.{h}", z)
             entry["pairs"].append({"a": a, "b": b, "versions": versions})
         meta["tasks"].append(entry)
+    if rest:  # int16 r * 1000, NO_DATA = no data
+        meta["rest"] = {
+            "threshold": REST_THR,
+            "vmax": REST_VMAX,
+            "seeds": [
+                {
+                    "key": key,
+                    "name": title,
+                    "hemis": {
+                        h: chunk(parts, f"rest.{key}.{h}",
+                                 np.where(nd[h], NO_DATA,
+                                          np.round(np.clip(r[h], -1.0, 1.0) * 1000)).astype(np.int16))
+                        for h in hemis
+                    },
+                }
+                for key, title, r, nd in rest
+            ],
+        }
     if my is not None:  # uint16: 0 = off cortex, else 1 + value * 1000
         meta["myelin"] = {"range": my_range, "lut": np.round(myelin_lut() * 255).astype(int).tolist(),
                           "hemis": {h: chunk(parts, f"myelin.{h}", np.where(
@@ -506,6 +546,23 @@ def subject(sub):
                 images.append(view.draw(rgb))
             panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  {title}  ({label})",
                          out / f"sub-{sub}_task-{task}_contrast-{contrast}{suffix}_surface.png")
+    rest = rest_maps_for(sub, hemis)
+    if rest:
+        rcols = lut().copy()
+        vals = np.linspace(-REST_VMAX, REST_VMAX, 256)
+        rcols[np.abs(vals) <= REST_THR] = 0.78
+        for key, title, r_vals, nd in rest:
+            images = []
+            for view in views:
+                rgb = np.vstack([colors(flagged(hemis[h]["gray"], hemis[h]["verts"], nd[h], hemis[h]["weak"]),
+                                        r_vals[h], threshold=REST_THR, vmax=REST_VMAX, table=table)
+                                 for h in view.shown])
+                images.append(view.draw(rgb))
+            panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  Resting-state FC: {title}",
+                         out / f"sub-{sub}_seed-{key}_surface.png",
+                         colorbar=(rcols, -REST_VMAX, REST_VMAX, [-REST_VMAX, -REST_THR, REST_THR, REST_VMAX],
+                                   f"resting-state FC r (shown where |r| > {REST_THR}); hatched = no data or weak BOLD signal"))
+        print(f"sub-{sub}: {len(rest)} resting-state FC panels drawn", flush=True)
     my = myelin(sub)
     my_range = None
     if my is not None:
@@ -530,7 +587,7 @@ def subject(sub):
             nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(v.astype(np.float32))]),
                      out / f"sub-{sub}_hemi-{h}_desc-myelin.shape.gii")
         print(f"sub-{sub}: myelin map, 2-98% range {lo}-{hi}", flush=True)
-    viewer(sub, hemis, tasks, sampled, no_data, out / f"sub-{sub}_desc-3d_viewer.html", my, my_range)
+    viewer(sub, hemis, tasks, sampled, no_data, out / f"sub-{sub}_desc-3d_viewer.html", my, my_range, rest)
     print(f"sub-{sub}: done ({out})", flush=True)
 
 
@@ -585,7 +642,7 @@ select{font-size:14px;padding:4px}
 <label><input type="radio" name="version" value="surface"> 5 mm, surface</label>
 <label><input type="radio" name="version" value="unsmoothed"> unsmoothed</label>
 </div>
-<label class="block" for="thr">Threshold: |z| &gt; <span id="thrv"></span></label>
+<label class="block" for="thr">Threshold: |<span id="statSym">z</span>| &gt; <span id="thrv"></span></label>
 <input id="thr" type="range" min="0" max="8" step="0.1">
 <label class="block" for="vmax">Color scale to ±<span id="vmaxv"></span></label>
 <input id="vmax" type="range" min="4" max="20" step="0.5">
@@ -680,9 +737,27 @@ function start(buffer) {
   const $ = id => document.getElementById(id);
   const taskSel = $("task"), selA = $("condA"), selB = $("condB");
   META.tasks.forEach((t, i) => taskSel.add(new Option(t.title, i)));
+  if (META.rest) taskSel.add(new Option("Resting-state FC (hcprest)", "rest"));
   if (META.myelin) taskSel.add(new Option("Myelin (T1w/T2w), not a task map", "myelin"));
   const isMyelin = () => taskSel.value === "myelin";
+  const isRest = () => taskSel.value === "rest";
   const task = () => META.tasks[taskSel.value];
+  const restSeed = () => META.rest.seeds.find(s => s.key === selA.value) || META.rest.seeds[0];
+  let lastScale = "z";
+
+  function setScaleMode(mode) {
+    if (mode === lastScale) return;
+    lastScale = mode;
+    if (mode === "r") {
+      $("statSym").textContent = "r";
+      $("thr").min = "0"; $("thr").max = "0.9"; $("thr").step = "0.05"; $("thr").value = META.rest.threshold;
+      $("vmax").min = "0.3"; $("vmax").max = "1.0"; $("vmax").step = "0.05"; $("vmax").value = META.rest.vmax;
+    } else {
+      $("statSym").textContent = "z";
+      $("thr").min = "0"; $("thr").max = "8"; $("thr").step = "0.1"; $("thr").value = META.threshold;
+      $("vmax").min = "4"; $("vmax").max = "20"; $("vmax").step = "0.5"; $("vmax").value = META.vmax;
+    }
+  }
   // Each pair of conditions is stored once, as the map a > b; the other direction is the same map negated.
   const find = (a, b) => {
     for (const p of task().pairs) {
@@ -696,9 +771,19 @@ function start(buffer) {
   let before = {};
 
   function fillTask() {
-    const my = isMyelin();
-    for (const el of [selA, selB, $("swap")]) el.disabled = my;
-    if (!my) {
+    const my = isMyelin(), rs = isRest();
+    if (rs) {
+      setScaleMode("r");
+      selA.disabled = false; selB.disabled = true; $("swap").disabled = true;
+      selA.length = 0;
+      for (const s of META.rest.seeds) selA.add(new Option(s.name, s.key));
+      selB.length = 0;
+      selB.add(new Option("whole-cortex resting FC", "rest"));
+    } else if (my) {
+      for (const el of [selA, selB, $("swap")]) el.disabled = true;
+    } else {
+      setScaleMode("z");
+      for (const el of [selA, selB, $("swap")]) el.disabled = false;
       const t = task();
       for (const s of [selA, selB]) {
         s.length = 0;
@@ -714,6 +799,7 @@ function start(buffer) {
   // both sides, or that pair was not fitted), move the other side to what this side showed before,
   // which swaps the two, or failing that to the first condition that has a map against it.
   function sideChanged(changed) {
+    if (isRest()) { recolor(); return; }
     const other = changed === selA ? selB : selA;
     if (!find(changed.value, other.value)) {
       const was = changed === selA ? before.a : before.b;
@@ -734,7 +820,7 @@ function start(buffer) {
   let picked = null;
 
   function version() {
-    if (isMyelin()) {
+    if (isMyelin() || isRest()) {
       for (const r of document.querySelectorAll("input[name=version]")) r.disabled = true;
       return null;
     }
@@ -749,7 +835,7 @@ function start(buffer) {
   }
 
   function zvalues(v, h) {  // int16 z * 100 for the stored direction; multiply by pair().sign
-    if (isMyelin()) return null;
+    if (isMyelin() || isRest()) return null;
     const c = pair().versions[v];
     return c ? arr(c[h]) : null;
   }
@@ -780,14 +866,16 @@ function start(buffer) {
     if (isMyelin()) { version(); return myelinColor(); }
     for (const id of ["thr", "vmax", "hatch"]) $(id).disabled = false;
     $("cbarMid").textContent = "0";
+    const rs = isRest();
     const thr = +$("thr").value, vmax = +$("vmax").value, v = version();
-    $("thrv").textContent = thr.toFixed(1);
-    $("vmaxv").textContent = vmax.toFixed(1);
-    $("t0").textContent = "-" + vmax.toFixed(0);
-    $("t1").textContent = "+" + vmax.toFixed(0);
-    const hatch = $("hatch").checked, scale = pair().sign / 100;
+    $("thrv").textContent = rs ? thr.toFixed(2) : thr.toFixed(1);
+    $("vmaxv").textContent = rs ? vmax.toFixed(2) : vmax.toFixed(1);
+    $("t0").textContent = "-" + (rs ? vmax.toFixed(2) : vmax.toFixed(0));
+    $("t1").textContent = "+" + (rs ? vmax.toFixed(2) : vmax.toFixed(0));
+    const hatch = $("hatch").checked, scale = rs ? 1 / 1000 : pair().sign / 100;
+    const seed = rs ? restSeed() : null;
     for (const [h, d] of Object.entries(hemis)) {
-      const z = zvalues(v, h), c = d.colors, g = d.gray;
+      const z = rs ? arr(seed.hemis[h]) : zvalues(v, h), c = d.colors, g = d.gray;
       for (let i = 0; i < g.length; i++) {
         const medial = (d.weak[i] & 2) !== 0, isWeak = (d.weak[i] & 1) !== 0;
         if (medial) {
@@ -854,11 +942,17 @@ function start(buffer) {
     if (medial) {
       lines.push("<b>medial wall</b> (not cortex)");
     } else {
-      if (!isMyelin()) lines.push(`${label(selA)} &gt; ${label(selB)}:`);
-      for (const v of ["smoothed", "surface", "unsmoothed"]) {
-        const z = zvalues(v, h);
-        if (z) lines.push(`${names[v]}: ` +
-          (z[i] === META.noData ? "<b>no data</b> (outside the analysis mask)" : `z = <b>${(z[i] * pair().sign / 100).toFixed(2)}</b>`));
+      if (isRest()) {
+        const rv = arr(restSeed().hemis[h])[i];
+        lines.push(`Resting-state FC (${label(selA)}): ` +
+          (rv === META.noData ? "<b>no data</b>" : `r = <b>${(rv / 1000).toFixed(2)}</b>`));
+      } else if (!isMyelin()) {
+        lines.push(`${label(selA)} &gt; ${label(selB)}:`);
+        for (const v of ["smoothed", "surface", "unsmoothed"]) {
+          const z = zvalues(v, h);
+          if (z) lines.push(`${names[v]}: ` +
+            (z[i] === META.noData ? "<b>no data</b> (outside the analysis mask)" : `z = <b>${(z[i] * pair().sign / 100).toFixed(2)}</b>`));
+        }
       }
       if (META.myelin) {
         const m = arr(META.myelin.hemis[h])[i];
@@ -913,25 +1007,30 @@ function start(buffer) {
   // the participant is switched it asks the page on screen for its settings and hands them to the
   // next one, so the task, conditions, threshold and camera stay the same.
   function getState() {
-    return {task:isMyelin() ? "myelin" : task().title, a:selA.value, b:selB.value,
+    return {task:isMyelin() ? "myelin" : (isRest() ? "rest" : task().title), a:selA.value, b:selB.value,
       version:document.querySelector("input[name=version]:checked").value,
       thr:$("thr").value, vmax:$("vmax").value, hatch:$("hatch").checked, L:$("showL").checked, R:$("showR").checked,
       camera:{position:camera.position.toArray(), up:camera.up.toArray(), target:controls.target.toArray()}};
   }
 
   function setState(s) {
-    const i = s.task === "myelin" ? (META.myelin ? "myelin" : -1) : META.tasks.findIndex(t => t.title === s.task);
+    const i = s.task === "myelin" ? (META.myelin ? "myelin" : -1)
+      : (s.task === "rest" ? (META.rest ? "rest" : -1) : META.tasks.findIndex(t => t.title === s.task));
     if (i !== -1) {  // a task this participant did not do: keep the one on screen
       taskSel.value = String(i);
       fillTask();
-      if (!isMyelin() && find(s.a, s.b)) {
+      if (isRest() && META.rest.seeds.some(x => x.key === s.a)) {
+        selA.value = s.a;
+      } else if (!isMyelin() && !isRest() && find(s.a, s.b)) {
         [selA.value, selB.value] = [s.a, s.b];
         before = {a:s.a, b:s.b};
       }
     }
     for (const r of document.querySelectorAll("input[name=version]")) r.checked = r.value === s.version;
-    $("thr").value = s.thr;
-    $("vmax").value = s.vmax;
+    if ((s.task === "rest") === isRest()) {
+      $("thr").value = s.thr;
+      $("vmax").value = s.vmax;
+    }
     $("hatch").checked = s.hatch;
     $("showL").checked = s.L;
     $("showR").checked = s.R;

@@ -21,6 +21,7 @@
 Usage: validate.py [SUBJECT ...]     writes derivatives/validation/
 """
 
+import re
 import sys
 import warnings
 from concurrent.futures import ProcessPoolExecutor
@@ -131,8 +132,24 @@ def count(z, mask):
     return int((z[mask] > fl.Z_THRESHOLD).sum()), round(float(z[mask].max()), 2) if mask.any() else np.nan
 
 
-def expected_hand(sub):
-    """Recorded response_hand ('left' or 'right') from rawdata/participants.tsv, or None if absent/n/a."""
+def session_of(bold):
+    """Return 'ses-XX' entity from a BOLD filename, or None if absent."""
+    m = re.search(r"_(ses-[a-zA-Z0-9]+)_", bold.name)
+    return m.group(1) if m else None
+
+
+def expected_hand(sub, ses=None):
+    """Recorded response_hand ('left' or 'right') from sub-<sub_sessions.tsv> (if ses given)
+    or rawdata/participants.tsv, or None if absent/n/a."""
+    if ses is not None:
+        stsv = fl.ROOT / "rawdata" / f"sub-{sub}" / f"sub-{sub}_sessions.tsv"
+        if stsv.exists():
+            sdf = pd.read_csv(stsv, sep="\t")
+            if "session_id" in sdf and "response_hand" in sdf:
+                hit = sdf.loc[sdf["session_id"].astype(str) == ses, "response_hand"]
+                if not hit.empty:
+                    val = str(hit.iloc[0]).strip().lower()
+                    return val if val in ("left", "right") else None
     tsv = fl.ROOT / "rawdata" / "participants.tsv"
     if not tsv.exists():
         return None
@@ -237,38 +254,51 @@ def validate(sub):
 
     # 1. Positive controls
     alm = runs.get("almsemanticvisual", []) + runs.get("almrhymevisual", [])
-    alm_events = [press_events(r) for r in alm]
     if dseg_file is None:
         rows.append({"check": "positive controls", "result": "SKIP",
                      "detail": "no FreeSurfer segmentation (fMRIPrep --fast), so no anatomical ROIs"})
         alm = []
-    elif alm and not any((e["trial_type"] == "press").any() for e in alm_events):
-        rows.append({"check": "positive: button press", "result": "FAIL",
-                     "detail": "no button presses recorded in the ALM runs (check the response box)"})
-        alm = []
     if alm:
-        paired = [(r, e) for r, e in zip(alm, alm_events) if (e["trial_type"] == "press").any()]
-        alm, alm_events = [r for r, _ in paired], [e for _, e in paired]
-        z = fit(alm, alm_events).compute_contrast("press", output_type="z_score")
-        figure(z, "buttonpress", f"sub-{sub} button press > baseline")
-        zd = z.get_fdata()
-        _, dseg, affine = grid(alm)
-        hand = {h: count(zd, dorsal(dseg, affine, [off + n for n in SENSORIMOTOR]))
-                for h, off in (("L", 1000), ("R", 2000))}
-        cereb = {h: count(zd, dseg == label) for h, label in CEREBELLUM.items()}
-        side = "L" if hand["L"][0] > hand["R"][0] else "R"
-        other = "R" if side == "L" else "L"
-        inferred = "right" if side == "L" else "left"
-        recorded = expected_hand(sub)
-        crossed = cereb[other][0] > cereb[side][0]
-        hand_ok = hand[side][0] >= 20 and hand[side][0] > hand[other][0] and (recorded is None or inferred == recorded)
-        note = "" if recorded is None else (f"; matches participants.tsv ({recorded})" if inferred == recorded
-                                            else f"; MISMATCH with participants.tsv (expected {recorded})")
-        rows.append({"check": "positive: button press", "result": "PASS" if hand_ok else "FAIL",
-                     "detail": f"hand area z>3.1 voxels L={hand['L'][0]} R={hand['R'][0]} (peak {hand[side][1]}); "
-                               f"inferred {inferred} hand{note}; "
-                               f"cerebellum (info) L={cereb['L'][0]} R={cereb['R'][0]} "
-                               f"({'crossed' if crossed else 'not crossed'})"})
+        by_ses = {}
+        for r in alm:
+            by_ses.setdefault(session_of(r.bold), []).append(r)
+        multi_ses = len(by_ses) > 1
+        if multi_ses:
+            stale = out / f"sub-{sub}_check-buttonpress.png"
+            if stale.exists():
+                stale.unlink()
+        for ses, ses_alm in sorted(by_ses.items(), key=lambda kv: kv[0] or ""):
+            ses_events = [press_events(r) for r in ses_alm]
+            check_name = f"positive: button press ({ses})" if multi_ses and ses else "positive: button press"
+            fig_name = f"buttonpress_{ses}" if multi_ses and ses else "buttonpress"
+            fig_title = f"sub-{sub} {ses} button press > baseline" if multi_ses and ses else f"sub-{sub} button press > baseline"
+            if not any((e["trial_type"] == "press").any() for e in ses_events):
+                rows.append({"check": check_name, "result": "FAIL",
+                             "detail": "no button presses recorded in the ALM runs (check the response box)"})
+                continue
+            paired = [(r, e) for r, e in zip(ses_alm, ses_events) if (e["trial_type"] == "press").any()]
+            s_alm, s_ev = [r for r, _ in paired], [e for _, e in paired]
+            z = fit(s_alm, s_ev).compute_contrast("press", output_type="z_score")
+            figure(z, fig_name, fig_title)
+            zd = z.get_fdata()
+            _, dseg, affine = grid(s_alm)
+            hand = {h: count(zd, dorsal(dseg, affine, [off + n for n in SENSORIMOTOR]))
+                    for h, off in (("L", 1000), ("R", 2000))}
+            cereb = {h: count(zd, dseg == label) for h, label in CEREBELLUM.items()}
+            side = "L" if hand["L"][0] > hand["R"][0] else "R"
+            other = "R" if side == "L" else "L"
+            inferred = "right" if side == "L" else "left"
+            recorded = expected_hand(sub, ses)
+            crossed = cereb[other][0] > cereb[side][0]
+            hand_ok = hand[side][0] >= 20 and hand[side][0] > hand[other][0] and (recorded is None or inferred == recorded)
+            src_name = "sessions.tsv" if (ses and (fl.ROOT / "rawdata" / f"sub-{sub}" / f"sub-{sub}_sessions.tsv").exists()) else "participants.tsv"
+            note = "" if recorded is None else (f"; matches {src_name} ({recorded})" if inferred == recorded
+                                                else f"; MISMATCH with {src_name} (expected {recorded})")
+            rows.append({"check": check_name, "result": "PASS" if hand_ok else "FAIL",
+                         "detail": f"hand area z>3.1 voxels L={hand['L'][0]} R={hand['R'][0]} (peak {hand[side][1]}); "
+                                   f"inferred {inferred} hand{note}; "
+                                   f"cerebellum (info) L={cereb['L'][0]} R={cereb['R'][0]} "
+                                   f"({'crossed' if crossed else 'not crossed'})"})
     # Conditions keep their own regressors, so their difference stays out of the residuals.
     if "auditorylocalizer" in runs and dseg_file is not None:
         r = runs["auditorylocalizer"]

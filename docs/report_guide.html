@@ -159,14 +159,14 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 
 <h3 id="r-checks">Sanity checks table</h3>
 <div class="say"><b>In one breath:</b> Three kinds of checks. Positive controls ask whether responses we're certain about (moving a finger, hearing sound, seeing text) show up where anatomy says they should. Shuffle tests ask how many voxels pass the threshold when the task labels are scrambled, which tells us how many false positives the maps contain. Timing tests ask whether the task timing lines up with the scans. NNC003 passes button press and visual, fails sound (earbuds weren't in properly), has 3 to 10 times more chance voxels than the threshold implies, and the timing is right.</div>
-<p>The table has 13 rows for NNC003: 3 positive controls, 6 shuffle tests (3 tasks, each with two noise models) and 4 timing tests. Everything is computed in the volume (voxels), on the person's own anatomy, with the same model settings as the main analysis: 5 mm smoothing, SPM HRF, slow-drift removal (128 s, or 256 s for ProdLoc), the AR(1) noise model, and nuisance regressors for motion, white-matter and fluid noise (aCompCor) and large single movements.</p>
+<p>The NNC003 example below reflects an older fit. Updated full reports test each task in the volume and on the surface and show response-hand checks by session when available. Synthetic controls are exploratory diagnostics.</p>
 
 <h4>Positive control: button press</h4>
 <ul>
 <li><b>The question:</b> do finger presses activate the hand area of motor cortex, and on the expected side?</li>
 <li><b>The data:</b> the presses logged during the ALM semantic and rhyme runs, both fitted together. Each press is a brief event at the moment it happened (stimulus onset plus reaction time). Whether the answer was right doesn't matter. The language blocks are also in the model, so the press effect is separated from the block effect.</li>
 <li><b>The regions:</b> the upper (dorsal) half of the precentral gyrus (motor cortex) and the postcentral gyrus (touch cortex) on each side; "upper half" means at or above the median height of each FreeSurfer label, which is where the hand area sits. Also the cerebellar cortex on each side.</li>
-<li><b>The rule:</b> take the hemisphere with more voxels above z = 3.1 in the hand area. PASS if that's at least 20 voxels <i>and</i> the cerebellum on the opposite side has more voxels above 3.1 than the cerebellum on the same side. Movement control is crossed in the cortex (right cortex moves the left hand) but uncrossed in the cerebellum (left cerebellum for the left hand), so this pattern tells us which hand was used.</li>
+<li>PASS requires at least 20 suprathreshold hand-area voxels in the stronger hemisphere, more than on the other side, and agreement with the recorded hand where known. Session metadata takes precedence. Cerebellar counts are informational.</li>
 <li><b>NNC003:</b> hand area left 99 voxels, right 176 (peak z 5.9); cerebellum left 291, right 246. Right cortex plus left cerebellum, so <b>PASS, crossed, left hand</b>. This is an inference about the response hand, not a record of it; future sessions should log which hand was used.</li>
 </ul>
 
@@ -189,29 +189,14 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <li><b>NNC003:</b> peak z 13.44, 569 voxels above 3.1, <b>PASS</b>.</li>
 </ul>
 
-<h4>Shuffle tests (the rows starting "null:")</h4>
-<ul>
-<li><b>The question:</b> if the task labels were meaningless, how many voxels would still pass z &gt; 3.1? If the statistics were perfectly calibrated, about 0.1% of brain voxels would (that's what p = 0.001 means).</li>
-<li><b>How it works:</b> within each run, the condition labels are randomly reassigned among the blocks (for example, which 18 s blocks are called "sentence" and which "nonword"). The brain data, block times, block lengths and nuisance regressors stay the same. The real labels stay in the model too, so the real task effect is accounted for and can't leak into the fake one. The fake contrast is fit, and we count the fraction of brain voxels with z above 3.1. This is repeated 100 times with different shufflings.</li>
-<li><b>Which tasks:</b> reading (fake sentence minus fake nonword), ALM semantic (fake language versus control), and ProdLoc (all six conditions shuffled; fake sentence production minus fake word production).</li>
-<li><b>Reading a row:</b> "median 0.34% of brain voxels z&gt;3.1" is the middle result of the 100 shuffles. "3.5x nominal" means 3.5 times the 0.1% we'd expect. "95th pct 2.52%" means 95 of the 100 shuffles had fewer than 2.52% of voxels passing; it's a percentage of voxels, not a z value. "real labels 1.22%" is the same count for the real, unshuffled contrast.</li>
-<li><b>The rule:</b> PASS if the median is at most twice the expected 0.1%; otherwise WARN. There is no FAIL.</li>
-<li><b>AR(1) versus AR(3):</b> the noise model describes how each volume's noise carries over to the next. AR(1) looks one volume back (what we use); AR(3) looks three back. We ran both to test whether a better noise model fixes the excess. It doesn't: AR(3) is about twice as bad.</li>
-</ul>
-<table>
-<tr><th>Task</th><th>Noise model</th><th>Median shuffled</th><th>Times expected</th><th>95th percentile</th><th>Real labels</th></tr>
-<tr><td>Reading</td><td>AR(1)</td><td>0.34%</td><td>3.5</td><td>2.52%</td><td>1.22%</td></tr>
-<tr><td>Reading</td><td>AR(3)</td><td>0.68%</td><td>7.0</td><td>4.31%</td><td>1.60%</td></tr>
-<tr><td>ALM semantic</td><td>AR(1)</td><td>0.32%</td><td>3.4</td><td>2.30%</td><td>5.36%</td></tr>
-<tr><td>ALM semantic</td><td>AR(3)</td><td>0.60%</td><td>6.2</td><td>3.50%</td><td>5.86%</td></tr>
-<tr><td>ProdLoc</td><td>AR(1)</td><td>1.01%</td><td>10.4</td><td>6.77%</td><td>2.07%</td></tr>
-<tr><td>ProdLoc</td><td>AR(3)</td><td>1.80%</td><td>18.6</td><td>9.16%</td><td>2.63%</td></tr>
-</table>
-<ul>
-<li><b>What it means:</b> every map has more chance voxels than the threshold implies, about 3 to 10 times more with our model. For ALM semantic the real map has far more passing voxels (5.4%) than almost any shuffle, so the real map stands well above chance. For reading and ProdLoc, the real map's count (1.2%, 2.1%) is below the 95th percentile of the shuffles, so the overall amount of color in those maps isn't clearly more than chance would produce. ProdLoc's fine contrast (sentence minus word production) is the weakest.</li>
-<li><b>Likely cause:</b> the response to the same condition varies from block to block (attention drifts, strategy changes), and the model assumes every block of a condition gives the same response. That extra block-to-block variation is treated as if it were precise evidence. It's a plausible explanation, not a proven one.</li>
-<li><b>What to say:</b> "Read the maps as showing where the strongest effects are, not as proof that every colored spot is real. A spot that also appears in a related task, or in a second run, is much more believable."</li>
-</ul>
+<h4>Block GLS and repeatability</h4>
+<p>Updated reports show an experimental generalized least squares (GLS) analysis before the original results. It models noise over time and gives each repeated condition its own component of variability. The model estimates uncertainty from differences among blocks. Only locations with data in every run appear on these maps. The earlier AR(1) surface maps can use fewer runs at some vertices.</p>
+<p>Read the two tails of the synthetic stress test separately. A ratio of 1 means the observed fraction matches the reference rate for that test. A low ratio suggests conservative scores. Mirrored blocks make the production stress test sensitive to early versus late differences, while the main task contrast compares condition averages. Simulations test the actual design under several assumptions. The run t map estimates variability across repeated runs, which may share visit effects. Look for disagreement across runs, visits and models before interpreting any signal. Every displayed threshold is exploratory.</p>
+<h4>Shuffle tests for the original AR models</h4>
+<p>Each of 100 draws adds a shuffled block contrast to the real design, retaining recorded presses and instructions where available. The analysis samples up to 8,192 voxels and up to 4,096 vertices per hemisphere. The same samples are used for real and shuffled labels. Volume diagnostics use AR(1) and AR(3), and surface diagnostics use AR(1). Reports from earlier runs may show fewer tasks or different sampling.</p>
+<p>WARN means the <b>mean</b> fraction above z &gt; 3.1 exceeds twice the nominal one-sided 0.097%. The median and 95th percentile describe variation across draws. This procedure checks calibration. It cannot establish a corrected p value for an individual patch of cortex.</p>
+<p>The production block table estimates one response per block and averages runs within visit. The sign check flips entire visits together across the family of contrasts. With two visits the smallest possible two-sided p is 0.5. Correlated stimulus order, motion, sensory input, and effort can recur across visits.</p>
+<p>For resting maps, the revised analysis removes the seed and a 5 mm mesh buffer from spatial comparisons. It checks signal loss separately in rest and task data. Repeated runs within one visit measure short-term consistency only.</p>
 
 <h4>Timing tests</h4>
 <ul>
@@ -225,7 +210,7 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <dt>Does passing the positive controls mean the language maps are right?</dt><dd>No. It means the basic chain works in this session: the person did the task, the stimuli reached them, the timing and registration are roughly right. It says nothing about whether a particular language spot is real.</dd>
 <dt>Does "10.4x" mean 10% of the brain is false positive?</dt><dd>No. It means 1.01% of brain voxels passed by chance, which is 10.4 times the 0.1% expected.</dd>
 <dt>Why not just switch to AR(3)?</dt><dd>Because it made the excess worse for all three tasks, so the noise model isn't where the problem is.</dd>
-<dt>What would fix it?</dt><dd>Statistics that treat blocks as the unit of evidence (block-level inference), or thresholds taken directly from shuffles (permutation thresholds). More runs per task also help, because a spot can then be checked for repeating across runs.</dd>
+<dt>What would improve inference?</dt><dd>Use a prespecified statistic and more independent visits. The current shuffled design is a stress test. It cannot supply a valid corrected threshold for a selected location.</dd>
 </dl>
 
 <h3 id="r-checkfigs">The three check figures</h3>
@@ -284,8 +269,8 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <tr><td>production</td><td>wprod_gt_artic</td><td>Naming objects versus saying nonwords: finding words, beyond just planning speech sounds.</td></tr>
 <tr><td>production</td><td>sprod_gt_scomp</td><td>Producing versus reading a sentence.</td></tr>
 <tr><td>production</td><td>scomp_gt_wcomp</td><td>Reading a sentence versus reading a word list.</td></tr>
-<tr><td>production</td><td>sprod_gt_evsem</td><td>Describing an event versus judging the same picture (indoor or outdoor, press only if indoor). Same pictures, so vision is matched.</td></tr>
-<tr><td>production</td><td>artic_gt_wcomp</td><td>Saying nonwords versus reading words. Both are short letter strings, so vision is roughly matched; what's left is speech planning.</td></tr>
+<tr><td>production</td><td>sprod_gt_evsem</td><td>Covert sentence generation versus picture judgment. Picture sets can differ by visit. Button responses and other task demands also differ.</td></tr>
+<tr><td>production</td><td>artic_gt_wcomp</td><td>Covert nonword articulation versus reading word lists. Item counts, familiarity and effort can differ between conditions.</td></tr>
 <tr><td>production</td><td>speech_gt_comprehension</td><td>The average of the three speaking conditions minus the average of the two reading conditions.</td></tr>
 </table>
 <h4>What NNC003 shows</h4>
@@ -413,6 +398,7 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <dl>
 <dt>Title</dt><dd>"sub-NNC003" and "Own pial surface, native T1w space": the person's own unmodified surface, as in the report panels.</dd>
 <dt>Task menu and the two condition menus</dt><dd>First pick a task (NNC003 has six), or "Myelin (T1w/T2w), not a task map" at the end of the list. Then pick the two conditions to compare, "Condition 1" and "Condition 2", with a "&gt;" sign between them: the map shows condition 1 &gt; condition 2. Both menus list every condition of the task plus its baseline (fixation, rest, or the control blocks), and every pair has its own map, fitted in the same model, so the viewer shows more than the report panels do: ProdLoc alone has 21 pairs. Warm colors mark where condition 1 gives the larger response and cool colors where condition 2 does. The "swap" button exchanges the two sides, which only reverses the colors. Picking in one menu the condition that is already in the other also swaps them. Conditions of different tasks were scanned in different runs, so they can't be compared here.</dd>
+<dt>Block GLS and Run t</dt><dd>New viewers open on the block GLS surface. The volume option projects the volumetric GLS map onto the cortex. Run t appears on the surface for repeated tasks and can be unstable with few runs. Earlier participants may have AR(1) maps only. Check the selected model whenever you switch participants.</dd>
 <dt>5 mm smoothed / unsmoothed</dt><dd>Switches between the two separately fitted maps. It doesn't blur the display; it loads a different result. Disabled in myelin mode (the button that was last selected stays checked, but it doesn't apply to myelin).</dd>
 <dt>Threshold: |z| &gt; …</dt><dd>Slider from 0 to 8 in steps of 0.1, default 3.1. Points whose z is above the value (or below minus the value) get colored. It only changes the display: it doesn't refit anything, doesn't correct for multiple comparisons, and doesn't change the report's counts. Raising it to 5 is a quick way to see where the strongest effects are.</dd>
 <dt>Color scale to ±…</dt><dd>Slider from 4 to 20 in steps of 0.5, default 10. Sets which z gets the brightest color. Values beyond it are drawn at the end color, but clicking still reports the true number. The color bar's end labels are rounded to whole numbers (at ±4.5 they read −5 and +5), so trust the slider label. The two sliders aren't linked; a threshold above the color scale gives a confusing all-saturated picture.</dd>
@@ -842,7 +828,7 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <li><b>fMRIPrep's Methods paragraph describes NNC002, not NNC003</b> (10 runs, fieldmap-free correction). The per-run boxes are correct. Fix: write our own methods text from the run boxes, or rerun fMRIPrep one participant per output folder.</li>
 <li><b>The sound FAIL doesn't show its known cause yet.</b> <code>validate.py</code> now labels it "FAIL (known cause)" with the earbud note, but that change isn't committed and the checks haven't been rerun, so the report still says plain FAIL.</li>
 <li><b>The check figures don't show the regions being tested.</b> Slices are placed at the biggest blob anywhere, and there are no outlines. The sound figure misses Heschl's gyrus entirely. Better: cut through each test region and outline it.</li>
-<li><b>Weak-signal hatching uses a slightly different reference than the text says.</b> The 40% cutoff is relative to the median over all surface points of each hemisphere separately, not the median over cortex for the whole brain. The effect on which points are hatched is small, but the wording should match.</li>
+<li><b>Signal hatching varies by version.</b> New task maps use the cortical median across hemispheres after run normalization. Rest uses the lower per-run ratio to each hemisphere’s median signal. On new surface fits, hatching also marks partial run coverage. Click to see the run count.</li>
 <li><b>Viewer details:</b> its Top and Bottom views put the front of the brain at the top, unlike the report panels (front on the left); in myelin mode the help text still describes the z-maps.</li>
 <li><b>MRIQC labeling quirks:</b> the carpet plot's "outliers [%]" values are fractions (multiply by 100); the BOLD smoothness is in voxels, not mm; T1w FBER is −1 (not computable) for all pilots; and our report rounded the % of volumes above 0.2 mm to whole numbers, which made production's one crossing show as 0 (now fixed to one decimal).</li>
 <li><b>Motion between 0.5 and 0.9 mm isn't removed.</b> fMRIPrep would flag those volumes (reading at 1:33, rhyme at 6:22); our model only removes volumes above 0.9 mm. Worth deciding on purpose.</li>

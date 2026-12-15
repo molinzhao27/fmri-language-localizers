@@ -58,7 +58,8 @@ REST_VMAX = 0.8
 MAPS = sf.MAPS + [("production", "sprod_gt_evsem", "ProdLoc: sentence production > event judgment"),
                   ("syllableseq", "sequence_gt_unit", "Syllables: whole sequence > one at a time")]
 VERSIONS = [("smoothed", "", "5 mm smoothed in the volume"), ("surface", "_desc-surfsmooth", "5 mm smoothed on the surface"),
-            ("unsmoothed", "_desc-unsmoothed", "unsmoothed")]
+            ("unsmoothed", "_desc-unsmoothed", "unsmoothed"),
+            ("block", "_desc-blockGLS", "Block GLS, surface, exploratory")]
 WEAK_SIGNAL = 0.4  # fraction of the subject's median cortical BOLD signal
 HATCH_MM = 4.0  # period of the stripes that mark no-data / weak-signal cortex
 NO_DATA = -32768  # int16 code for no-data vertices in the viewer
@@ -141,20 +142,16 @@ def signal_ratios(sub, hemis):
     return {h: sampled[h] / med for h in "LR"}
 
 
-def flagged(gray, verts, no_data, weak):
-    """Gray level with hatching where a vertex has no data or weak signal."""
-    out = gray.copy()
-    mark = no_data | (weak if weak is not None else False)
-    out[mark & stripes(verts)] = 0.38
-    return out
-
-
-def colors(gray, z, threshold=fl.Z_THRESHOLD, vmax=VMAX, table=None):
-    rgb = np.repeat(gray[:, None], 3, axis=1)
-    if z is not None:
-        on = np.abs(z) > threshold
-        idx = np.clip(np.round((z[on] + vmax) / (2 * vmax) * 255), 0, 255).astype(int)
-        rgb[on] = table[idx]
+def map_colors(hemi, z, no_data, table, rest=False):
+    """Draw the warning stripes last, including on active weak-signal vertices."""
+    threshold, vmax = (REST_THR,REST_VMAX) if rest else (fl.Z_THRESHOLD,VMAX)
+    rgb = np.repeat(hemi["gray"][:,None],3,axis=1)
+    on = np.abs(z)>threshold
+    idx = np.clip(np.round((z[on]+vmax)/(2*vmax)*255),0,255).astype(int)
+    rgb[on] = table[idx]
+    weak = hemi["rest_weak" if rest else "weak"]
+    mark = no_data if weak is None else no_data | weak
+    rgb[mark & stripes(hemi["verts"])] = .38
     return rgb
 
 
@@ -282,7 +279,7 @@ def panel_figure(images, titles, title, path, colorbar=None):
     sm = plt.cm.ScalarMappable(cmap=matplotlib.colors.ListedColormap(lut()), norm=plt.Normalize(-VMAX, VMAX))
     cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
     cb.set_ticks([-VMAX, -fl.Z_THRESHOLD, fl.Z_THRESHOLD, VMAX])
-    cb.set_label(f"z (shown where |z| > {fl.Z_THRESHOLD}, uncorrected); hatched = no data or weak BOLD signal",
+    cb.set_label(f"z (shown where |z| > {fl.Z_THRESHOLD}, uncorrected); hatched = partial coverage, no data or weak signal",
                  fontsize=10)
     fig.savefig(path, dpi=dpi)
     plt.close(fig)
@@ -298,21 +295,10 @@ def myelin_lut():
 
 def smooth_on_surface(values, verts, faces, fwhm):
     """Repeated half-neighbour averaging along the mesh until the kernel reaches `fwhm`; NaNs ignored."""
-    from scipy import sparse
-
-    n = len(verts)
-    edges = np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
-    adj = sparse.coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(n, n)).tocsr()
-    adj = ((adj + adj.T) > 0).astype(float)
-    step = adj.multiply(1 / np.maximum(adj.sum(1), 1)).tocsr()
-    sq = np.mean(np.sum((verts[edges[:, 0]] - verts[edges[:, 1]]) ** 2, 1))
-    iters = int(round((fwhm / 2.3548) ** 2 / (sq / 4)))  # each step adds edge^2 / 4 of variance per axis
+    step, iters, width = surface_glm.mesh_smoother(verts, faces, fwhm)
+    print(f"Myelin kernel measured {width:.3f} mm along mesh edges ({iters} steps)", flush=True)
     ok = np.isfinite(values)
-    v, w = np.where(ok, values, 0.0), ok.astype(float)
-    for _ in range(iters):
-        v, w = 0.5 * v + 0.5 * (step @ v), 0.5 * w + 0.5 * (step @ w)
-    return np.where(w > 1e-3, v / np.maximum(w, 1e-12), np.nan)
-
+    return np.where(ok, surface_glm.smooth(values[:,None], ok, step, iters)[:,0], np.nan)
 
 def myelin(sub):
     """{hemi: T1w/T2w per vertex (1 = median over cortex), NaN off cortex}, or None without a T2w."""
@@ -377,7 +363,11 @@ def myelin(sub):
 def zmap_paths(sub, task, contrast):
     """{version: z-map path} for the versions of one contrast that exist."""
     stem = fl.OUT / f"sub-{sub}" / f"sub-{sub}_task-{task}_contrast-{contrast}"
-    paths = {v: Path(f"{stem}{suffix}_stat-z.nii.gz") for v, suffix, _ in VERSIONS if v != "surface"}
+    paths = {v: Path(f"{stem}{suffix}_stat-z.nii.gz") for v, suffix, _ in VERSIONS if v not in ("surface","block")}
+    root=stem.parent/"temporal"
+    paths["block"]=root/"surface"/task/f"{contrast}_stat-z_hemi-L.shape.gii"
+    paths["blockVolume"]=root/"volume"/task/f"{contrast}_stat-z.nii.gz"
+    paths["runT"]=root/"surface"/task/f"{contrast}_run-t_stat-z_hemi-L.shape.gii"
     paths["surface"] = Path(f"{stem}_hemi-L_{surface_glm.SUFFIX}")
     return {v: p for v, p in paths.items() if p.exists()}
 
@@ -439,6 +429,8 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, re
     for h, d in hemis.items():
         weak_bits = (d["weak"] if d["weak"] is not None else np.zeros(len(d["verts"]), bool)).astype(np.uint8)
         flags = weak_bits | ((~d["cortex"]).astype(np.uint8) << 1)  # bit 0 = weak BOLD, bit 1 = medial wall
+        if d.get("rest_weak") is not None:
+            flags |= d["rest_weak"].astype(np.uint8) << 2
         meta["hemis"][h] = {
             "verts": chunk(parts, f"{h}.verts", d["verts"].astype(np.float32)),
             "faces": chunk(parts, f"{h}.faces", d["faces"].astype(np.uint32)),
@@ -447,6 +439,11 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, re
         }
     for task, title, levels, first, found in tasks:  # each pair is stored once, as the map a > b
         entry = {"title": title, "levels": levels, "first": first, "pairs": []}
+        counts = hemis["L"].get("counts", {})
+        if task in counts:
+            entry["runs"] = len(fl.runs_for(sub,task))
+            entry["counts"] = {h: chunk(parts, f"{task}.runs.{h}", d["counts"][task].astype(np.uint16))
+                               for h,d in hemis.items()}
         for a, b, contrast, paths in found:
             versions = {}
             for v in paths:
@@ -503,14 +500,23 @@ def subject(sub):
     ratios = signal_ratios(sub, hemis)
     for h, d in hemis.items():
         d["weak"] = None if ratios is None else (ratios[h] < WEAK_SIGNAL) & d["cortex"]
+        signal = fl.ROOT/"derivatives"/"rest"/f"sub-{sub}"/f"sub-{sub}_hemi-{h}_desc-restSignal.shape.gii"
+        d["rest_weak"] = ((nib.load(signal).darrays[0].data < WEAK_SIGNAL) & d["cortex"]
+                          if signal.exists() else None)
     tasks = viewer_tasks(sub)
+    for h,d in hemis.items():
+        d["counts"] = {}
+        for task,*_ in tasks:
+            count_path = fl.OUT/f"sub-{sub}"/"estimates"/f"sub-{sub}_task-{task}_hemi-{h}_desc-runs.shape.gii"
+            if count_path.exists():
+                d["counts"][task] = nib.load(count_path).darrays[0].data
     wanted = {(task, contrast): paths for task, contrast, _, paths in maps}
     wanted.update({(task, contrast): paths for task, _, _, _, found in tasks for _, _, contrast, paths in found})
     sampled, no_data, coverage = {}, {}, {}
     for (task, contrast), paths in wanted.items():
         for v, p in paths.items():
-            if v == "surface":  # already on the surface: one GIFTI per hemisphere, NaN = no data / medial wall
-                z = {h: nib.load(str(p).replace("_hemi-L_", f"_hemi-{h}_")).darrays[0].data.astype(np.float64)
+            if v in ("surface","block","runT"):  # already on the surface: one GIFTI per hemisphere, NaN = no data / medial wall
+                z = {h: nib.load(str(p).replace("_hemi-L", f"_hemi-{h}")).darrays[0].data.astype(np.float64)
                      for h in "LR"}
                 no_data[task, contrast, v] = {h: np.isnan(z[h]) & hemis[h]["cortex"] for h in "LR"}
                 sampled[task, contrast, v] = {h: np.where(hemis[h]["cortex"], np.nan_to_num(z[h]), 0.0) for h in "LR"}
@@ -518,6 +524,9 @@ def subject(sub):
             if (task, v) not in coverage:  # z is 0 outside the task's analysis mask, the same for all its contrasts
                 img = nib.load(p)
                 inside = nib.Nifti1Image((np.asarray(img.dataobj) != 0).astype(np.float32), img.affine)
+                if v=="blockVolume":
+                    with np.load(p.parent/"runs.npz") as archive:
+                        inside=nib.Nifti1Image(archive["mask"].astype(np.float32),img.affine)
                 coverage[task, v] = {h: np.asarray(sf.sample(sub, inside, h), dtype=np.float64) for h in "LR"}
             cov = coverage[task, v]
             # Divide by the in-mask depth fraction where cov >= 0.5 so out-of-mask zeros don't dilute boundary z-scores.
@@ -539,9 +548,14 @@ def subject(sub):
             if v not in paths:
                 continue
             images = []
+            mark = no_data[task,contrast,v].copy()
+            if v=="surface" and task in hemis["L"]["counts"]:
+                n = len(fl.runs_for(sub,task))
+                for h in hemis:
+                    mark[h] = mark[h] | (hemis[h]["cortex"] & (hemis[h]["counts"][task]<n))
             for view in views:
-                rgb = np.vstack([colors(flagged(hemis[h]["gray"], hemis[h]["verts"], no_data[task, contrast, v][h],
-                                                hemis[h]["weak"]), sampled[task, contrast, v][h], table=table)
+                rgb = np.vstack([map_colors(hemis[h],sampled[task,contrast,v][h],
+                                            mark[h],table)
                                  for h in view.shown])
                 images.append(view.draw(rgb))
             panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  {title}  ({label})",
@@ -554,8 +568,7 @@ def subject(sub):
         for key, title, r_vals, nd in rest:
             images = []
             for view in views:
-                rgb = np.vstack([colors(flagged(hemis[h]["gray"], hemis[h]["verts"], nd[h], hemis[h]["weak"]),
-                                        r_vals[h], threshold=REST_THR, vmax=REST_VMAX, table=table)
+                rgb = np.vstack([map_colors(hemis[h],r_vals[h],nd[h],table,rest=True)
                                  for h in view.shown])
                 images.append(view.draw(rgb))
             panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  Resting-state FC: {title}",
@@ -638,9 +651,13 @@ select{font-size:14px;padding:4px}
 <label class="block" for="condB" style="margin-top:0">Condition 2</label>
 <select id="condB"></select>
 <div class="row" style="margin-top:8px">
-<label><input type="radio" name="version" value="smoothed" checked> 5 mm, volume</label>
-<label><input type="radio" name="version" value="surface"> 5 mm, surface</label>
-<label><input type="radio" name="version" value="unsmoothed"> unsmoothed</label>
+<label><input type="radio" name="version" value="block" checked> Block GLS · surface</label>
+<label><input type="radio" name="version" value="blockVolume"> Block GLS · volume</label>
+<label><input type="radio" name="version" value="runT"> Run t · surface</label>
+</div><p class="note">Exploratory. Shared changes across a condition's blocks can still inflate GLS scores. Run t uses repeated runs with very few degrees of freedom. Neither controls whole-brain error.</p>
+<div class="row"><label><input type="radio" name="version" value="smoothed"> AR(1) · volume</label>
+<label><input type="radio" name="version" value="surface"> AR(1) · surface</label>
+<label><input type="radio" name="version" value="unsmoothed"> AR(1) · unsmoothed</label>
 </div>
 <label class="block" for="thr">Threshold: |<span id="statSym">z</span>| &gt; <span id="thrv"></span></label>
 <input id="thr" type="range" min="0" max="8" step="0.1">
@@ -660,7 +677,7 @@ select{font-size:14px;padding:4px}
 </div>
 <div id="readout">Drag to spin, scroll to zoom, right-drag to pan. Click the brain to read the z-value there.</div>
 <p class="note">Pick a task, then the two conditions to compare: every pair of a task's conditions has its own map, fitted in the same model. Warm colors mark where condition 1 gives the larger response and cool colors where condition 2 does. Conditions of different tasks were scanned in different runs and cannot be compared here.</p>
-<p class="note">z-values are averaged over 6 depths between the white and pial surfaces and drawn on the pial surface, the subject's own FreeSurfer reconstruction at full resolution. “5 mm, volume” is smoothed in 3D before the fit; “5 mm, surface” is fit on the surface and smoothed along the cortex, so it doesn’t blur across the two sides of a sulcus. Thresholds are uncorrected; shuffled-label tests found more false positives than z &gt; 3.1 implies. Hatched cortex has no data (outside the analysis mask) or weak BOLD signal (below 40% of this subject's median), mostly from signal loss near the sinuses and skull base: no color there does not mean no activation.</p>
+<p class="note">Volume z-values are averaged over 6 depths between the white and pial surfaces and drawn on the pial surface, the subject's own FreeSurfer reconstruction at full resolution. Volume and surface fits use 5 mm smoothing in 3D and along the cortex respectively, except for the unsmoothed AR(1) fit. Block GLS and run t require coverage in every run. Hatching includes partial run coverage on surface fits. Research maps only. Thresholds are uncorrected and are unsuitable for deciding implant placement. Rest uses the weakest run relative to its own hemisphere. AR(1) exceeded the expected threshold rate in synthetic block tests. These tests assess different effects from the maps. Hatched cortex has no data (outside the analysis mask) or weak BOLD signal (below 40% of this subject's median), mostly from signal loss near the sinuses and skull base: no color there does not mean no activation.</p>
 </div>
 <div id="view"><div id="loading">Loading surfaces…</div></div>
 </div>
@@ -826,7 +843,7 @@ function start(buffer) {
     }
     const m = pair();
     const want = document.querySelector("input[name=version]:checked").value;
-    const shown = want in m.versions ? want : Object.keys(m.versions)[0];
+    const shown = want in m.versions ? want : ("block" in m.versions ? "block" : Object.keys(m.versions)[0]);
     for (const r of document.querySelectorAll("input[name=version]")) {
       r.disabled = !(r.value in m.versions);
       r.checked = r.value === shown;  // the checked button always names the map on screen
@@ -875,9 +892,10 @@ function start(buffer) {
     const hatch = $("hatch").checked, scale = rs ? 1 / 1000 : pair().sign / 100;
     const seed = rs ? restSeed() : null;
     for (const [h, d] of Object.entries(hemis)) {
+      const counts = !rs && v === "surface" && task().counts ? arr(task().counts[h]) : null;
       const z = rs ? arr(seed.hemis[h]) : zvalues(v, h), c = d.colors, g = d.gray;
       for (let i = 0; i < g.length; i++) {
-        const medial = (d.weak[i] & 2) !== 0, isWeak = (d.weak[i] & 1) !== 0;
+        const medial = (d.weak[i] & 2) !== 0, isWeak = (d.weak[i] & (rs ? 4 : 1)) !== 0;
         if (medial) {
           const gi = g[i] / 255;
           c[3*i] = gi; c[3*i+1] = gi; c[3*i+2] = gi;
@@ -885,7 +903,7 @@ function start(buffer) {
         }
         const none = z && z[i] === META.noData;
         const zi = z && !none ? z[i] * scale : 0;
-        if (hatch && (none || isWeak) && d.stripe[i] && Math.abs(zi) <= thr) {
+        if (hatch && (none || isWeak || (counts && counts[i] < task().runs)) && d.stripe[i]) {
           c[3*i] = c[3*i+1] = c[3*i+2] = 0.38;
         } else if (Math.abs(zi) > thr) {
           const k = Math.max(0, Math.min(255, Math.round((zi + vmax) / (2 * vmax) * 255)));
@@ -937,8 +955,8 @@ function start(buffer) {
     const p = hemis[h].verts;
     const lines = [`<b>${h === "L" ? "Left" : "Right"} hemisphere</b>, vertex ${i}`,
       `T1w (mm): <b>${p[3*i].toFixed(1)}, ${p[3*i+1].toFixed(1)}, ${p[3*i+2].toFixed(1)}</b>`];
-    const medial = (hemis[h].weak[i] & 2) !== 0, isWeak = (hemis[h].weak[i] & 1) !== 0;
-    const names = {smoothed: "5 mm smoothed in the volume", surface: "5 mm smoothed on the surface", unsmoothed: "unsmoothed"};
+    const medial = (hemis[h].weak[i] & 2) !== 0, isWeak = !isMyelin() && (hemis[h].weak[i] & (isRest() ? 4 : 1)) !== 0;
+    const names = {block:"Block GLS · surface", blockVolume:"Block GLS · volume", runT:"Run t · surface", smoothed:"AR(1) · volume", surface:"AR(1) · surface", unsmoothed:"AR(1) · unsmoothed"};
     if (medial) {
       lines.push("<b>medial wall</b> (not cortex)");
     } else {
@@ -948,7 +966,8 @@ function start(buffer) {
           (rv === META.noData ? "<b>no data</b>" : `r = <b>${(rv / 1000).toFixed(2)}</b>`));
       } else if (!isMyelin()) {
         lines.push(`${label(selA)} &gt; ${label(selB)}:`);
-        for (const v of ["smoothed", "surface", "unsmoothed"]) {
+        if (task().counts) lines.push("Surface runs with data " + arr(task().counts[h])[i] + " / " + task().runs);
+        for (const v of Object.keys(names)) {
           const z = zvalues(v, h);
           if (z) lines.push(`${names[v]}: ` +
             (z[i] === META.noData ? "<b>no data</b> (outside the analysis mask)" : `z = <b>${(z[i] * pair().sign / 100).toFixed(2)}</b>`));

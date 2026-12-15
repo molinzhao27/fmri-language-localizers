@@ -11,6 +11,7 @@ Usage: make_report.py SUBJECT
 """
 
 import csv
+import temporal_summary
 import html
 import json
 import os
@@ -60,12 +61,12 @@ iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
 <select id="who"></select>
 <button id="next" type="button" title="Next participant">&#8250;</button>
 <a id="report" href="#">Report</a>
-<span class="hint">The task, conditions, threshold and camera angle are kept when you switch participant.</span>
+<span class="hint">Check the selected model after switching participants. Older reports only have AR(1).</span>
 </div>
 <div id="frames"><div id="wait"></div></div>
 <div id="list" hidden>__LIST__</div>
 <script>
-const items = [...document.querySelectorAll("#list a")].map(a => ({sub:a.textContent, url:a.getAttribute("href")}));
+const items = [...document.querySelectorAll("#list a")].map(a => ({sub:a.textContent, url:a.getAttribute("href"), block:a.dataset.block==="1"}));
 const who = document.getElementById("who"), holder = document.getElementById("frames");
 for (const it of items) who.add(new Option("sub-" + it.sub, it.sub));
 const KEEP = 3;  // viewers kept loaded, so going back to a recent participant is instant
@@ -74,6 +75,8 @@ let current = null, clock = 0;
 
 function send(sub, state) {  // hand settings to a viewer, now or once it has loaded
   const f = frames[sub];
+  if (state && !items.find(it => it.sub === sub).block && ["block","blockVolume","runT"].includes(state.version))
+    state = {...state, version: state.version === "blockVolume" ? "smoothed" : "surface"};
   if (f.ready) f.el.contentWindow.postMessage({type:"setState", state}, "*");
   else f.pending = state;
 }
@@ -128,7 +131,9 @@ def viewer_page():
     if not viewers:
         return None
     out = DERIV / "reports" / "viewer.html"
-    links = "".join(f"<a href='{rel(v)}'>{html.escape(v.parent.name[4:])}</a>" for v in viewers)
+    def has_block(v):
+        return int((DERIV/"firstlevel"/v.parent.name/"temporal"/"surface").is_dir())
+    links = "".join(f"<a data-block='{has_block(v)}' href='{rel(v)}'>{html.escape(v.parent.name[4:])}</a>" for v in viewers)
     out.write_text(VIEWER_PAGE.replace("__LIST__", links))
     return out
 
@@ -147,11 +152,12 @@ def main(sub):
         parts.append("<p><a href='guide.html'>How to read this report</a>: every table, figure and "
                      "viewer control explained.</p>")
 
+    parts.append(temporal_summary.section(sub,DERIV,rel,table))
     fmriprep = DERIV / "fmriprep" / f"sub-{sub}.html"
     parts.append("<h2>Preprocessing</h2><ul>")
     if fmriprep.exists():
         extra_fp = sorted((DERIV / "fmriprep").glob(f"sub-{sub}_*.html"))
-        lbl = "fMRIPrep report (ses-01)" if extra_fp else "fMRIPrep report"
+        lbl = "fMRIPrep report (initial pass)" if extra_fp else "fMRIPrep report"
         parts.append(f"<li><a href='{rel(fmriprep)}'>{lbl}</a> (registration, distortion correction, "
                      "motion, signal dropout)</li>")
         for fp in extra_fp:
@@ -159,6 +165,9 @@ def main(sub):
             parts.append(f"<li><a href='{rel(fp)}'>fMRIPrep report ({html.escape(tag)})</a></li>")
     parts.append("</ul>")
 
+    if fmriprep.exists() and extra_fp:
+        parts.append("<p>Each preprocessing page covers a separate pass. Use run summaries and the verified "
+                     "inventory below. Boilerplate Methods text can describe other scans.</p>")
     qc_rows = []
     for j in sorted((DERIV / "mriqc").glob(f"sub-{sub}/**/sub-{sub}_*.json")):
         if j.name.endswith("_timeseries.json"):
@@ -181,20 +190,80 @@ def main(sub):
     if validation.exists():
         with validation.open() as f:
             rows = list(csv.DictReader(f, delimiter="\t"))
-        parts.append("<h2>Sanity checks</h2><p>Positive controls must PASS before any language map is "
-                     "trusted: a FAIL means that part of the pipeline or that task did not work in this "
-                     "session. Null tests: shuffled block labels should give few voxels above threshold. "
-                     "Timing: the onset shift that fits best should be near 0 s (-2 to 0 s is typical).</p>"
+        surface_checks = checks / f"sub-{sub}_surface_calibration.tsv"
+        if surface_checks.exists():
+            with surface_checks.open() as f:
+                rows.extend(csv.DictReader(f,delimiter="\t"))
+        if any(r["result"].startswith(("WARN","FAIL")) for r in rows):
+            parts.insert(1,"<p class='warning'><b>Research maps only.</b> Quality checks flagged this analysis. "
+                         "The z &gt; 3.1 display threshold is uncorrected. Colored areas cannot establish "
+                         "word decoding, functional borders or a safe implant location.</p>")
+        parts.append("<h2>AR model diagnostics and controls</h2><p>Check positive controls and recorded response hand by visit. "
+                     "Each synthetic design adds a shuffled block contrast to the real model. A WARN means "
+                     "that the mean fraction above threshold exceeds twice the expected fraction. These are "
+                     "calibration diagnostics. They do not provide corrected significance for individual locations. "
+                     "Timing scores are exploratory and depend on the hemodynamic response.</p>"
                      + table(rows, ["check", "result", "detail"]))
+        for suffix,title,note in [
+            ("behavior","Recorded behavior",
+             "Counts describe scored trial responses. The motor regressors below can include extra key events. "
+             "Reading RT is relative to the probe. Missing production responses leave engagement and motor "
+             "confounding unresolved. No response was required for the auditory and covert completion tasks."),
+            ("stimuli","Production task balance",
+             "Photo matches count shared stimulus IDs within each visit. Pooled matching can hide differences "
+             "between visits. Neighbor pairs count distinct unordered transitions between task blocks out of "
+             "15 possible pairs. Four-item displays are counted using multiple-space separators in the logs."),
+            ("visits","Cross-visit replication","AR(1) spatial correlations and Dice use vertices observed in all runs."),
+            ("block_visits","Production effects by visit",
+             "Unsmoothed native surface region means. Separate block coefficients were averaged within run, "
+             "then within visit. Values are percent signal differences. The p column is an exploratory two-sided "
+             "maximum-statistic sign check across the whole table, assuming independent symmetric visit errors. "
+             "Two visits can only resolve p ≥ 0.5. Projected HCP labels are group estimates. "
+             "Covert tasks cannot establish attempted-speech decoding. Picture sets may differ between visits."),
+            ("preprocessing","Run provenance","Distortion correction checked against the actual fMRIPrep summaries.")]:
+            path = checks/f"sub-{sub}_{suffix}.tsv"
+            if path.exists():
+                with path.open() as f:
+                    data = list(csv.DictReader(f,delimiter="\t"))
+                if data:
+                    cols = [k for k in data[0] if not k.endswith("_sha256")]
+                    if suffix=="preprocessing":
+                        note += " Session hand takes precedence over participant defaults. Check long readouts and extended phase FOV for residual distortion and dropout. The per-run summaries are the source for correction methods."
+                    parts.append(f"<h2>{title}</h2><p>{note}</p>"+table(data,cols))
+        spatial = checks/f"sub-{sub}_spatial.tsv"
+        if spatial.exists():
+            with spatial.open() as f:
+                entries = list(csv.DictReader(f, delimiter="\t"))
+            data = [r for r in entries if r["region"] in ("55b","pMTG","55b_in_precentral")]
+            if data:
+                limits = sum(r["at_limit"]=="True" for r in data)
+                parts.append("<h2>Regional alignment and coverage</h2>"
+                             f"<p>{limits} of {len(data)} profiles reached the ±7 mm search limit. "
+                             "Shift is the offset giving the highest gray–white contrast along one image axis. "
+                             "A boundary maximum, negative contrast at zero or large change with the subset "
+                             "indicates an unreliable estimate. No shifts were applied. The aligned subsets "
+                             "require at least 70% median signal in the BOLD reference or time series respectively, and an absolute normal projection above 0.5. "
+                             "Weak areas are below 40% of hemisphere median signal. Rest uses the weaker run. "
+                             "The HCP label is projected from fsaverage. The posterior temporal cutoff uses "
+                             "the inferior postcentral–supramarginal boundary.</p><details><summary>Show profiles</summary>"
+                             +table(data,list(data[0]))+"</details>")
         for png in sorted(checks.glob(f"sub-{sub}_check-*.png")):
             parts.append(f"<a href='{rel(png)}'><img src='{rel(png)}' style='width:49%'></a>")
 
     first = DERIV / "firstlevel" / f"sub-{sub}"
+    motor = first / f"sub-{sub}_run_qc.tsv"
+    if motor.exists():
+        with motor.open() as f:
+            q = list(csv.DictReader(f,delimiter="\t"))
+        parts.append("<h2>Task regressors</h2><p>Press counts describe modeled motor events. "
+                     "Missing logs leave motor confounding unresolved. Zero recorded presses do not establish inactivity. "
+                     "EvLab probe timestamps and matched ALM diaries take precedence over scored-trial counts.</p>"
+                     +table(q,["run","motor_source","presses","status","spikes","start_time_s","aCompCor"]))
     summary = first / f"sub-{sub}_summary.tsv"
     if summary.exists():
         with summary.open() as f:
             rows = list(csv.DictReader(f, delimiter="\t"))
-        parts.append("<h2>Activation summary</h2><p>Voxels at z &gt; 3.1. LI = laterality index "
+        parts.append("<h2>Original AR(1) activation summary</h2><p>Voxels at z &gt; 3.1. LI = laterality index "
                      "(+1 left only, -1 right only) over suprathreshold voxels; nvox/peakz_R_precentral = right "
                      "precentral gyrus; temporal_lobe = all FreeSurfer temporal labels, per hemisphere; "
                      "run_dice = overlap between runs of the same task.</p>" + table(rows, COLUMNS))
@@ -207,13 +276,13 @@ def main(sub):
         panels = [(r, surface / f"sub-{sub}_task-{r['task']}_contrast-{r['contrast']}{suffix}_surface.png")
                   for r in rows for suffix in ("", "_desc-surfsmooth", "_desc-unsmoothed")]
         if any(png.exists() for _, png in panels):
-            parts.append("<h2>Maps on the cortical surface</h2><p>Each task's main contrast on this subject's own "
+            parts.append("<h2>Original AR(1) maps on the cortical surface</h2><p>Each task's main contrast on this subject's own "
                          "pial surface (FreeSurfer, native T1w space, full resolution; not inflated or "
                          "normalized). z-values are averaged over 6 depths between the white and pial surfaces "
                          "and shown where |z| &gt; 3.1, uncorrected. Left: smoothed 5 mm in the volume; middle: fit on the "
                          "surface and smoothed 5 mm along the cortex, which doesn't blur across the two sides of a "
                          "sulcus; right: unsmoothed. "
-                         "<b>Hatched</b> cortex has no data or weak BOLD signal (signal loss near the sinuses and "
+                         "<b>Hatching</b> marks incomplete run coverage on surface fits, missing data or weak BOLD signal (signal loss near the sinuses and "
                          "skull base, mostly ventral temporal and orbitofrontal): no color there does not mean "
                          "no activation. "
                          f"The <a href='viewer.html#{sub}'>3D viewer</a> can be turned and zoomed, and shows any "
@@ -239,21 +308,31 @@ def main(sub):
     rest_dir = DERIV / "rest" / f"sub-{sub}"
     rest_summary = rest_dir / f"sub-{sub}_rest_summary.tsv"
     if rest_summary.exists():
+        modern = (rest_dir / f"sub-{sub}_gsr_sensitivity.tsv").exists()
         with rest_summary.open() as f:
             rrows = list(csv.DictReader(f, delimiter="\t"))
         parts.append("<h2>Resting-state functional connectivity (hcprest)</h2><p>Task-free seed-based functional "
                      "connectivity computed on this participant's own cortical surface (5 mm surface smoothing, "
                      "24 motion params, 10 combined-mask aCompCor, cortical global signal, 0.01–0.10 Hz bandpass, "
-                     "FD &gt; 0.5 mm frame censoring; Fisher-z averaged across AP and PA runs). "
-                     "<code>split_half_r</code> is the whole-cortex spatial correlation between run 1 (AP) and run 2 (PA) "
+                     "FD &gt; 0.5 mm frame censoring, Fisher-z averaging). "
+                     "<code>split_half_r</code> is the whole-cortex spatial correlation between runs 1 and 2 "
                      "excluding the seed. Also in the <a href='viewer.html#{sub}'>3D viewer</a> (under "
                      "<i>Resting-state FC (hcprest)</i>).</p>".format(sub=sub))
+        if modern:
+            parts.append("<p>Joint cosine bandpass and nuisance projection. FD above 0.5 mm or standardized DVARS above 1.5 censors that frame and one adjacent "
+                         "frame on either side. Seed vertices and a 5 mm mesh margin are excluded from spatial "
+                         "comparisons. Hatching uses resting signal in each hemisphere and flags weak signal in "
+                         "either run. Same-visit agreement does not test between-day stability.</p>")
+            with (rest_dir/f"sub-{sub}_gsr_sensitivity.tsv").open() as f:
+                parts.append("<details><summary>Global signal regression and DVARS sensitivity</summary>" +
+                             table(list(csv.DictReader(f,delimiter="\t")), ["run","seed","map_r_with_vs_without_gsr","map_r_with_vs_without_dvars"]) +
+                             "</details>")
         rest_runs_tsv = rest_dir / f"sub-{sub}_rest_runs.tsv"
         if rest_runs_tsv.exists():
             with rest_runs_tsv.open() as f:
                 parts.append(table(list(csv.DictReader(f, delimiter="\t")),
-                                   ["run", "tr_s", "n_trs", "duration_min", "good_trs", "censored_trs", "fd_mean_mm", "fd_thr_mm"]))
-        parts.append("<p></p>" + table(rrows, ["seed", "title", "runs", "total_min", "split_half_r",
+                                   ["run"] + (["pe","residual_dim","startup","std_dvars_thr","additional_frames_dvars"] if modern else []) + ["tr_s", "n_trs", "duration_min", "good_trs", "censored_trs", "fd_mean_mm", "fd_thr_mm"]))
+        parts.append("<p>Task matches and spatial correlations below use the original AR(1) surface maps.</p>" + table(rrows, ["seed", "title", "runs", "total_min", "split_half_r",
                                                "contra_homolog_mean_r", "contra_homolog_peak_r",
                                                "pct_cortex_r>0.25", "top_task_match"]))
         rest_corrob = rest_dir / f"sub-{sub}_rest_task_corrob.tsv"
@@ -282,7 +361,7 @@ def main(sub):
                      "precentral gyrus's borders. Also in the 3D viewer (last item in the task menu).</p>"
                      f"<a href='{rel(myelin_png)}'><img src='{rel(myelin_png)}' style='max-width:800px'></a>")
 
-    style = ("body{font-family:sans-serif;margin:2em;max-width:1600px} img{width:100%;margin:4px 0} "
+    style = (".warning{border-left:4px solid #b27325;background:#fff6e8;padding:12px}body{font-family:sans-serif;margin:2em;max-width:1600px} img{width:100%;margin:4px 0} "
              "table{border-collapse:collapse;font-size:13px} td,th{border:1px solid #ccc;padding:3px 6px} "
              ".pair{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px} "
              ".restgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}")

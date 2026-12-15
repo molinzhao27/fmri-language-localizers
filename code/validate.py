@@ -2,15 +2,14 @@
 """Checks that the maps are right, not just plausible-looking.
 
 1. Positive controls - effects whose location is known in advance:
-   - button presses (ALM tasks; press = trial onset + response time) > baseline: hand area of one
-     hemisphere's sensorimotor cortex, plus the opposite cerebellar hemisphere
+   - button presses (ALM tasks, matched diary or scored response time) > baseline: hand area of one
+     hemisphere's sensorimotor cortex, with cerebellar counts for information
    - any sound (auditory localizer, intact + degraded) > fixation: Heschl's gyrus on both sides
    - any written stimulus (reading localizer, sentence + nonword) > fixation: occipital cortex
-2. Null test - block labels shuffled within each run and modelled alongside the real design, so
-   the shuffled regressors carry no task signal of their own (alternating designs would otherwise
-   leak the real effect into the "null"). The fraction of brain voxels passing z > 3.1 should be
-   near the nominal 0.1%; much more means the statistics are miscalibrated. Run with the
-   pipeline's noise model and a higher-order AR model for comparison.
+2. Stress test - shuffle blocks alongside the real design. This probes residual
+   variability between blocks, including genuine changes in evoked responses.
+   It does not estimate the false-positive rate of the actual task contrast.
+   Compare AR models and retain both original tables for reproducibility.
    A positive control that fails for a known reason recorded in KNOWN_ISSUES (a problem in the
    session, not the pipeline) is reported as "FAIL (known cause)" with the reason.
 3. Timing test - each task refit with onsets shifted -4.5 to +4.5 s from the scanner trigger,
@@ -22,6 +21,7 @@ Usage: validate.py [SUBJECT ...]     writes derivatives/validation/
 """
 
 import re
+from functools import lru_cache
 import sys
 import warnings
 from concurrent.futures import ProcessPoolExecutor
@@ -54,14 +54,20 @@ KNOWN_ISSUES = {
 }
 
 
+
+
+@lru_cache(maxsize=4)
+def smoothed_image(path):
+    from nilearn.image import smooth_img
+    return smooth_img(path, fl.SMOOTHING_FWHM)
+
+
 class Run:
     def __init__(self, bold):
-        from nilearn.image import smooth_img
-
         self.bold = bold
         self.spec = fl.TASKS[bold.name.split("_task-")[1].split("_")[0]]
-        self.img = smooth_img(str(bold), fl.SMOOTHING_FWHM)
-        self.n = self.img.shape[3]
+        import nibabel as nib
+        self.n = nib.load(bold).shape[3]
         self.tr, self.slice_ref = fl.timing(bold)
         self.mask = str(bold).replace("desc-preproc_bold", "desc-brain_mask")
         self.confounds = fl.confounds_for(str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv")[0]
@@ -70,13 +76,20 @@ class Run:
         raw = fl.ROOT / "rawdata" / rel / name
         self.raw_events = pd.read_csv(raw, sep="\t")
         self.raw_events["onset"] -= shift_events.onset_shift_added(raw)             # trigger-relative
-        self.events = pd.read_csv(fl.EVENTS / rel / name, sep="\t")                 # pipeline onsets (shift_events.py)
+        self.events = fl.events_for(bold)                 # pipeline onsets (shift_events.py)
         if "instruction" in self.spec["conditions"]:
             self.events = fl.instruction_screens(self.events)
+
+    @property
+    def img(self):
+        return smoothed_image(str(self.bold))
 
     def shifted(self, seconds):
         ev = self.raw_events.assign(onset=self.raw_events["onset"] + seconds)
         ev = ev[(ev["onset"] < self.n * self.tr) & (ev["onset"] + ev["duration"] > 0)]
+        if "motor_onsets" in self.events.attrs:
+            ev.attrs["motor_onsets"] = [t + seconds for t in self.events.attrs["motor_onsets"]
+                                        if 0 <= t + seconds < self.n * self.tr]
         return fl.instruction_screens(ev) if "instruction" in self.spec["conditions"] else ev
 
 
@@ -313,7 +326,7 @@ def validate(sub):
     if "readinglocalizer" in runs and dseg_file is not None:
         r = runs["readinglocalizer"]
         _, dseg, _ = grid(r)
-        z = fit(r, [fl.blocks(x.events, {"sentence": ["sentence"], "nonword": ["nonword"]}) for x in r]).compute_contrast(
+        z = fit(r, [fl.task_events(x.bold, x.spec["conditions"], model_presses=True) for x in r]).compute_contrast(
             "(sentence + nonword) / 2", output_type="z_score")
         figure(z, "visual", f"sub-{sub} written stimuli > fixation")
         n, peak = count(z.get_fdata(), roi(dseg, [h + n for h in (1000, 2000) for n in OCCIPITAL]))
@@ -321,56 +334,33 @@ def validate(sub):
                      "detail": f"occipital cortex peak z={peak} ({n} voxels)"})
 
     # 2. Null test
-    production = {c: [c] for c in ["sprod", "wprod", "artic", "scomp", "wcomp", "evsem"]}
-    # (conditions_to_shuffle, real_conditions_kept, (pos, neg_or_None), real_contrast_expr, nuisance)
-    null_specs = {
-        "readinglocalizer": ({"sentence": ["sentence"], "nonword": ["nonword"]},
-                             ["sentence", "nonword"], ("sentence", "nonword"), "sentence - nonword", {}),
-        "almsemanticvisual": ({"language": ["language_match", "language_mismatch"],
-                               "control": ["control_match", "control_mismatch"]},
-                              ["language"], ("language", None), "language", {}),
-        "production": (production, list(production), ("sprod", "wprod"), "sprod - wprod",
-                       {"instruction": ["instruction"]}),
-    }
-    for (task, (conditions, keep, pair, expr, nuisance)), noise_model in (
-            (spec, nm) for spec in null_specs.items() for nm in NULL_NOISE_MODELS):
-        if task not in runs:
+    import calibration
+    for task, task_runs in runs.items():
+        if task not in calibration.SPECS:
             continue
-        r = runs[task]
-        brain = grid(r)[0]
-        check = f"null: {task} ({noise_model})"
-        if any(fl.blocks(x.events, conditions)["trial_type"].nunique() < 2 for x in r):
-            rows.append({"check": check, "result": "SKIP",
-                         "detail": "a run has only one block label, so there is nothing to shuffle"})
-            continue
-        rng = np.random.default_rng(0)  # the same shuffles for every noise model
-        model_presses = fl.TASKS[task].get("model_presses", False)
-        modelled = {k: v for k, v in {**conditions, **nuisance}.items() if k in keep or k in nuisance}
-        real_ev = []
-        for x in r:
-            ev = fl.blocks(x.events, modelled)
-            if model_presses:
-                pr = fl.press_events(x.events)
-                if len(pr):
-                    ev = pd.concat([ev, pr], ignore_index=True)
-            real_ev.append(ev)
-        real = fit(r, real_ev, noise_model)
-        real_frac = float((real.compute_contrast(expr, output_type="z_score").get_fdata()[brain] > fl.Z_THRESHOLD).mean())
-        fracs = []
-        for _ in range(N_PERMUTATIONS):
-            try:
-                z = fit(r, [shuffled(x, conditions, keep, pair, rng, nuisance, model_presses) for x in r],
-                        noise_model).compute_contrast("null", output_type="z_score")
-            except ValueError:
-                continue
-            fracs.append(float((z.get_fdata()[brain] > fl.Z_THRESHOLD).mean()))
-        fracs = np.array(fracs)
-        ratio = np.mean(fracs) / NOMINAL
-        rows.append({"check": check,
-                     "result": "PASS" if ratio <= NULL_PASS_RATIO else "WARN",
-                     "detail": f"shuffled labels: mean {100 * np.mean(fracs):.2f}% (median {100 * np.median(fracs):.2f}%) "
-                               f"of brain voxels z>3.1 = {ratio:.1f}x nominal 0.10% (95th pct {100 * np.percentile(fracs, 95):.2f}%, "
-                               f"{len(fracs)} perms); real labels {100 * real_frac:.2f}%"})
+        brain = grid(task_runs)[0]
+        # Scale once. Each synthetic design is still prewhitened and refitted independently.
+        from nilearn.masking import apply_mask
+        from nilearn.glm.first_level.first_level import mean_scaling
+        mask = joint_mask(task_runs)
+        # Same fixed random sample for real labels, both noise models and every draw.
+        ids = np.sort(np.random.default_rng(42).choice(brain.sum(), min(brain.sum(),8192), replace=False))
+        np.save(out / f"sub-{sub}_task-{task}_volume_mask_indices.npy", ids)
+        series = []
+        for x in task_runs:
+            img = x.img
+            if img.shape[:3] != mask.shape or not np.allclose(img.affine, mask.affine):
+                img = resample_to_img(img, mask, force_resample=True, copy_header=True)
+            series.append(mean_scaling(apply_mask(img, mask)[:, ids])[0])
+        smoothed_image.cache_clear()
+        if any(x.shape[1] != len(ids) for x in series):
+            raise ValueError("Inconsistent volume masks")
+        for nm in NULL_NOISE_MODELS:
+            result, draws = calibration.diagnostic(task, task_runs, series, nm)
+            rows.append(result)
+            draws.to_csv(out / f"sub-{sub}_task-{task}_{nm}_volume_draws.tsv", sep="\t", index=False)
+            print(task, nm, result, flush=True)
+        del series
 
     # 3. Timing test (uses canonical "spm" HRF without temporal derivative to measure raw latency)
     for task, expr in TIMING_TASKS.items():

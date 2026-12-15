@@ -114,6 +114,12 @@ def main():
             writer.writeheader()
             writer.writerows(kept)
 
+        if "_task-readinglocalizer_" in dest.name:
+            dest.with_suffix(".json").write_text(json.dumps({
+                "rt":{"Description":"Seconds from the response probe, not from trial onset. Motor regressors use recorded probe_response times relative to run_onset.","Units":"s"},
+                "OnsetShiftAdded_s":0,
+                "SourceOnsetCorrection_s":shift,
+            },indent=2)+"\n")
         task_lost = [t for t in dropped if t not in BASELINE]
         flag = "  ** TASK EVENTS LOST" if task_lost else ""
         print(f"{events.name.replace('_events.tsv', ''):<58} {tr:>5} {n_volumes(bold):>4} "

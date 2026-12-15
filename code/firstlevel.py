@@ -22,6 +22,7 @@ import warnings
 from itertools import combinations
 from pathlib import Path
 
+import motor_events
 import nibabel as nib
 import numpy as np
 import pandas as pd
@@ -37,7 +38,7 @@ HIGH_PASS_S = 128  # default cutoff period; a task can set its own ("high_pass_s
 HRF_MODEL = "spm + derivative"  # temporal derivative absorbs small (~1-2 s) HRF latency shifts across regions/patients
 NOISE_MODEL = "ar1"
 FD_SPIKE_MM = 0.9
-Z_THRESHOLD = 3.1  # voxelwise p < 0.001, one-sided
+Z_THRESHOLD = 3.1  # nominal one-sided Gaussian display threshold, empirically uncalibrated
 
 # Conditions not listed are left unmodelled and form the implicit baseline.
 # "contrasts" are the named maps that get a row in the summary table, figures and per-run maps.
@@ -46,6 +47,7 @@ Z_THRESHOLD = 3.1  # voxelwise p < 0.001, one-sided
 TASKS = {
     "readinglocalizer": {
         "title": "Reading localizer",
+        "model_presses": True,
         "conditions": {"sentence": ["sentence"], "nonword": ["nonword"]},
         "contrasts": {"sentence_gt_nonword": "sentence - nonword"},
         "labels": {"sentence": "sentences", "nonword": "nonwords"},
@@ -103,8 +105,8 @@ TASKS = {
             "wprod_gt_artic": "wprod - artic",
             "sprod_gt_scomp": "sprod - scomp",
             "scomp_gt_wcomp": "scomp - wcomp",
-            # Speech production against a visually matched condition: nonwords vs read word lists
-            # (both 3-4 item letter strings), event description vs event judgment (same photographs).
+            # Production against a visual control: nonwords vs read word lists
+            # (item counts can differ), event description vs judgment (photo sets may differ by visit).
             "artic_gt_wcomp": "artic - wcomp",
             "sprod_gt_evsem": "sprod - evsem",
             "sprod_gt_fix": "sprod",
@@ -198,19 +200,7 @@ def instruction_screens(events):
 
 
 def press_events(events):
-    """Button presses (onset + rt, duration 0) as a 'press' nuisance event table, or empty if none.
-
-    Only call on tasks where `rt` is measured from trial `onset` (ALM, ProdLoc) — not EvLab reading,
-    where `rt` is relative to the end-of-trial button-press icon."""
-    if "response" not in events or "rt" not in events:
-        return pd.DataFrame(columns=["onset", "duration", "trial_type"])
-    resp = pd.to_numeric(events["response"].astype(str).str.rstrip("!"), errors="coerce")  # KbName "1!" = 1
-    rt = pd.to_numeric(events["rt"], errors="coerce")
-    hit = (resp == 1) & rt.notna() & (rt >= 0)
-    if not hit.any():
-        return pd.DataFrame(columns=["onset", "duration", "trial_type"])
-    return pd.DataFrame({"onset": events.loc[hit, "onset"].to_numpy(float) + rt[hit].to_numpy(float),
-                         "duration": 0.0, "trial_type": "press"})
+    return motor_events.design_events(events)
 
 
 def task_events(bold, conditions, model_presses=False):
@@ -230,10 +220,10 @@ def acompcor_columns(tsv, conf, n=5):
     sidecar = Path(tsv).with_suffix(".json")
     if sidecar.exists():
         meta = json.loads(sidecar.read_text())
-        combined = [k for k in sorted(meta) if k.startswith("a_comp_cor_") and k in conf
+        combined = [k for k in meta if re.fullmatch(r"a_comp_cor_\d+", k) and k in conf
                     and meta[k].get("Mask") == "combined" and meta[k].get("Retained", True)]
         if combined:
-            return combined[:n]
+            return sorted(combined, key=lambda k: int(k.rsplit("_", 1)[1]))[:n]
     return [f"a_comp_cor_{i:02d}" for i in range(n) if f"a_comp_cor_{i:02d}" in conf]
 
 
@@ -297,7 +287,8 @@ def contrast_conditions(spec):
 def events_for(bold):
     name = bold.name.split("_space-")[0] + "_events.tsv"
     rel = bold.parent.relative_to(FMRIPREP)
-    return pd.read_csv(EVENTS / rel / name, sep="\t")
+    ev = pd.read_csv(EVENTS / rel / name, sep="\t")
+    return motor_events.attach(ev, ROOT / "rawdata" / rel / name)
 
 
 def timing(bold):
@@ -348,6 +339,7 @@ def check_design(subjects):
                 frame_times = (np.arange(img.shape[3]) + slice_ref) * tr
                 rel = bold.parent.relative_to(raw)
                 raw_ev = pd.read_csv(EVENTS / rel / bold.name.replace("_bold.nii.gz", "_events.tsv"), sep="\t")
+                raw_ev = motor_events.attach(raw_ev, raw / rel / bold.name.replace("_bold.nii.gz", "_events.tsv"))
                 if "instruction" in spec["conditions"]:
                     raw_ev = instruction_screens(raw_ev)
                 ev = blocks(raw_ev, spec["conditions"])
@@ -449,7 +441,9 @@ def fit_subject(sub):
     (out / "figures").mkdir(parents=True, exist_ok=True)
     t1w = anat_file(sub, "desc-preproc_T1w.nii.gz")
     dseg_file = anat_file(sub, "desc-aparcaseg_dseg.nii.gz")
-    rows, zmaps, grid_masks = [], {}, {}
+    rows, zmaps, grid_masks, qc = [], {}, {}, []
+    estimates = out / "estimates"
+    estimates.mkdir(exist_ok=True)
     if dseg_file is not None:
         from nilearn.image import math_img
 
@@ -488,6 +482,13 @@ def fit_subject(sub):
             conf, n = confounds_for(tsv)
             confounds.append(conf)
             spikes.append(n)
+            trials = events_for(bold)
+            n_keys = len(press_events(trials)) if model_presses else 0
+            src = trials.attrs.get("motor_source", "trial RT" if model_presses else "n/a")
+            qc.append(dict(run=bold.name.split("_space-")[0], motor_source=src, presses=n_keys,
+                           status="WARN" if model_presses and not n_keys else "OK",
+                           spikes=n, start_time_s=round(np.prod(timing(bold)),4),
+                           aCompCor=",".join(c for c in conf if c.startswith("a_comp_cor"))))
 
         t_r, slice_ref = timings[0]
         mixed_slice_ref = (max(sr for _, sr in timings) - min(sr for _, sr in timings)) > 0.01
@@ -542,6 +543,10 @@ def fit_subject(sub):
                    "highpass_se_inflation": max(se_inflation(dm, expr) for dm in glm.design_matrices_)}
             if masks is not None:
                 row.update(laterality(zdata, masks, brain))
+            for label, m in zip(run_labels(bolds), per_run or [glm]):
+                for kind in ("effect_size", "effect_variance"):
+                    m.compute_contrast(expr, output_type=kind).to_filename(
+                        estimates / f"{stem}_{label}_{kind}.nii.gz")
             if per_run:
                 run_maps = [m.compute_contrast(expr, output_type="z_score") for m in per_run]
                 for label, rz in zip(run_labels(bolds), run_maps):
@@ -563,6 +568,7 @@ def fit_subject(sub):
                     out / f"{stem}_desc-unsmoothed_stat-z.nii.gz")
         print(f"sub-{sub} {task}: {len(bolds)} run(s) done", flush=True)
 
+    pd.DataFrame(qc).to_csv(out / f"sub-{sub}_run_qc.tsv", sep="\t", index=False)
     summary = pd.DataFrame(rows)
     overlap = []
     available = [k for k in LANGUAGE_CONTRASTS if k in zmaps]

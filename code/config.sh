@@ -15,10 +15,13 @@ LOGS="$PROJECT/logs"
 CONTAINERS="$SOFTWARE/containers"
 FS_LICENSE=${FS_LICENSE:-$HOME/.freesurfer/license.txt}
 
-FMRIPREP_VERSION=25.2.7
+FMRIPREP_VERSION=25.2.8
+# Set only for exact replication of earlier GLM environments. Never used for preprocessing.
+ANALYSIS_VERSION=${ANALYSIS_VERSION:-$FMRIPREP_VERSION}
 MRIQC_VERSION=24.0.2
 FMRIPREP_SIF="$CONTAINERS/fmriprep-$FMRIPREP_VERSION.sif"
 MRIQC_SIF="$CONTAINERS/mriqc-$MRIQC_VERSION.sif"
+ANALYSIS_SIF="$CONTAINERS/fmriprep-$ANALYSIS_VERSION.sif"
 
 # The root disk on this machine is nearly full, so every cache lives on /mnt/bigd.
 export APPTAINER_CACHEDIR="$SOFTWARE/cache/apptainer"
@@ -32,7 +35,7 @@ mkdir -p "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR" "$APPTAINERENV_TEMPLATEFLOW_H
 
 # How the tools are started. Where Apptainer is installed (the PC), each step runs in an image.
 # Elsewhere the script is taken to be running inside the fMRIPrep or MRIQC Docker container already
-# (vast-3, where the job queue starts each job with `docker exec`), so the tools are called directly.
+# and the tools are called directly.
 if command -v apptainer >/dev/null 2>&1; then
     FMRIPREP=(apptainer run --cleanenv "${BINDS[@]}" -B "$FS_LICENSE":/opt/freesurfer/license.txt "$FMRIPREP_SIF")
     MRIQC=(apptainer run --cleanenv "${BINDS[@]}" "$MRIQC_SIF")
@@ -48,7 +51,7 @@ fi
 image_python() {
     if command -v apptainer >/dev/null 2>&1; then
         APPTAINERENV_OMP_NUM_THREADS=4 APPTAINERENV_OPENBLAS_NUM_THREADS=4 APPTAINERENV_MKL_NUM_THREADS=4 \
-            APPTAINERENV_PYTHONPATH="$CODE" apptainer exec --cleanenv "${BINDS[@]}" "$FMRIPREP_SIF" python "$@"
+            APPTAINERENV_PYTHONPATH="$CODE" apptainer exec --cleanenv "${BINDS[@]}" "$ANALYSIS_SIF" python "$@"
     else
         OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONPATH="$CODE" python "$@"
     fi

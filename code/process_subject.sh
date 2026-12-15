@@ -17,9 +17,13 @@ here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/config.sh"
 
 fast=()
+reuse=()
+reuse_qc=()
 while [[ "${1:-}" == --* ]]; do
     case $1 in
         --fast) fast=(--fast) ;;
+        --reuse-preproc) reuse=(--reuse-preproc) ;;
+        --reuse-qc) reuse_qc=(--reuse-qc) ;;
         --foreground) _PIPELINE_CHILD=1 ;;
         *) sed -n '2,14p' "$0" >&2; exit 1 ;;
     esac
@@ -27,6 +31,7 @@ while [[ "${1:-}" == --* ]]; do
 done
 (($# == 1)) || { sed -n '2,14p' "$0" >&2; exit 1; }
 sub=${1#sub-}
+[[ $sub =~ ^[[:alnum:]]+$ ]] || exit 1
 [[ -d "$BIDS/sub-$sub" ]] || { echo "no $BIDS/sub-$sub" >&2; exit 1; }
 
 log="$LOGS/sub-${sub}_pipeline.log"
@@ -36,7 +41,7 @@ if [[ "${_PIPELINE_CHILD:-}" != 1 ]]; then
     if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
         echo "sub-$sub is already being processed (PID $(cat "$pidfile")); see $log" >&2; exit 1
     fi
-    _PIPELINE_CHILD=1 nohup "$0" "${fast[@]}" "$sub" >>"$log" 2>&1 </dev/null &
+    _PIPELINE_CHILD=1 nohup "$0" "${fast[@]}" "${reuse[@]}" "${reuse_qc[@]}" "$sub" >>"$log" 2>&1 </dev/null &
     echo $! >"$pidfile"
     echo "started sub-$sub in the background"
     echo "  progress: tail -f $log"
@@ -45,38 +50,105 @@ if [[ "${_PIPELINE_CHILD:-}" != 1 ]]; then
 fi
 
 step() { echo; echo "=== $(date '+%F %T') $*"; }
-trap 'step "FAILED (exit $?) - see the step log above"; echo FAILED >"$LOGS/sub-${sub}_status"' ERR
+exec 9>"$LOGS/sub-${sub}_pipeline.lock"
+flock -n 9 || { echo "sub-$sub already processing" >&2; exit 1; }
+backup="$WORK/previous/sub-$sub/$(date +%Y%m%d-%H%M%S)-$$"
+mkdir -p "$backup"
+managed=("events/sub-$sub" "firstlevel/sub-$sub" "validation/sub-$sub" "rest/sub-$sub"
+         "surface/sub-$sub" "reports/sub-$sub.html")
+started=()
+finish() {
+    local rc=$? item
+    trap - EXIT
+    if ((rc)); then
+        echo FAILED > "$LOGS/sub-${sub}_status"
+        step "FAILED (exit $rc). Restoring previous subject outputs."
+        for item in "${started[@]}"; do
+            if [[ -e "$DERIV/$item" ]]; then
+                mkdir -p "$backup/failed/$(dirname "$item")"
+                mv "$DERIV/$item" "$backup/failed/$item"
+            fi
+            if [[ -e "$backup/$item" ]]; then mv "$backup/$item" "$DERIV/$item"; fi
+        done
+        if ((${#started[@]})); then
+            python3 "$here/group_tables.py"
+            python3 -c 'import sys;sys.path.insert(0,sys.argv[1]);import make_report;make_report.viewer_page()' "$here"
+        fi
+    fi
+    exit "$rc"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 echo RUNNING >"$LOGS/sub-${sub}_status"
 
+python3 "$here/preprocess.py" plan "$sub" > "$LOGS/sub-${sub}_plan.json"
 step "1/7 scan quality (MRIQC)"
-if command -v apptainer >/dev/null 2>&1 || command -v mriqc >/dev/null 2>&1; then
+qc_flags=()
+status=DONE
+if ((${#reuse_qc[@]})); then
+    echo "Checking archived MRIQC at completion"
+elif command -v apptainer >/dev/null 2>&1 || command -v mriqc >/dev/null 2>&1; then
     "$here/run_mriqc.sh" "$sub"
 else
-    # Inside the fMRIPrep container there is no MRIQC; its metrics appear in the report once
-    # run_mriqc.sh has run in the MRIQC container and make_report.py is run again.
-    echo "skipped here: run code/run_mriqc.sh $sub in the MRIQC container, then code/make_report.py $sub"
+    echo "MRIQC unavailable here. Run the QC container and regenerate the report."
+    qc_flags=(--skip-qc)
+    status=INCOMPLETE_QC
 fi
 
-step "2/7 preprocessing (fMRIPrep)"
-"$here/run_fmriprep.sh" "${fast[@]}" "$sub"
+step "2/7 preprocessing and run inventory"
+if ((!${#reuse[@]})); then "$here/run_fmriprep.sh" "${fast[@]}" "$sub"; fi
+python3 "$here/preprocess.py" verify "$sub" "${fast[@]}"
+for item in "${managed[@]}"; do
+    if [[ -e "$DERIV/$item" ]]; then
+        mkdir -p "$backup/$(dirname "$item")"
+        mv "$DERIV/$item" "$backup/$item"
+    fi
+    started+=("$item")
+done
+if [[ -d "$backup/validation/sub-$sub" ]]; then
+    mkdir -p "$DERIV/validation/sub-$sub"
+    for archive in "$backup/validation/sub-$sub"/audit_*; do
+        if [[ -d "$archive" ]]; then cp -a "$archive" "$DERIV/validation/sub-$sub/"; fi
+    done
+fi
+image_python "$here/check_outputs.py" record "$sub" "${fast[@]}"
 
-step "3/7 events (trigger offset, trimming)"
+step "3/7 events"
 python3 "$here/shift_events.py" --subject "$sub"
+image_python "$here/check_outputs.py" behavior "$sub"
 
-step "4/7 task GLMs (volume, then on the cortical surface)"
+step "4/7 task GLMs and resting-state analysis"
 "$here/run_firstlevel.sh" "$sub"
-# Needs fMRIPrep's fsnative output (not with --fast); the report shows two map versions without it.
-"$here/run_surface_glm.sh" "$sub" || echo "surface GLM skipped or failed; continuing"
+if ((!${#fast[@]})); then
+    "$here/run_surface_glm.sh" "$sub"
+    "$here/run_resting_state.sh" "$sub"
+fi
 
-step "5/7 sanity checks (positive controls, null, timing)"
+step "5/7 controls, calibration, visit replication and production blocks"
 "$here/run_validate.sh" "$sub"
+if ((!${#fast[@]})); then
+    image_python "$here/surface_validation.py" "$sub"
+    image_python "$here/block_check.py" "$sub"
+    image_python "$here/regional_qc.py" "$sub"
+fi
 
-step "6/7 maps on the cortical surface (report panels, 3D viewer)"
-# Needs FreeSurfer surfaces (not with --fast); the report falls back to slices without them.
-"$here/run_surface_report.sh" "$sub" || echo "surface step skipped or failed; continuing to the report"
+step "Block GLS, repeat runs and known-null simulations"
+if ((${#fast[@]})); then
+    image_python "$here/temporal.py" "$sub" --domain volume
+else
+    image_python "$here/temporal.py" "$sub"
+    image_python "$here/temporal_compare.py" "$sub"
+    image_python "$here/temporal_rest.py" "$sub"
+fi
+image_python "$here/temporal_simulation.py" "$sub"
 
-step "7/7 report"
+step "6/7 surface panels and viewer"
+if ((!${#fast[@]})); then "$here/run_surface_report.sh" "$sub"; fi
+
+step "7/7 report and output verification"
 python3 "$here/make_report.py" "$sub"
-
-echo DONE >"$LOGS/sub-${sub}_status"
-step "DONE: $DERIV/reports/sub-$sub.html"
+image_python "$here/check_outputs.py" verify "$sub" "${fast[@]}" "${qc_flags[@]}"
+python3 "$here/group_tables.py"
+echo "$status" >"$LOGS/sub-${sub}_status"
+step "$status: $DERIV/reports/sub-$sub.html"

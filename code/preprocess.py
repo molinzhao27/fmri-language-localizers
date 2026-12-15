@@ -1,0 +1,307 @@
+"""Build a deterministic per-visit and per-protocol fMRIPrep plan and verify actual SDC.
+
+Each pass sees a private BIDS input view containing one set of BOLDs, its linked
+spin-echo EPIs and the first T1 session. Never rewrite the acquired dataset.
+"""
+
+from collections import defaultdict
+from pathlib import Path
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+
+ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parents[1])
+RAW = ROOT / "rawdata"
+DERIV = ROOT / "derivatives"
+
+
+def digest(path, compressed=False):
+    sha = hashlib.sha256()
+    with (gzip.open if compressed else open)(path, "rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def entity(path, key):
+    m = re.search(rf"_{key}-([a-zA-Z0-9]+)_", path.name)
+    return m[1] if m else None
+
+
+def many(x):
+    return x if isinstance(x, list) else [x] if x else []
+
+
+def metadata(image):
+    return json.loads(image.with_suffix("").with_suffix(".json").read_text())
+
+
+def plan(sub):
+    subject = RAW / f"sub-{sub}"
+    anat = sorted(subject.glob("**/anat/*_T1w.nii.gz"))
+    if not anat:
+        raise ValueError("No structural reference")
+    warnings = []
+    for p in subject.rglob("*.nii"):
+        gz = p.with_suffix(".nii.gz")
+        if not gz.exists() or digest(p) != digest(gz, True):
+            raise ValueError(f"Uncompressed input is unique or conflicting: {p}")
+        warnings.append(f"Verified duplicate, using compressed copy of {p.name}")
+    maps = {m: metadata(m) for m in subject.glob("**/fmap/*_epi.nii.gz")}
+    for m, info in maps.items():
+        if max(info.get("SliceTiming") or [0]) >= info.get("RepetitionTime", float("inf")):
+            warnings.append(f"{m.name}: implausible fieldmap SliceTiming, omitted from processing view")
+    groups = defaultdict(list)
+    for b in sorted(subject.glob("**/func/*_bold.nii.gz")):
+        session, task = entity(b, "ses"), entity(b, "task")
+        info = metadata(b)
+        targets = {str(b.relative_to(subject)), "bids::" + str(b.relative_to(RAW))}
+        sources = set(many(info.get("B0FieldSource")))
+        linked = tuple(
+            sorted(
+                m
+                for m, d in maps.items()
+                if entity(m, "ses") == session
+                and (
+                    targets.intersection(many(d.get("IntendedFor")))
+                    or sources.intersection(many(d.get("B0FieldIdentifier")))
+                )
+            )
+        )
+        if sources and not sources.issubset(
+            {i for m in linked for i in many(maps[m].get("B0FieldIdentifier"))}
+        ):
+            raise ValueError(f"Missing B0 source for {b}")
+        if linked:
+            axis = info["PhaseEncodingDirection"].rstrip("-")
+            if {maps[m]["PhaseEncodingDirection"] for m in linked} != {axis, axis + "-"}:
+                raise ValueError(f"Linked fieldmaps do not form a reversed pair for {b.name}")
+        if task != "hcprest" and not b.with_name(b.name.replace("_bold.nii.gz", "_events.tsv")).exists():
+            raise ValueError(f"Missing events for {b.name}")
+        groups[(task == "hcprest", session or "", linked)].append(b)
+    if not groups:
+        raise ValueError("No BOLDs")
+    passes = []
+    for i, ((rest, ses, linked), images) in enumerate(sorted(groups.items())):
+        name = ("hcprest" if rest else "tasks") + ("_ses-" + ses if ses else "")
+        passes.append(
+            dict(
+                key=f"{i:02d}_{name}",
+                session=ses,
+                rest=rest,
+                correction="PEPOLAR" if linked else "SyN",
+                anatomy=str(anat[0].parent.relative_to(RAW)),
+                fieldmaps=[str(m.relative_to(RAW)) for m in linked],
+                bold=[str(b.relative_to(RAW)) for b in images],
+            )
+        )
+    return dict(subject=sub, warnings=warnings, passes=passes)
+
+
+def build_view(batch, folder):
+    bids = folder / "bids"
+    if bids.exists():
+        # This directory is generated exclusively by this script. Never clean a user's input tree.
+        if not (folder / ".generated").exists() or bids.is_symlink():
+            raise ValueError(f"Unmanaged BIDS folder: {bids}")
+        shutil.rmtree(bids)
+    bids.mkdir(parents=True)
+    (folder / ".generated").touch()
+    files = [p for p in RAW.iterdir() if p.name.endswith(".json")]
+    files += list((RAW / batch["anatomy"]).glob("*"))
+    for rel in batch["bold"] + batch["fieldmaps"]:
+        image = RAW / rel
+        files += [image, image.with_suffix("").with_suffix(".json")]
+        if "_bold." in image.name:
+            stem = image.name.split("_bold.")[0]
+            files.extend(image.parent.glob(stem + "_events.*"))
+            files.extend(image.parent.glob(stem + "_sbref.*"))
+    for src in files:
+        if not src.is_file() or src.name.startswith(".") or src.suffix == ".nii":
+            continue
+        dest = bids / src.relative_to(RAW)
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        if src.parent.name == "fmap" and src.suffix == ".json":
+            info = json.loads(src.read_text())
+            if max(info.get("SliceTiming") or [0]) >= info.get("RepetitionTime", float("inf")):
+                info.pop("SliceTiming")
+            dest.write_text(json.dumps(info, indent=2))
+        elif not dest.exists():
+            try:
+                os.link(src, dest)
+            except OSError:
+                shutil.copyfile(src, dest)
+    return bids
+
+
+def link(src, dest):
+    dest.parent.mkdir(exist_ok=True, parents=True)
+    if dest.exists() and src.samefile(dest):
+        return
+    tmp = dest.with_name(dest.name + f".tmp-{os.getpid()}")
+    os.link(src, tmp)
+    tmp.replace(dest)
+
+
+def verify(sub, recipe, fast=False):
+    main = DERIV / "fmriprep" / f"sub-{sub}"
+    expected = set()
+    for batch in recipe["passes"]:
+        if fast and batch["rest"]:
+            continue
+        for rel in batch["bold"]:
+            stem = Path(rel).name.split("_bold.")[0]
+            group = "fmriprep_hcprest" if batch["rest"] else "fmriprep"
+            func = DERIV / group / Path(rel).parent
+            if not batch["rest"]:
+                expected.add(stem)
+            names = ["_desc-confounds_timeseries.tsv", "_desc-confounds_timeseries.json"]
+            if not batch["rest"]:
+                names += [
+                    "_space-T1w_desc-preproc_bold.nii.gz",
+                    "_space-T1w_desc-brain_mask.nii.gz",
+                    "_space-T1w_desc-preproc_bold.json",
+                    "_space-T1w_boldref.nii.gz",
+                ]
+            if not fast:
+                names.extend(f"_hemi-{h}_space-fsnative_bold.func.gii" for h in "LR")
+            for suffix in names:
+                path = func / (stem + suffix)
+                if not path.is_file() or not path.stat().st_size:
+                    raise FileNotFoundError(path)
+            summary = (main / "figures" / (stem + "_desc-summary_bold.html")).read_text()
+            if not re.search("Susceptibility distortion correction: [^<]*" + batch["correction"], summary):
+                raise ValueError(f"Unconfirmed {batch['correction']} correction for {stem}")
+    actual = {
+        p.name.split("_space-")[0]
+        for p in main.glob("**/func/*_space-T1w_desc-preproc_bold.nii.gz")
+        if "_task-hcprest_" not in p.name
+    }
+    if actual != expected:
+        raise ValueError(f"Task run set differs from raw BIDS: {actual ^ expected}")
+
+
+def anatomy_view(primary, subject, folder):
+    """Expose only the anatomical reference to later passes, even during a rerun."""
+    base = folder / "reference"
+    if base.exists():
+        if base.is_symlink() or not (base / ".generated").is_file():
+            raise ValueError(f"Unmanaged reference folder {base}")
+        shutil.rmtree(base)
+    base.mkdir(parents=True)
+    (base / ".generated").touch()
+    link(primary / "dataset_description.json", base / "dataset_description.json")
+    files = list((primary / f"sub-{subject}").glob("**/anat/*"))
+    if not any(p.name.endswith("_desc-preproc_T1w.nii.gz") for p in files):
+        raise FileNotFoundError(f"No anatomical reference for {subject}")
+    for path in files:
+        if path.is_file():
+            link(path, base / path.relative_to(primary))
+    return base
+
+
+def run(args, recipe):
+    sub = args.subject
+    root = ROOT / "work" / "passes" / f"sub-{sub}"
+    primary = DERIV / "fmriprep"
+    for i, batch in enumerate(recipe["passes"]):
+        rest = batch["rest"]
+        if args.fast and rest:
+            continue
+        folder = root / batch["key"]
+        bids = build_view(batch, folder)
+        out = (
+            DERIV / "fmriprep_hcprest"
+            if rest
+            else primary
+            if i == 0
+            else DERIV / "fmriprep_passes" / batch["key"]
+        )
+        spaces = (
+            ["fsnative"]
+            if rest
+            else ["T1w", "MNI152NLin2009cAsym:res-2"] + ([] if args.fast else ["fsnative"])
+        )
+        cmd = args.command + [
+            str(bids),
+            str(out),
+            "participant",
+            "--participant-label",
+            sub,
+            "--fs-license-file",
+            args.license,
+            "--output-spaces",
+            *spaces,
+            "--use-syn-sdc",
+            "warn",
+            "--nprocs",
+            str(min(args.threads, 3) if rest else args.threads),
+            "--omp-nthreads",
+            str(min(args.omp, 2) if rest else args.omp),
+            "--mem-mb",
+            str(min(args.mem, 7500) if rest else args.mem),
+            "-w",
+            str(folder / "work"),
+            "--notrack",
+            "--stop-on-first-crash",
+            "--skip-bids-validation",
+        ]
+        if args.fast:
+            cmd += ["--fs-no-reconall"]
+        if batch["correction"] == "SyN":
+            cmd += ["--ignore", "fieldmaps"]
+        if i:
+            reference = anatomy_view(primary, sub, folder)
+            cmd += ["--derivatives", f"fmriprep={reference}"]
+            if not args.fast:
+                cmd += ["--fs-subjects-dir", str(primary / "sourcedata/freesurfer")]
+        if rest:
+            cmd += ["--low-mem"]
+        print(shlex.join(cmd), flush=True)
+        (folder / "command.json").write_text(json.dumps(cmd))
+        log = folder / "pass.log"
+        with log.open("w") as f:
+            subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, check=True)
+        if "fMRIPrep finished successfully" not in log.read_text(errors="replace"):
+            raise RuntimeError(f"Missing finish marker in {log}")
+        if out != primary:
+            src = out / f"sub-{sub}"
+            for p in src.rglob("*"):
+                if p.is_file() and (p.parent.name == "figures" or (not rest and p.parent.name == "func")):
+                    link(p, primary / p.relative_to(out))
+            tag = (
+                "hcprest"
+                if rest and sum(p["rest"] for p in recipe["passes"]) == 1
+                else batch["key"].split("tasks_", 1)[-1]
+            )
+            if sum(p["session"] == batch["session"] and p["rest"] == rest for p in recipe["passes"]) > 1:
+                tag = batch["key"]
+            link(out / f"sub-{sub}.html", primary / f"sub-{sub}_{tag}.html")
+    verify(sub, recipe, args.fast)
+    print("fMRIPrep finished successfully and SDC was verified", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["plan", "run", "verify"])
+    parser.add_argument("subject")
+    parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--license")
+    for opt in ("threads", "mem", "omp"):
+        parser.add_argument("--" + opt, type=int)
+    args, cmd = parser.parse_known_args()
+    args.command = cmd[1:] if cmd[:1] == ["--"] else cmd
+    recipe = plan(args.subject)
+    if args.action == "run":
+        (ROOT / "logs" / f"sub-{args.subject}_passes.json").write_text(json.dumps(recipe, indent=2))
+        run(args, recipe)
+    elif args.action == "verify":
+        verify(args.subject, recipe, args.fast)
+    else:
+        print(json.dumps(recipe, indent=2))

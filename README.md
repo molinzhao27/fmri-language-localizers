@@ -11,23 +11,79 @@ Imaging data are not in this repository.
 ## Steps
 
 `code/process_subject.sh LABEL` runs these in order for one participant, in the background, and
-resumes after a failure. Each step can also be run on its own.
+keeps prior analysis products under `work/previous/`. Each step can also be run on its own.
 
 | Step | Script | What it does |
 |---|---|---|
-| 1 | `run_mriqc.sh` | MRIQC 24.0.2 image-quality metrics and reports |
-| 2 | `run_fmriprep.sh` | fMRIPrep 25.2.7: FreeSurfer surfaces, motion and distortion correction, slice timing, BOLD to T1w registration; outputs in T1w, MNI152NLin2009cAsym (2 mm) and on each participant's own surface (fsnative). Fieldmaps are used only when they are linked to the BOLD runs (`IntendedFor`); otherwise they are ignored and distortion is corrected without a fieldmap (SyN) |
+| 1 | `run_mriqc.sh` | MRIQC on anatomy and tasks, with each long rest scan processed separately. Metric submission and telemetry are disabled. |
+| 2 | `run_fmriprep.sh` | `preprocess.py` creates separate BIDS views for each visit and fieldmap group. Task outputs include T1w and MNI152NLin2009cAsym (2 mm) volumes and fsnative surfaces. Rest uses fsnative. Linked reverse-encoding pairs use PEPOLAR. Unlinked scans use SyN. Per-run summaries must confirm the intended correction. |
 | 3 | `shift_events.py` | analysis-ready events: onsets relative to the first volume, which is where the scanner trigger falls (a constant that the conversion added to the logged onsets, recorded as `OnsetShiftAdded_s` in the events.json, is taken off again); events outside the scan dropped |
-| 4 | `run_firstlevel.sh` → `firstlevel.py` | nilearn GLMs per task in T1w space: block regressors, SPM HRF + temporal derivative, 5 mm smoothing, cosine high-pass (128 s; 256 s for ProdLoc, whose mirrored block order puts a condition's blocks ~250 s apart), AR(1), 12 motion + 5 combined-mask aCompCor + FD > 0.9 mm spike regressors, plus button-press (ALM, ProdLoc) and cue/instruction (syllableseq, ProdLoc) nuisance regressors; fixed effects across runs. Every task is also fitted without smoothing (for step 6). Then `run_surface_glm.sh` → `surface_glm.py` fits the same models on the participant's own cortical surface (medial wall masked out), smoothed 5 mm along the cortex instead of in the volume, so signal doesn't blur across the two sides of a sulcus. `--check-design` reports how much the high-pass inflates each contrast's standard error |
-| 5 | `run_validate.sh` → `validate.py` | sensory/motor QC (button press checked in sensorimotor hand area and against `participants.tsv` `response_hand`, sound, written stimuli), full-rank label-shuffle null test (100 shuffles with the real design modelled, mean and median FPR; AR(1) vs AR(3)), onset-timing test (every task refit with canonical SPM HRF and onsets shifted by -4.5 to +4.5 s) |
+| 4 | `firstlevel.py`, `surface_glm.py`, `resting_state.py` | Task GLMs use an SPM HRF and derivative, 128 s cosine high-pass (256 s for mirrored production), AR(1), 12 motion terms, five combined-mask aCompCor components and startup and motion indicators. Reading, ALM judgment and production include recorded key events where available. Production instructions and syllable cues are nuisance terms. Fit native T1w maps with and without 5 mm smoothing, plus a separate 5 mm native surface model. Save run effects, variances, coverage and visit maps. Rest uses separate denoising and signal masks. |
+| 5 | `validate.py`, `surface_validation.py`, `block_check.py`, `regional_qc.py` | Sensory and hand controls, timing sensitivity, synthetic contrast diagnostics, cross-visit agreement, production block estimates, stimulus balance, dropout and regional alignment sensitivity. |
 | 6 | `run_surface_report.sh` → `surface_report.py` | the main maps (5 mm smoothed and unsmoothed) on the participant's own pial surface: six-view panels for the report, a T1w/T2w myelin map, and a standalone 3D viewer (turn, zoom, threshold, click for z-values; pick a task and any two of its conditions to compare) |
-| 7 | `make_report.py` | one HTML page per participant linking every report and map |
+| 7 | `make_report.py`, `check_outputs.py` | Build the report and verify run inventory, masks, draw counts, summaries, coverage and direct report links. `group_tables.py` refreshes cohort tables. |
 
 `run_figures.sh` → `surface_figures.py` draws each task's main contrast on every participant's
 inflated surface (the figures in `docs/figures/`). `package_reports.py OUT.zip` zips the report pages with everything they link to (no image volumes) for
 sharing; open `index.html` after unzipping. `code/extras/` holds animation scripts that
 are not part of the pipeline. `code/vendor/` has three.js r147 (MIT license), which the 3D viewer embeds
 so it works offline.
+
+## Reanalysis and safeguards
+
+Run on the processing PC with `PROJECT` set to the dataset root. Keep all participant data on approved systems.
+
+```bash
+# The original AR(1) fit used 25.2.7. The new GLS analysis uses the default 25.2.8 image.
+source code/config.sh
+python3 code/preprocess.py plan NNC005
+image_python -m unittest discover -s code/tests -v
+code/process_subject.sh --foreground --reuse-preproc --reuse-qc NNC005
+```
+
+Fresh preprocessing uses fMRIPrep 25.2.8. See the [release notes](https://fmriprep.org/en/stable/changes.html)
+for the FreeSurfer registration fix. Omit the reuse switches to run the acquisition-level tools. Reuse requires complete inputs.
+The preprocessing plan checks B0 links and opposite encoding directions, verifies duplicate
+uncompressed images byte for byte, and removes impossible spin-echo slice times only in generated
+views. The original archives stay unchanged. A later pass sees only the earlier anatomical
+derivatives and FreeSurfer reconstruction. The per-pass commands, filters and logs live in
+`work/passes/sub-*/`. Keep this directory with the outputs. `--fast` skips surfaces and rest analysis.
+Use `--reuse-qc` only after running the separate MRIQC container. An unavailable QC executable
+without that switch yields `INCOMPLETE_QC`. The wrapper locks the participant and restores prior
+analysis directories on failure. It does not roll back raw data or preprocessing tools' own outputs.
+`DONE` means product checks passed. Read the scientific warnings before interpreting any maps.
+
+Session-level hand records take precedence over participant defaults. EvLab reading RT is relative
+to the probe. Motor timing uses the logged key clock after checking trial onsets and responses.
+Matched ALM diaries include extra keys. Missing log data remain unknown. No motor events are imputed.
+Production photos, list length and block order can differ between conditions. Check `*_stimuli.tsv`.
+Use `run_firstlevel.sh --check-design LABEL` for a filter sensitivity check.
+
+The 5 mm surface and 4 mm myelin kernels use the median width of impulse responses with distances
+along mesh edges. Fixed effects use available runs per vertex. Visit comparisons and sampled
+diagnostics require common support. The count maps in `firstlevel/sub-*/estimates` distinguish
+partial coverage from absence. This folder contains time series samples. Keep it out of shared reports.
+Rest uses simultaneous nuisance regression and a 0.01–0.10 Hz cosine band, startup exclusion,
+FD above 0.5 mm or standardized DVARS above 1.5 with one adjacent frame each side, and
+sensitivity checks for global signal regression and intensity-based censoring.
+Spatial correlations exclude the seed and a 5 mm mesh buffer. The split-run result describes
+within-visit repeatability when both runs came from the same visit.
+
+The [experimental temporal analysis](docs/temporal_model.md) is part of step 5. It refits the smoothed
+task maps with generalized least squares (GLS), estimates block variability by condition, and adds a
+run-level t sensitivity analysis when runs repeat. The revised viewer opens on the GLS surface.
+The AR(1) maps, overlap, laterality and task-to-rest comparisons remain available for reference.
+Use the within-visit agreement, simulated nulls, and rest challenge together. None establishes
+reliable site-level inference. The archives in `firstlevel/sub-*/temporal` stay out of the share bundle.
+
+The uncorrected display threshold is exploratory. Each original task model has one synthetic block contrast with
+100 draws per model, across up to 8,192 common voxels (AR1 and AR3) or 4,096 vertices per hemisphere
+(AR1). Draw −1 uses real labels. Draw maxima are sample maxima. This diagnostic cannot supply a
+corrected site p-value. Production also has unsmoothed, area-weighted block estimates in anatomical
+regions. The optional HCP-MMP1 fsaverage annotations under `atlases/HCP-MMP1/` add projected 55b
+and 6v labels. These are group priors. A two-sided maximum-statistic sign check assumes independent
+symmetric visit errors. Two visits cannot resolve p below 0.5. Alignment checks vary one image axis
+without applying a shift. They are sensitive to the choice of cortical subset.
 
 ## Setup
 

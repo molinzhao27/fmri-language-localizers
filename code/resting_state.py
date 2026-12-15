@@ -5,9 +5,9 @@ Computes task-free seed-based functional connectivity maps on fsnative surfaces 
 preprocessed resting-state BOLD runs:
   - 5 mm FWHM cortical surface smoothing along the midthickness mesh (medial wall excluded)
   - Simultaneous nuisance regression (24 Friston motion params, 10 combined-mask aCompCor,
-    cortical global signal + derivative, cosine high-pass at 0.01 Hz, non-steady-state and
-    FD > 0.5 mm frame-censoring regressors)
-  - Zero-phase low-pass filter at 0.10 Hz, correlations computed on uncensored frames only
+    cortical global signal + derivative, cosine bandpass at 0.01–0.10 Hz, non-steady-state and
+    FD > 0.5 mm or standardized DVARS > 1.5 frame-censoring regressors)
+  - Joint projection, with one adjacent frame on each side of an outlier censored
   - Fisher-z averaged across runs (weighted by uncensored frames), converted back to Pearson r
 
 Outputs in derivatives/rest/sub-<label>/:
@@ -19,7 +19,6 @@ Usage: resting_state.py [SUBJECT ...]
 """
 
 import json
-import re
 import sys
 import warnings
 from pathlib import Path
@@ -28,7 +27,9 @@ import nibabel as nib
 import numpy as np
 import pandas as pd
 from nibabel.freesurfer import read_annot
-from scipy.signal import butter, sosfiltfilt
+from scipy.linalg import null_space
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 
 import firstlevel as fl
 import surface_figures as sf
@@ -39,7 +40,8 @@ SUFFIX = "space-fsnative_desc-fc_stat-r.shape.gii"
 HIGH_PASS_HZ = 0.01
 LOW_PASS_HZ = 0.10
 FD_CENSOR_MM = 0.5
-FD_FALLBACK_MM = 0.9
+DVARS_CENSOR = 1.5
+SEED_BUFFER_MM = 5.0
 
 # (key, display title, seed hemi, seed spec, contralateral homolog spec for QC)
 SEEDS = [
@@ -76,14 +78,16 @@ def rest_runs(sub):
     hits = sorted(fl.ROOT.glob(
         f"derivatives/fmriprep*/sub-{sub}/**/func/sub-{sub}_*task-hcprest*_hemi-L_space-fsnative_bold.func.gii"
     ))
-    seen, out = set(), []
+    seen, out = {}, []
     for pL in hits:
         if pL.name in seen:
+            if not pL.samefile(seen[pL.name]):
+                raise ValueError(f"Multiple resting inputs for {pL.name}")
             continue
         pR = pL.with_name(pL.name.replace("_hemi-L_", "_hemi-R_"))
         if not pR.exists():
-            continue
-        seen.add(pL.name)
+            raise FileNotFoundError(pR)
+        seen[pL.name] = pL
         out.append((pL, pR))
     return out
 
@@ -128,7 +132,7 @@ def run_tr(gii_path):
     raise FileNotFoundError(f"No RepetitionTime found for {gii_path}")
 
 
-def confounds_matrix(gii_path, n_trs, tr, global_sig):
+def confounds_matrix(gii_path, n_trs, tr, global_sig, use_dvars=True):
     stem = gii_path.name.split("_hemi-")[0]
     tsv = gii_path.parent / f"{stem}_desc-confounds_timeseries.tsv"
     conf = pd.read_csv(tsv, sep="\t")
@@ -144,58 +148,67 @@ def confounds_matrix(gii_path, n_trs, tr, global_sig):
     acc_cols = fl.acompcor_columns(tsv, conf, n=10)
     regs = [conf[mot_cols + acc_cols].fillna(0).to_numpy(dtype=np.float64)]
 
-    # Cortical global signal + its temporal derivative
-    gs = global_sig - global_sig.mean()
-    gs_d = np.r_[0.0, np.diff(gs)]
-    regs.append(np.column_stack([gs, gs_d]))
+    nss = [c for c in conf if c.startswith("non_steady_state_outlier")]
+    startup = conf[nss].to_numpy().any(axis=1) if nss else np.zeros(n_trs,bool)
+    fd = conf["framewise_displacement"].fillna(0).to_numpy(float)
+    spikes = fd > FD_CENSOR_MM
+    if use_dvars:
+        spikes |= conf["std_dvars"].fillna(0).to_numpy(float) > DVARS_CENSOR
+    spikes &= ~startup
+    bad = startup | (np.convolve(spikes.astype(int), np.ones(3), mode="same")>0)
+    if bad.mean() > .30:
+        raise ValueError(f"{stem}: more than 30% censored. Review manually before fitting")
+    t = np.arange(n_trs)
+    regs.append((t-t.mean())[:,None]/n_trs)
+    if global_sig is not None:
+        gs = global_sig - global_sig[~bad].mean()
+        derivative = np.r_[0.,np.diff(gs)]
+        derivative[np.r_[False,bad[:-1]]] = 0
+        regs.append(np.column_stack([gs,derivative]))
+    Q = band_basis(n_trs,tr,np.column_stack(regs),bad)
+    return Q, bad, float(fd.mean()), FD_CENSOR_MM
 
-    # Intercept, linear trend, and cosine high-pass (< HIGH_PASS_HZ)
-    t = np.arange(n_trs, dtype=np.float64)
-    k_max = int(np.floor(2 * n_trs * tr * HIGH_PASS_HZ))
-    drifts = [np.ones(n_trs), (t - t.mean()) / max(t.std(), 1.0)]
-    for k in range(1, k_max + 1):
-        drifts.append(np.cos(np.pi * k * (t + 0.5) / n_trs))
-    regs.append(np.column_stack(drifts))
 
-    # Non-steady-state outliers + FD scrubbing
-    nss_cols = [c for c in conf if c.startswith("non_steady_state_outlier")]
-    bad = conf[nss_cols].to_numpy().any(axis=1) if nss_cols else np.zeros(n_trs, bool)
-    fd = conf["framewise_displacement"].fillna(0).to_numpy(dtype=np.float64)
-    fd_thr = FD_CENSOR_MM
-    fd_bad = fd > fd_thr
-    if (bad | fd_bad).mean() > 0.30:
-        fd_thr = FD_FALLBACK_MM
-        fd_bad = fd > fd_thr
-    bad = bad | fd_bad
-    if bad.any():
-        spikes = np.zeros((n_trs, int(bad.sum())), dtype=np.float64)
-        spikes[np.flatnonzero(bad), np.arange(int(bad.sum()))] = 1.0
-        regs.append(spikes)
+def band_basis(n, tr, nuisance, bad):
+    """Orthonormal subspace inside the pass band and perpendicular to all nuisance terms.
 
-    X = np.hstack(regs)
-    # Orthonormal basis for numerical stability
-    u, s, _ = np.linalg.svd(X, full_matrices=False)
-    keep = s > 1e-10 * s[0]
-    Q = u[:, keep]
-    return Q, bad, float(fd.mean()), fd_thr
+    The complement of the retained DCT columns is equivalent to simultaneous stopband
+    regression. Constraints on individual censored rows give them zero weight.
+    """
+    k = np.arange(1,n)
+    freq = k/(2*n*tr)
+    k = k[(freq>=HIGH_PASS_HZ)&(freq<=LOW_PASS_HZ)]
+    band = np.sqrt(2/n)*np.cos(np.pi*(np.arange(n)[:,None]+.5)*k/n)
+    x = np.array(nuisance,dtype=float,copy=True)
+    x[bad] = 0
+    x /= np.maximum(np.linalg.norm(x,axis=0),1e-12)
+    retained = null_space(np.vstack([x.T@band,band[bad]]),rcond=1e-9)
+    if retained.shape[1]<20:
+        raise ValueError("Insufficient residual dimensions after censoring and bandpass")
+    return band@retained
 
 
 def clean_timeseries(y_dict, valid_dict, Q, bad, tr):
-    """Regress confounds (with spike regressors), low-pass filter, return unit-norm uncensored matrices."""
-    nyq = 0.5 / tr
-    sos = butter(4, min(LOW_PASS_HZ / nyq, 0.95), btype="low", output="sos")
-    good = ~bad
+    """Return unit-length vectors in an orthonormal residual basis. Dot products are Pearson r."""
     cleaned = {}
     for h in "LR":
-        y = y_dict[h][valid_dict[h]].astype(np.float64)  # (n_valid, T)
-        y = y - (y @ Q) @ Q.T
-        y = sosfiltfilt(sos, y, axis=1)
-        y = y[:, good]
-        y = y - y.mean(axis=1, keepdims=True)
-        norms = np.linalg.norm(y, axis=1, keepdims=True)
-        y = np.where(norms > 1e-12, y / np.maximum(norms, 1e-12), 0.0)
-        cleaned[h] = y.astype(np.float32)
+        idx = np.flatnonzero(valid_dict[h])
+        c = np.empty((len(idx),Q.shape[1]),dtype=np.float32)
+        for i in range(0,len(idx),8192):
+            y = y_dict[h][idx[i:i+8192]].astype(float)
+            y[:,bad] = 0
+            projected = y@Q
+            c[i:i+len(y)] = projected/np.maximum(np.linalg.norm(projected,axis=1,keepdims=True),1e-12)
+        cleaned[h] = c
     return cleaned
+
+
+def buffered_masks(sub, h, masks):
+    mid,faces = [d.data for d in nib.load(sf.anat(sub,f"hemi-{h}_midthickness.surf.gii")).darrays]
+    i,j = np.unique(np.sort(np.vstack([faces[:,[0,1]],faces[:,[1,2]],faces[:,[2,0]]]),axis=1),axis=0).T
+    graph = csr_matrix((np.linalg.norm(mid[i]-mid[j],axis=1),(i,j)),shape=(len(mid),len(mid)))
+    return {k:dijkstra(graph,directed=False,indices=np.flatnonzero(m),min_only=True,
+                       limit=SEED_BUFFER_MM)<=SEED_BUFFER_MM for k,m in masks.items()}
 
 
 def corr_map(cleaned, valid_dict, n_verts, seed_hemi, seed_mask):
@@ -204,7 +217,6 @@ def corr_map(cleaned, valid_dict, n_verts, seed_hemi, seed_mask):
     if valid_seed.sum() < 5:
         return None
     ts = cleaned[seed_hemi][valid_seed].mean(axis=0).astype(np.float64)
-    ts -= ts.mean()
     norm = np.linalg.norm(ts)
     if norm < 1e-12:
         return None
@@ -237,7 +249,9 @@ def fit_subject(sub):
         verts[h] = pial.darrays[0].data.astype(np.float64)
         n_verts[h] = len(verts[h])
         mask_path = sf.anat(sub, f"hemi-{h}_desc-cortex_mask.label.gii")
-        cortex[h] = np.asarray(nib.load(mask_path).darrays[0].data) > 0 if mask_path else np.ones(n_verts[h], bool)
+        if not mask_path:
+            raise ValueError(f"Missing cortex mask {sub} {h}")
+        cortex[h] = np.asarray(nib.load(mask_path).darrays[0].data) > 0
         lab, _, names = read_annot(fs_dir / "label" / f"{fh}.aparc.annot")
         assert len(lab) == n_verts[h], (sub, h, len(lab), n_verts[h])
         annot_lab[h], annot_nm[h] = lab, [n.decode() for n in names]
@@ -248,6 +262,9 @@ def fit_subject(sub):
         seed_masks[key] = roi_mask(annot_lab[sh], annot_nm[sh], verts[sh], skind, sarg) & cortex[sh]
         contra_masks[key] = (ch, roi_mask(annot_lab[ch], annot_nm[ch], verts[ch], ckind, carg) & cortex[ch])
 
+    exclude, ratios, sensitivity = {}, {h:[] for h in "LR"}, []
+    for h in "LR":
+        exclude.update(buffered_masks(sub,h,{key:seed_masks[key] for key,_,sh,_,_ in SEEDS if sh==h}))
     run_fc = {}  # key -> list of (n_good, {L, R} fisher_z)
     run_info = []
     valid_all = {h: cortex[h].copy() for h in "LR"}
@@ -255,28 +272,50 @@ def fit_subject(sub):
     for pL, pR in runs:
         tr = run_tr(pL)
         y_raw, valid_run = {}, {}
+        run_label = pL.name.split("_hemi-")[0]
+        side = fl.ROOT/"rawdata"/Path(*pL.parent.relative_to(fl.ROOT/"derivatives").parts[1:])/f"{run_label}_bold.json"
+        pe = json.loads(side.read_text())["PhaseEncodingDirection"]
+        conf = pd.read_csv(pL.parent / f"{run_label}_desc-confounds_timeseries.tsv",sep="\t")
+        startup = conf.filter(regex="^non_steady_state_outlier").to_numpy().any(1)
         for h, p in (("L", pL), ("R", pR)):
-            y = np.column_stack([d.data for d in nib.load(p).darrays]).astype(np.float64)
-            mean = y.mean(1)
+            y = np.column_stack([d.data for d in nib.load(p).darrays])
+            if len(startup)!=y.shape[1]:
+                raise ValueError(f"Confound length mismatch for {run_label}")
+            mean = np.mean(y,axis=1,where=(~startup)[None,:])
             ref = cortex[h] & (mean > 0)
             valid = cortex[h] & (mean > 0.1 * np.median(mean[ref]))
             valid_run[h] = valid
             valid_all[h] &= valid
             step, iters = smoothers[h]
-            y_raw[h] = surface_glm.smooth(y, valid, step, iters).astype(np.float32)
+            ratios[h].append(mean/np.median(mean[ref]))
+            y /= np.where(valid,mean,1)[:,None]
+            y_raw[h] = np.empty_like(y)
+            for i in range(0,len(startup),128):
+                part = slice(i,i+128)
+                y_raw[h][:,part] = surface_glm.smooth(y[:,part],valid,step,iters)
+            del y
 
         n_trs = y_raw["L"].shape[1]
-        gs = np.concatenate([y_raw[h][valid_run[h]] for h in "LR"], axis=0).mean(axis=0).astype(np.float64)
+        gs = sum(np.sum(y_raw[h],axis=0,where=valid_run[h][:,None],dtype=float) for h in "LR") / sum(
+            valid_run[h].sum() for h in "LR")
         Q, bad, fd_mean, fd_thr = confounds_matrix(pL, n_trs, tr, gs)
         n_good = int((~bad).sum())
         cleaned = clean_timeseries(y_raw, valid_run, Q, bad, tr)
+        Q0,_,_,_ = confounds_matrix(pL,n_trs,tr,None)
+        no_gsr = clean_timeseries(y_raw,valid_run,Q0,bad,tr)
+        Qfd, fd_bad, _, _ = confounds_matrix(pL,n_trs,tr,gs,use_dvars=False)
+        fd_only = clean_timeseries(y_raw, valid_run, Qfd, fd_bad, tr)
         del y_raw
+        pd.DataFrame({"frame":np.arange(n_trs),"startup":startup,"censored":bad,
+                      "censored_fd_only":fd_bad, "fd_mm":conf.framewise_displacement,
+                      "std_dvars":conf.std_dvars}).to_csv(out/f"{run_label}_censor.tsv",sep="\t",index=False)
 
-        run_label = pL.name.split("_hemi-")[0]
         run_info.append({
-            "run": run_label, "tr_s": round(tr, 3), "n_trs": n_trs,
+            "run": run_label, "pe":pe, "residual_dim":Q.shape[1], "tr_s": round(tr, 3), "n_trs": n_trs,
             "duration_min": round(n_trs * tr / 60.0, 1),
             "good_trs": n_good, "censored_trs": int(bad.sum()),
+            "startup":int(startup.sum()), "std_dvars_thr":DVARS_CENSOR,
+            "additional_frames_dvars":int((bad & ~fd_bad).sum()),
             "fd_mean_mm": round(fd_mean, 3), "fd_thr_mm": fd_thr,
         })
         print(f"sub-{sub} {run_label}: {n_trs} TRs ({n_trs*tr/60:.1f} min), {n_good} uncensored "
@@ -284,11 +323,23 @@ def fit_subject(sub):
 
         for key, _, sh, _, _ in SEEDS:
             rmap = corr_map(cleaned, valid_run, n_verts, sh, seed_masks[key])
-            if rmap is None:
-                continue
+            alt = corr_map(no_gsr,valid_run,n_verts,sh,seed_masks[key])
+            fd_map = corr_map(fd_only,valid_run,n_verts,sh,seed_masks[key])
+            if rmap is None or alt is None or fd_map is None:
+                raise ValueError(f"Empty resting seed {key} in {run_label}")
+            test = {h:valid_run[h] & ~exclude[key] if h==sh else valid_run[h] for h in "LR"}
+            v1,v2 = [np.concatenate([x[h][test[h]] for h in "LR"]) for x in (rmap,alt)]
+            vfd = np.concatenate([fd_map[h][test[h]] for h in "LR"])
+            sensitivity.append(dict(run=run_label,seed=key,map_r_with_vs_without_gsr=np.corrcoef(v1,v2)[0,1],
+                                    map_r_with_vs_without_dvars=np.corrcoef(v1,vfd)[0,1]))
             fz = {h: np.arctanh(np.clip(rmap[h], -0.999, 0.999)).astype(np.float32) for h in "LR"}
             run_fc.setdefault(key, []).append((n_good, fz))
-        del cleaned
+        del cleaned, no_gsr, fd_only
+    pd.DataFrame(sensitivity).to_csv(out/f"sub-{sub}_gsr_sensitivity.tsv",sep="\t",index=False)
+    for h in "LR":
+        signal = np.min(ratios[h],axis=0).astype(np.float32)
+        nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(signal)]),
+                 out/f"sub-{sub}_hemi-{h}_desc-restSignal.shape.gii")
 
     # Average Fisher-z across runs, save Pearson r GIFTIs, compute reliability & task corroboration
     summary_rows = []
@@ -327,12 +378,12 @@ def fit_subject(sub):
             stem = f"sub-{sub}_seed-{key}_hemi-{h}_{SUFFIX}"
             nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(r_h)]), out / stem)
 
-        # Split-half AP vs PA spatial reliability (excluding seed vertices)
+        # First two runs, with seed and its 5 mm mesh buffer excluded
         split_r = np.nan
         if len(entries) >= 2:
             v1, v2 = [], []
             for h in "LR":
-                m = valid_all[h] & ~(seed_masks[key] if h == sh else np.zeros(n_verts[h], bool))
+                m = valid_all[h] & ~(exclude[key] if h == sh else np.zeros(n_verts[h], bool))
                 v1.append(np.tanh(entries[0][1][h][m]))
                 v2.append(np.tanh(entries[1][1][h][m]))
             split_r = round(float(np.corrcoef(np.concatenate(v1), np.concatenate(v2))[0, 1]), 3)
@@ -347,7 +398,7 @@ def fit_subject(sub):
             # Whole-cortex correlation (excluding seed)
             xv, yv = [], []
             for h in "LR":
-                m = valid_all[h] & np.isfinite(tmap[h]) & ~(seed_masks[key] if h == sh else np.zeros(n_verts[h], bool))
+                m = valid_all[h] & np.isfinite(tmap[h]) & ~(exclude[key] if h == sh else np.zeros(n_verts[h], bool))
                 xv.append(r_avg[h][m])
                 yv.append(tmap[h][m])
             x_all, y_all = np.concatenate(xv), np.concatenate(yv)
@@ -355,15 +406,17 @@ def fit_subject(sub):
 
             # R precentral correlation
             m_rp = r_precentral & valid_all["R"] & np.isfinite(tmap["R"])
+            if sh=="R":
+                m_rp &= ~exclude[key]
             r_rp = float(np.corrcoef(r_avg["R"][m_rp], tmap["R"][m_rp])[0, 1]) if m_rp.sum() > 50 else np.nan
 
             # L and R temporal lobe correlations
             r_lt = np.nan
-            m_lt = temp_mask["L"] & valid_all["L"] & np.isfinite(tmap["L"]) & ~(seed_masks[key] if sh == "L" else np.zeros(n_verts["L"], bool))
+            m_lt = temp_mask["L"] & valid_all["L"] & np.isfinite(tmap["L"]) & ~(exclude[key] if sh == "L" else np.zeros(n_verts["L"], bool))
             if m_lt.sum() > 50:
                 r_lt = float(np.corrcoef(r_avg["L"][m_lt], tmap["L"][m_lt])[0, 1])
             r_rt = np.nan
-            m_rt = temp_mask["R"] & valid_all["R"] & np.isfinite(tmap["R"]) & ~(seed_masks[key] if sh == "R" else np.zeros(n_verts["R"], bool))
+            m_rt = temp_mask["R"] & valid_all["R"] & np.isfinite(tmap["R"]) & ~(exclude[key] if sh == "R" else np.zeros(n_verts["R"], bool))
             if m_rt.sum() > 50:
                 r_rt = float(np.corrcoef(r_avg["R"][m_rt], tmap["R"][m_rt])[0, 1])
 

@@ -1,0 +1,363 @@
+import SwiftUI
+
+struct ContentView: View {
+    @Environment(AppState.self) private var state
+    @Environment(\.undoManager) private var undoManager
+
+    var body: some View {
+        @Bindable var state = state
+        Group {
+            if state.loaded == nil {
+                emptyState
+            } else {
+                HStack(spacing: 0) {
+                    SidebarView().frame(width: 286)
+                    ViewerStyle.divider.frame(width: 1)
+                    WorkArea()
+                }
+                .disabled(state.isBusy)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if state.loaded != nil && state.isBusy {
+                ProgressView().controlSize(.small).padding(14)
+            }
+        }
+        .preferredColorScheme(.light)
+        .toolbar {
+            if state.loaded != nil {
+                if state.tmsMode {
+                    ToolbarItem(placement: .principal) {
+                        Picker("View", selection: Binding(get: { state.viewMode }, set: { state.setViewMode($0) })) {
+                            ForEach(ViewMode.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 176)
+                        .disabled(state.isBusy || state.meshes?.hasSurface != true)
+                    }
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Toggle("TMS", isOn: Binding(get: { state.tmsMode }, set: { state.setTMSMode($0) }))
+                        .toggleStyle(.button)
+                        .disabled(state.isBusy)
+                    Button("Import…") { state.openImportPanel() }.disabled(state.isBusy)
+                }
+            }
+        }
+        .alert(item: $state.panelError) { error in
+            Alert(title: Text(error.title), message: Text(error.message), dismissButton: .default(Text("OK")))
+        }
+        .confirmationDialog("Choose anatomical session", isPresented: Binding(
+            get: { !state.sessionChoices.isEmpty }, set: { if !$0 { state.sessionChoices = [] } }
+        ), titleVisibility: .visible) {
+            ForEach(state.sessionChoices, id: \.id) { choice in
+                Button(choice.id.label) { state.load(choice) }
+            }
+        }
+        .sheet(isPresented: $state.showExportSheet) {
+            if let result = state.exportResult { ExportResultSheet(result: result) }
+        }
+        .onAppear { state.undoManager = undoManager }
+        .onChange(of: undoManager) { _, manager in state.undoManager = manager }
+        .onExitCommand {
+            if state.overrideSize != nil { state.overrideSize = nil }
+            else if state.preview != nil { state.clearPreview() }
+            else if state.measuring { state.setMeasuring(false) }
+            else { state.cancelLandmark() }
+        }
+    }
+
+    private var emptyState: some View {
+        ZStack {
+            ViewerStyle.background
+            if state.isBusy || state.running.contains(.startup) {
+                ProgressView().controlSize(.small)
+            } else {
+                HStack(spacing: 10) {
+                    Button("Import…") { state.openImportPanel() }.buttonStyle(.borderedProminent)
+                    Button("Demo") { state.discover() }
+                }
+                .controlSize(.large)
+            }
+        }
+    }
+}
+
+enum ViewerStyle {
+    static let background = Color(.sRGB, red: 244.0/255, green: 244.0/255, blue: 242.0/255)
+    static let divider = Color(white: 221.0/255)
+    static let inset = Color(white: 250.0/255)
+    static let ink = Color(white: 34.0/255)
+    static let muted = Color(white: 102.0/255)
+    static let warning = Color(.sRGB, red: 178.0/255, green: 24.0/255, blue: 43.0/255)
+}
+
+private struct IssueBanner: View {
+    @Environment(AppState.self) private var state
+    var body: some View {
+        if let issue = state.issues.last {
+            HStack(spacing: 10) {
+                Text(issue.text).font(.callout).textSelection(.enabled)
+                if issue.channel == .overlay, state.selectedContrastKey != nil, state.overlay == nil {
+                    Button("Retry") { state.retryOverlay() }
+                }
+                Button { state.dismissIssue(issue.channel) } label: {
+                    Image(systemName: "xmark").accessibilityLabel("Dismiss")
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.top, 8)
+            .padding(.horizontal, 16)
+        }
+    }
+}
+
+private struct WorkArea: View {
+    @Environment(AppState.self) private var state
+    @State private var splitFraction: CGFloat = 0.58
+    @State private var dragStart: CGFloat?
+
+    var body: some View {
+        GeometryReader { proxy in
+            let height = proxy.size.height
+            let mode = state.tmsMode ? state.viewMode : .surface3D
+            let surfaceHeight = mode == .split ? height * splitFraction : (mode == .slices ? 1 : height)
+            ZStack(alignment: .top) {
+                ViewerStyle.background
+                // This representable always occupies the same structural slot.
+                // Hiding it does not dismantle the SCNView or reset its camera.
+                LiveSurface()
+                    .overlay(alignment: .topLeading) {
+                        if state.surface != .skin && state.placingLandmark == nil && state.meshes?.cortex.isEmpty == false {
+                            MeasureBar().padding(10)
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if state.tmsMode, let preview = state.preview {
+                            PreviewHUD(preview: preview).padding(12)
+                        } else if state.tmsMode, let name = state.placingLandmark {
+                            LandmarkHUD(name: name).padding(12)
+                        }
+                    }
+                    .frame(width: proxy.size.width, height: max(1, surfaceHeight))
+                    .opacity(mode == .slices ? 0 : 1)
+                    .allowsHitTesting(mode != .slices)
+                    .accessibilityHidden(mode == .slices)
+                    .clipped()
+                if mode != .surface3D {
+                    let offset = mode == .split ? surfaceHeight + 4 : 0
+                    SliceViewerView()
+                        .frame(width: proxy.size.width, height: max(1, height - offset))
+                        .offset(y: offset)
+                }
+                if mode == .split {
+                    Rectangle().fill(ViewerStyle.divider)
+                        .frame(height: 4)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture(coordinateSpace: .global).onChanged { drag in
+                            if dragStart == nil { dragStart = splitFraction }
+                            splitFraction = min(0.74, max(0.32, (dragStart ?? splitFraction) + drag.translation.height / max(1, height)))
+                        }.onEnded { _ in dragStart = nil })
+                        .offset(y: surfaceHeight - 4)
+                }
+            }
+            .overlay(alignment: .top) { IssueBanner() }
+            .overlay(alignment: .bottom) {
+                if mode == .slices, state.tmsMode, let name = state.placingLandmark {
+                    LandmarkHUD(name: name).padding(12)
+                }
+            }
+        }
+    }
+}
+
+private struct LiveSurface: View {
+    @Environment(AppState.self) private var state
+    var body: some View {
+        if let meshes = state.meshes {
+            let snapshot = SceneSnapshot(state, meshes: meshes)
+            CortexSceneView(snapshot: snapshot, state: state).equatable()
+        }
+    }
+}
+
+private struct MeasureBar: View {
+    @Environment(AppState.self) private var state
+    @State private var hoveringMeasure = false
+    @State private var hoveringClear = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button { state.setMeasuring(!state.measuring) } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "ruler").rotationEffect(.degrees(-45)).frame(width: 16, height: 16)
+                    Text("Measure")
+                }
+                .padding(.horizontal, 10).frame(height: 30)
+                .foregroundStyle(state.measuring ? .white : Color(white: 21.0/255))
+                .background(state.measuring ? Color(white: 23.0/255) : (hoveringMeasure ? Color(white: 0.93) : .white))
+                .contentShape(Rectangle())
+            }
+            .onHover { hoveringMeasure = $0 }
+            .accessibilityAddTraits(state.measuring ? .isSelected : [])
+            if !state.endpoints.isEmpty {
+                Button { state.endpoints.removeAll() } label: {
+                    Text("Clear").padding(.horizontal, 10).frame(height: 30)
+                        .background(hoveringClear ? Color(white: 0.93) : .white)
+                        .contentShape(Rectangle())
+                }
+                .onHover { hoveringClear = $0 }
+            }
+            if state.measuring && state.endpoints.count < 2 {
+                ViewerStyle.divider.frame(width: 1, height: 16)
+                Text(state.endpoints.isEmpty ? "Point 1" : "Point 2")
+                    .foregroundStyle(ViewerStyle.muted).padding(.horizontal, 9)
+            }
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 12))
+        .background(.white)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.black.opacity(34.0/255), lineWidth: 1))
+        .fixedSize()
+    }
+}
+
+private struct PreviewHUD: View {
+    @Environment(AppState.self) private var state
+    let preview: PickPreview
+
+    private var control: Bool { preview.pick?.requiresOverride(at: preview.threshold) ?? false }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    readout.fixedSize()
+                    Divider().frame(height: 15)
+                    actions.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 7) { readout; actions }
+            }
+            if let pick = preview.pick {
+                let messages = pick.notices(at: preview.threshold, clickedValue: preview.hit.value)
+                if control || !messages.isEmpty {
+                    let reason = (pick.statistic ?? 0) < preview.threshold ? "Below threshold" : "Outside ROI"
+                    Text(((control ? [reason] : []) + messages).joined(separator: " · "))
+                        .font(.caption).foregroundStyle(control || !(pick.warnings ?? []).isEmpty ? ViewerStyle.warning : Color.secondary)
+                }
+            }
+        }
+        .font(.system(size: 12, weight: .medium).monospacedDigit())
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(.white, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ViewerStyle.divider))
+        .popover(isPresented: Binding(get: { state.overrideSize != nil },
+                                      set: { if !$0 { state.overrideSize = nil } })) {
+            if let size = state.overrideSize {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Add \(GridSettings.label(size)) outside the thresholded ROI?").font(.headline)
+                    HStack {
+                        Button("Cancel") { state.overrideSize = nil }.keyboardShortcut(.cancelAction)
+                        Button("Add as Control") { state.addPreviewTarget(size: size, confirmedControl: true) }
+                    }
+                }.padding()
+            }
+        }
+    }
+
+    @ViewBuilder private var readout: some View {
+        if let pick = preview.pick {
+            let depth = pick.depthMM.map { String(format: " · %.1f mm", $0) } ?? ""
+            Text("\(pick.region) · \(pick.formattedValue) · \(pick.ras.coordinates)\(depth)")
+                .foregroundStyle(control ? ViewerStyle.warning : Color.primary)
+        } else {
+            ProgressView().controlSize(.mini)
+        }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 6) {
+            if preview.addingSize != nil { ProgressView().controlSize(.small) }
+            Group {
+                Button("Point") { state.addPreviewTarget(size: 1) }
+                    .keyboardShortcut(.return, modifiers: [])
+                    .buttonStyle(.borderedProminent)
+                Button("3×3") { state.addPreviewTarget(size: 3) }.disabled(preview.pick?.axesMethod == "unoriented_marker")
+                Button("5×5") { state.addPreviewTarget(size: 5) }.disabled(preview.pick?.axesMethod == "unoriented_marker")
+            }
+            .disabled(preview.pick == nil || preview.addingSize != nil || state.overrideSize != nil)
+            Button { state.clearPreview() } label: {
+                Image(systemName: "xmark").accessibilityLabel("Dismiss preview")
+            }
+            .buttonStyle(.plain).padding(.leading, 4)
+        }
+        .controlSize(.small)
+    }
+}
+
+private struct LandmarkHUD: View {
+    @Environment(AppState.self) private var state
+    let name: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            let row = state.landmarks.first { $0.name == name }
+            Text(row?.shortName ?? name).fontWeight(.medium)
+            if let ras = state.landmarkCursor ?? row?.ras {
+                Text(ras.coordinates).monospacedDigit()
+            }
+            if let cursor = state.landmarkCursor {
+                Button("Set here") { state.placeLandmark(at: cursor) }
+                    .keyboardShortcut(.return, modifiers: [])
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!state.canCommitSliceLandmark)
+            } else if row?.ras != nil && row?.verified == false {
+                Button("Verify") { state.verifyLandmark(name) }.buttonStyle(.borderedProminent)
+            }
+            Button("Done") { state.cancelLandmark() }
+        }
+        .font(.callout)
+        .controlSize(.small)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(.white, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ViewerStyle.divider))
+    }
+}
+
+private struct ExportResultSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let result: ExportResponse
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(result.hasBsproj ? "Exported Brainsight draft (.bsproj)" : "Exported images only")
+                .font(.headline)
+            let summary = result.summary
+            Text("\(summary.targets) targets · \(summary.grids) grids · \(summary.landmarks) landmarks · \(summary.overlays ?? 0) overlays")
+                .monospacedDigit()
+            if let controls = summary.overrides, !controls.isEmpty {
+                Text("Control targets · " + controls.joined(separator: ", ")).foregroundStyle(.orange)
+            }
+            if let warnings = result.warnings, !warnings.isEmpty {
+                Text(warnings.map(LandmarkEntry.humanize).joined(separator: " · ")).foregroundStyle(.orange)
+            }
+            Text(result.folder).font(.callout).textSelection(.enabled)
+            HStack {
+                Button("Reveal Folder") { reveal(result.folder) }
+                if !result.zip.isEmpty { Button("Reveal Archive") { reveal(result.zip) } }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20).frame(width: 490)
+    }
+
+    private func reveal(_ path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+}

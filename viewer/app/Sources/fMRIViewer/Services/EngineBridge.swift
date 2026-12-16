@@ -1,0 +1,336 @@
+import Foundation
+
+// Encode the daemon and CLI forms from the same arguments. In particular an
+// anatomical session, vertex or threshold must survive a transport fallback.
+enum EngineArgument: Encodable, Sendable {
+    case text(String), integer(Int), number(Double), vector([Double]), flag(Bool), marks([LandmarkDTO])
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .text(let value): try container.encode(value)
+        case .integer(let value): try container.encode(value)
+        case .number(let value): try container.encode(value)
+        case .vector(let value): try container.encode(value)
+        case .flag(let value): try container.encode(value)
+        case .marks(let value): try container.encode(value)
+        }
+    }
+
+    private static func formatDecimal(_ value: Double) -> String {
+        guard value.isFinite else { return String(value) }
+        var text = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), value)
+        if text == "-0.000000" { return "0" }
+        while text.last == "0" { text.removeLast() }
+        if text.last == "." { text.removeLast() }
+        return text
+    }
+
+    func cli(key: String) throws -> [String] {
+        let flag = "--" + key.replacingOccurrences(of: "_", with: "-")
+        switch self {
+        case .text(let value): return [flag, value]
+        case .integer(let value): return [flag, String(value)]
+        case .number(let value): return [flag, Self.formatDecimal(value)]
+        case .vector(let values): return [flag] + values.map { Self.formatDecimal($0) }
+        case .flag(let enabled): return enabled ? [flag] : []
+        case .marks(let marks): return [flag, String(decoding: try JSONEncoder().encode(marks), as: UTF8.self)]
+        }
+    }
+}
+
+typealias EngineArguments = [String: EngineArgument]
+
+struct EngineRequest: Encodable, Sendable {
+    let id: Int
+    let cmd: String
+    let args: EngineArguments
+
+    func line() throws -> Data {
+        var data = try JSONEncoder().encode(self)
+        data.append(10)
+        return data
+    }
+
+    func cli() throws -> [String] {
+        if cmd == "ping" { return ["--help"] }
+        return try [cmd] + args.sorted(by: { $0.key < $1.key }).flatMap { try $0.value.cli(key: $0.key) }
+    }
+}
+
+private struct ReplyHeader: Decodable {
+    let id: Int
+    let ok: Bool
+    let error: String?
+}
+
+private struct Reply<T: Decodable>: Decodable { let result: T }
+private struct Ping: Decodable, Sendable {}
+
+// A single serialized stream keeps Python's working set warm. Waiting tasks
+// retain their Swift cancellation state instead of sending stale commands to
+// stdin. Picks take priority over not-yet-started slice and landmark requests.
+actor EngineWorker {
+    private struct Waiter {
+        let id: Int
+        let priority: Int
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
+    private var nextID = 0
+    private var nextTicket = 0
+    private var occupied = false
+    private var queue: [Waiter] = []
+    private var process: EngineProcess?
+    private var cliOnly = false
+    private let installation: EngineInstallation?
+
+    init(installation: EngineInstallation? = nil) { self.installation = installation }
+
+    private func acquire(id: Int, cmd: String) async throws {
+        guard occupied else { occupied = true; return }
+        let priority = ["pick", "inspect"].contains(cmd) ? 2 : (["slices", "landmarks", "check_landmarks"].contains(cmd) ? 0 : 1)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let index = queue.firstIndex { $0.priority < priority } ?? queue.endIndex
+                queue.insert(Waiter(id: id, priority: priority, continuation: continuation), at: index)
+            }
+        } onCancel: {
+            Task { await self.cancelWaiting(id) }
+        }
+    }
+
+    private func cancelWaiting(_ id: Int) {
+        if let index = queue.firstIndex(where: { $0.id == id }) {
+            queue.remove(at: index).continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func release() {
+        if queue.isEmpty { occupied = false }
+        else { queue.removeFirst().continuation.resume() }
+    }
+
+    func stop() {
+        process?.terminate()
+        process = nil
+        let waiting = queue
+        queue.removeAll()
+        for item in waiting { item.continuation.resume(throwing: CancellationError()) }
+    }
+
+    private func exchange(_ command: EngineRequest, with child: EngineProcess) async throws -> Data {
+        let data = try await child.transact(command.line(), timeout: command.cmd == "ping" ? 12 : 180)
+        guard let header = try? JSONDecoder().decode(ReplyHeader.self, from: data), header.id == command.id else {
+            throw TransportError(detail: "Unexpected engine response ID.")
+        }
+        guard header.ok else {
+            let error = header.error ?? "The engine rejected \(command.cmd)."
+            if command.cmd == "ping" { throw TransportError(detail: error) }
+            throw PlanningError(error)
+        }
+        return data
+    }
+
+    func run<T: Decodable & Sendable>(_ type: T.Type, _ cmd: String, _ args: EngineArguments = [:]) async throws -> T {
+        try Task.checkCancellation()
+        nextTicket += 1
+        try await acquire(id: nextTicket, cmd: cmd)
+        defer { release() }
+        try Task.checkCancellation()
+        let installation = try installation ?? EngineInstallation.cached.get()
+
+        nextID += 1
+        var request = EngineRequest(id: nextID, cmd: cmd, args: args)
+        if !cliOnly {
+            do {
+                if process?.isRunning != true {
+                    let child = try EngineProcess(installation, arguments: ["serve"])
+                    process = child
+                    if cmd != "ping" {
+                        _ = try await exchange(EngineRequest(id: nextID, cmd: "ping", args: [:]), with: child)
+                        nextID += 1
+                        request = EngineRequest(id: nextID, cmd: cmd, args: args)
+                    }
+                }
+                try Task.checkCancellation()
+                if let process {
+                    let data = try await exchange(request, with: process)
+                    try Task.checkCancellation()
+                    if cmd == "ping" { return try JSONDecoder().decode(type, from: Data("{}".utf8)) }
+                    return try Self.decode(Reply<T>.self, from: data, cmd: cmd).result
+                }
+            } catch let error as TransportError {
+                process?.terminate()
+                process = nil
+                // An old CLI need only be probed once. A crashed or slow worker
+                // gets a fresh launch on the next request.
+                cliOnly = error.detail.contains("invalid choice: 'serve'") || error.detail.contains("unknown command: serve")
+                try Task.checkCancellation()
+            }
+        }
+        return try await Self.oneShot(type, installation: installation, request: request)
+    }
+
+    static func oneShot<T: Decodable & Sendable>(_ type: T.Type, installation: EngineInstallation,
+                                                 request: EngineRequest) async throws -> T {
+        try Task.checkCancellation()
+        let child = try EngineProcess(installation, arguments: request.cli())
+        let bytes = try await child.collect()
+        let data = request.cmd == "ping" ? Data("{}".utf8) : bytes
+        return try decode(type, from: data, cmd: request.cmd)
+    }
+
+    private static func decode<T: Decodable>(_ type: T.Type, from bytes: Data, cmd: String) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(positiveInfinity: "Infinity",
+                                                                        negativeInfinity: "-Infinity", nan: "NaN")
+        do {
+            return try decoder.decode(type, from: bytes)
+        } catch {
+            // Older engines may send a result containing only an error field.
+            if let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+               let message = ((object["result"] as? [String: Any]) ?? object)["error"] as? String {
+                throw PlanningError(message)
+            }
+            if case DecodingError.keyNotFound(let key, _) = error {
+                throw PlanningError("Missing \(key.stringValue) in the \(cmd) response.")
+            }
+            throw PlanningError("Invalid \(cmd) response. \(error.localizedDescription)")
+        }
+    }
+}
+
+extension StudyContext {
+    var arguments: EngineArguments {
+        var result: EngineArguments = ["root": .text(root.path), "subject": .text(id.subject)]
+        if let session = id.session, !session.isEmpty { result["anat_session"] = .text(session) }
+        return result
+    }
+}
+
+struct EngineBridge: Sendable {
+    let worker: EngineWorker
+    private let installation: EngineInstallation?
+
+    init(installation: EngineInstallation? = nil) {
+        self.installation = installation
+        self.worker = EngineWorker(installation: installation)
+    }
+
+    func warmUp() async throws {
+        do {
+            _ = try await worker.run(Ping.self, "ping")
+        } catch {
+            throw PlanningError("\(error.localizedDescription) Check BRAINSIGHT_PYTHON or run scripts/setup_venv.sh and rebuild.")
+        }
+    }
+
+    func discover(root: URL) async throws -> DiscoverResponse {
+        try await worker.run(DiscoverResponse.self, "discover", ["root": .text(root.path)])
+    }
+
+    func load(_ study: StudyContext) async throws -> LoadResponse {
+        var args = study.arguments
+        args["cache"] = .text(study.cache.path)
+        let result = try await worker.run(LoadResponse.self, "load", args)
+        guard result.subject == study.id.subject,
+              study.id.session == nil || result.anatSession == nil || result.anatSession == study.id.session else {
+            throw PlanningError("The engine returned another subject or anatomical session.")
+        }
+        return result
+    }
+
+    func overlay(_ study: StudyContext, key: String, version: String? = nil, cache: URL) async throws -> OverlayResponse {
+        var args = study.arguments
+        args["map"] = .text(key)
+        if let version { args["version"] = .text(version) }
+        args["cache"] = .text(cache.path)
+        let result = try await worker.run(OverlayResponse.self, "overlay", args)
+        let correctUnit = key == "myelin" ? result.kind == "myelin" : result.unit == (key.hasPrefix("rest/") ? "r" : "z")
+        guard result.key == key, correctUnit, version == nil || result.version == nil || result.version == version,
+              result.max.isFinite, result.defaultThreshold.isFinite else {
+            throw PlanningError("The returned overlay does not match \(key).")
+        }
+        return result
+    }
+
+    func inspect(_ study: StudyContext, hemisphere: String, vertex: Int,
+                 key: String?, sign: Int) async throws -> Inspection {
+        var args = study.arguments
+        args["hemisphere"] = .text(hemisphere)
+        args["vertex"] = .integer(vertex)
+        args["sign"] = .integer(sign)
+        if let key { args["map"] = .text(key) }
+        let result = try await worker.run(Inspection.self, "inspect", args)
+        guard result.hemisphere == hemisphere, result.vertex == vertex, result.ras.isPoint else {
+            throw PlanningError("The engine returned a different surface vertex.")
+        }
+        return result
+    }
+
+    func pick(_ study: StudyContext, key: String, hit: SurfaceHit? = nil, peakInRegion: String? = nil,
+              threshold: Double, grid: GridSettings = .init()) async throws -> PickResponse {
+        var args = study.arguments
+        args["map"] = .text(key)
+        if let peakInRegion {
+            args["peak_in_region"] = .text(peakInRegion)
+        } else if let hit, hit.ras.isPoint {
+            args["ras"] = .vector(hit.ras)
+            if let hemisphere = hit.hemisphere { args["hemisphere"] = .text(hemisphere) }
+            if let vertex = hit.vertex { args["vertex"] = .integer(vertex) }
+        } else {
+            throw PlanningError("No point selected.")
+        }
+        args["threshold"] = .number(threshold)
+        args["size"] = .integer(grid.size)
+        args["spacing"] = .number(grid.spacing)
+        args["angle"] = .number(grid.size > 1 ? grid.angle : 0)
+        let result = try await worker.run(PickResponse.self, "pick", args)
+        if let expected = study.t1Sha256, let actual = result.t1Sha256, expected != actual {
+            throw PlanningError("The source T1 changed. Reload the subject.")
+        }
+        try result.validate(key: key, size: grid.size, threshold: threshold)
+        return result
+    }
+
+    func landmarks(_ study: StudyContext) async throws -> LandmarksResponse {
+        try await worker.run(LandmarksResponse.self, "landmarks", study.arguments)
+    }
+
+    func checkLandmarks(_ study: StudyContext, marks: [LandmarkDTO]) async throws -> LandmarkCheck {
+        var args = study.arguments
+        args["landmarks"] = .marks(marks)
+        let result = try await worker.run(LandmarkCheck.self, "check_landmarks", args)
+        try result.validate()
+        return result
+    }
+
+    func slices(_ study: StudyContext, key: String, ras: [Double], threshold: Double, out: URL) async throws -> SlicesResponse {
+        var args = study.arguments
+        if !key.isEmpty { args["map"] = .text(key) }
+        args["ras"] = .vector(ras)
+        args["threshold"] = .number(threshold)
+        args["out"] = .text(out.path)
+        return try await worker.run(SlicesResponse.self, "slices", args)
+    }
+
+    // Always export in a fresh interpreter. It must re-read the source hashes,
+    // and a long ZIP operation must never block subsequent interactive picks.
+    func exportProject(_ study: StudyContext, payload: ExportRequestPayload,
+                       out: URL, imagesOnly: Bool) async throws -> ExportResponse {
+        let requestURL = study.cache.appendingPathComponent("request-\(UUID().uuidString).json")
+        try JSONEncoder().encode(payload).write(to: requestURL, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: requestURL) }
+        var args = study.arguments
+        args["request"] = .text(requestURL.path)
+        args["out"] = .text(out.path)
+        args["images_only"] = .flag(imagesOnly)
+        return try await EngineWorker.oneShot(ExportResponse.self, installation: installation ?? EngineInstallation.cached.get(),
+                                              request: EngineRequest(id: 0, cmd: "export", args: args))
+    }
+
+    func demo(out: URL) async throws -> DemoResponse {
+        try await worker.run(DemoResponse.self, "demo", ["out": .text(out.path)])
+    }
+}

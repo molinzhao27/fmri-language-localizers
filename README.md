@@ -69,6 +69,10 @@ sensitivity checks for global signal regression and intensity-based censoring.
 Spatial correlations exclude the seed and a 5 mm mesh buffer. The split-run result describes
 within-visit repeatability when both runs came from the same visit.
 
+See the [Prisma resting acquisition checklist and seed definitions](docs/hcp_rest.md).
+Resting maps include 18 bilateral seeds, or 24 with the bilateral HCP-MMP1 annotations.
+The rest output also records masks and per-run usable and weak vertex counts for each seed.
+
 The [experimental temporal analysis](docs/temporal_model.md) is part of step 5. It refits the smoothed
 task maps with generalized least squares (GLS), estimates block variability by condition, and adds a
 run-level t sensitivity analysis when runs repeat. The revised viewer opens on the GLS surface.

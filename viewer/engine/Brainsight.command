@@ -1,0 +1,22 @@
+#!/bin/zsh
+# Double-click from Finder on the analysis Mac. No navigator or network connection.
+set -eu
+cd "${0:A:h}/.."
+python_path=""
+for candidate in .venv/bin/python work/brainsight/venv/bin/python; do
+    if [[ -x "$candidate" ]]; then
+        python_path="$candidate"
+        break
+    fi
+done
+if [[ -z "$python_path" ]]; then
+    print 'Set up the local environment first (run scripts/setup_venv.sh or see docs/brainsight.md).'
+    exit 1
+fi
+if [[ $# -eq 0 ]]; then
+    print 'Available full-head anatomy files'
+    find "${BRAINSIGHT_DERIVATIVES:-../derivatives}/fmriprep" -name '*_desc-preproc_T1w.nii.gz' ! -name '*_space-*' -print 2>/dev/null || true
+    read "subject?Participant (for example NNC005): "
+    set -- "$subject"
+fi
+exec "$python_path" -B engine/brainsight_plan.py "$@"

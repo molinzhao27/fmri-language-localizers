@@ -247,7 +247,7 @@ def verify_viewer(sub, tasks):
             )
             if not np.array_equal((flags & 4) > 0, (signal < 0.4) & cortex):
                 raise ValueError("Rest signal flags differ from resting data")
-            if {seed["key"] for seed in meta["rest"]["seeds"]} != {row[0] for row in rs.SEEDS}:
+            if {seed["key"] for seed in meta["rest"]["seeds"]} != {row[0] for row in rs.seeds_for(sub)}:
                 raise ValueError("Viewer seed list mismatch")
             for seed in meta["rest"]["seeds"]:
                 path = rs.OUT / prefix / f"{prefix}_seed-{seed['key']}_hemi-{h}_{rs.SUFFIX}"
@@ -359,10 +359,27 @@ def verify(sub, fast, skip_qc=False):
                 b.name.split("_bold.")[0] for b in raw if prep.entity(b, "task") == "hcprest"
             }:
                 raise ValueError("Resting runs incomplete")
-            require(rest / f"{prefix}_gsr_sensitivity.tsv")
+            keys = {seed[0] for seed in rs.seeds_for(sub)}
+            pairs = {(run, key) for run in runs.run for key in keys}
+            for suffix in ("gsr_sensitivity", "seed_coverage"):
+                data = pd.read_csv(require(rest / f"{prefix}_{suffix}.tsv"), sep="\t")
+                if len(data) != len(pairs) or set(zip(data.run, data.seed)) != pairs:
+                    raise ValueError(f"Missing or duplicate seed/run in {suffix}")
+            summary_seeds = pd.read_csv(require(rest / f"{prefix}_rest_summary.tsv"), sep="\t")
+            if len(summary_seeds) != len(keys) or set(summary_seeds.seed) != keys:
+                raise ValueError("Resting summary seed inventory mismatch")
+            with np.load(require(rest / f"{prefix}_seed_masks.npz")) as masks:
+                if set(masks.files) != keys | {"area_L", "area_R"}:
+                    raise ValueError("Seed mask inventory mismatch")
+                for row in data.itertuples():
+                    mask = masks[row.seed]
+                    if (mask.dtype != bool or mask.shape != masks[f"area_{row.hemi}"].shape
+                            or mask.sum() != row.vertices or not 5 <= row.valid <= row.vertices
+                            or not 0 <= row.weak <= row.vertices):
+                        raise ValueError(f"Invalid seed coverage for {row.seed} in {row.run}")
             for h in "LR":
                 require(rest / f"{prefix}_hemi-{h}_desc-restSignal.shape.gii")
-                for key, *_ in rs.SEEDS:
+                for key, *_ in rs.seeds_for(sub):
                     require(rest / f"{prefix}_seed-{key}_hemi-{h}_{rs.SUFFIX}")
                     require(surf / f"{prefix}_seed-{key}_surface.png")
     report = require(D / "reports" / f"{prefix}.html")

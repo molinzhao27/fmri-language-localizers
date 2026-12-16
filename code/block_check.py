@@ -11,50 +11,13 @@ import sys
 import nibabel as nib
 import numpy as np
 import pandas as pd
-from nibabel.freesurfer import read_annot, read_geometry
 from nilearn.glm.first_level import make_first_level_design_matrix, run_glm
 from nilearn.glm.contrasts import compute_contrast, expression_to_contrast_vector
-from scipy.spatial import cKDTree
 
 import firstlevel as fl
-import resting_state as rs
+from native_regions import regions
 import surface_glm as sg
 from validate import OUT, session_of
-
-
-def regions(sub, hemi):
-    """Native anatomical ROIs, plus group HCP labels when their fsaverage atlas is available."""
-    fh = hemi.lower() + "h"
-    d = rs.freesurfer_dir(sub)
-    lab, _, names = read_annot(d / "label" / f"{fh}.aparc.annot")
-    names = [x.decode() for x in names]
-    w, f = read_geometry(d / "surf" / f"{fh}.white")
-    p, _ = read_geometry(d / "surf" / f"{fh}.pial")
-    mid = (p + w) / 2
-    triangles = np.linalg.norm(np.cross(mid[f[:, 1]] - mid[f[:, 0]], mid[f[:, 2]] - mid[f[:, 0]]), axis=1) / 2
-    area = np.bincount(f.ravel(), np.repeat(triangles / 3, 3), len(mid))
-    border = np.unique(
-        f[(lab[f] == names.index("postcentral")).any(1) & (lab[f] == names.index("supramarginal")).any(1)]
-    )
-    masks = {"precentral": lab == names.index("precentral")}
-    if len(border):
-        cutoff = mid[border[mid[border, 2] <= np.percentile(mid[border, 2], 20)], 1].mean()
-        for name, key in [("middletemporal", "pMTG"), ("superiortemporal", "pSTG")]:
-            masks[key] = (lab == names.index(name)) & (mid[:, 1] < cutoff)
-    atlas_path = fl.ROOT / "atlases" / "HCP-MMP1" / f"{fh}.HCP-MMP1.annot"
-    if atlas_path.exists():
-        atlas, _, labels = read_annot(atlas_path)
-        ref, _ = read_geometry(d.parent / "fsaverage" / "surf" / f"{fh}.sphere")
-        reg, _ = read_geometry(d / "surf" / f"{fh}.sphere.reg")
-
-        def unit(a):
-            return a / np.linalg.norm(a, axis=1)[:, None]
-
-        idx = cKDTree(unit(ref)).query(unit(reg))[1]
-        for key in ["55b", "6v"]:
-            masks[key] = atlas[idx] == labels.index(f"{hemi}_{key}_ROI".encode())
-        masks["55b_in_precentral"] = masks["55b"] & masks["precentral"]
-    return masks, area
 
 
 def sign_check(values):

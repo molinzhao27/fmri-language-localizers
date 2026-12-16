@@ -1,0 +1,466 @@
+import Foundation
+
+struct PlanningError: LocalizedError, Sendable {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+struct DiscoverResponse: Decodable, Sendable {
+    let derivativesRoot: String
+    let subjects: [SubjectSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case derivativesRoot = "derivatives_root"
+        case subjects
+    }
+}
+
+struct SubjectSummary: Decodable, Sendable {
+    let id: String
+    let anatSession: String?
+    let anatSessions: [String]?
+    let hasSurfaces: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case anatSession = "anat_session"
+        case anatSessions = "anat_sessions"
+        case hasSurfaces = "has_surfaces"
+    }
+
+    var options: [StudyID] {
+        if let sessions = anatSessions, !sessions.isEmpty {
+            return sessions.map { StudyID(subject: id, session: $0) }
+        }
+        return [StudyID(subject: id, session: anatSession)]
+    }
+}
+
+struct StudyID: Sendable, Identifiable, Hashable {
+    let subject: String
+    let session: String?
+    var id: Self { self }
+    var label: String { [subject, session].compactMap { $0 }.joined(separator: " · ") }
+}
+
+struct StudyContext: Sendable {
+    let root: URL
+    let id: StudyID
+    let cache: URL
+    var t1Sha256: String?
+}
+
+struct MeshDescriptor: Decodable, Sendable {
+    let path: String
+    let nVerts: Int
+    let nFaces: Int
+    var flagsPath: String? = nil
+    var native: Bool? = nil
+    var sha256: String? = nil
+    var t1Sha256: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case flagsPath = "flags_path"
+        case nVerts = "n_verts"
+        case nFaces = "n_faces"
+        case native, sha256
+        case t1Sha256 = "t1_sha256"
+    }
+}
+
+struct ContrastItem: Decodable, Identifiable, Sendable {
+    let key: String
+    let label: String
+    let kind: String
+    let hasVolume: Bool
+    let model: String?
+
+    var id: String { key }
+    var displayName: String {
+        guard let model, !model.isEmpty else { return label }
+        let tag: String
+        switch model {
+        case "temporal_gls": tag = "GLS"
+        case "legacy_ar1": tag = "AR(1)"
+        case "rest_fc": tag = "FC"
+        default: tag = model
+        }
+        return "\(label) (\(tag))"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key, label, kind, model
+        case hasVolume = "has_volume"
+    }
+}
+
+struct TaskGroup: Decodable, Identifiable, Sendable {
+    let id: String
+    let label: String
+    let contrasts: [ContrastItem]
+}
+
+struct LoadResponse: Decodable, Sendable {
+    let subject: String
+    let anatSession: String?
+    let t1Sha256: String
+    let t1Shape: [Int]
+    let affine: [[Double]]
+    let centerRAS: [Double]
+    let meshes: [String: MeshDescriptor]
+    let skin: MeshDescriptor?
+    let landmarkNames: [String]?
+    let tasks: [TaskGroup]
+    let viewer: ViewerMetadata?
+    let parcelNames: [String: String]?
+    let defaultMap: String?
+    let hasV17Template: Bool
+    let canBuildNative: Bool?
+    let warnings: [String]?
+
+    var nativeExport: Bool { canBuildNative ?? hasV17Template }
+
+    enum CodingKeys: String, CodingKey {
+        case subject, affine, meshes, skin, tasks, warnings, viewer
+        case parcelNames = "parcel_names"
+        case anatSession = "anat_session"
+        case t1Sha256 = "t1_sha256"
+        case t1Shape = "t1_shape"
+        case centerRAS = "center_ras"
+        case landmarkNames = "landmark_names"
+        case defaultMap = "default_map"
+        case hasV17Template = "has_v17_template"
+        case canBuildNative = "can_build_native"
+    }
+}
+
+struct OverlayResponse: Decodable, Sendable {
+    let key: String
+    let kind: String
+    let unit: String
+    let defaultThreshold: Double
+    let max: Double
+    let overlayL: String?
+    let overlayR: String?
+    let version: String?
+    let defaultVmax: Double?
+    let vmin: Double?
+    let nodataL: String?
+    let nodataR: String?
+    let partialL: String?
+    let partialR: String?
+    let warnings: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case key, kind, unit, max, warnings, version, vmin
+        case defaultVmax = "default_vmax"
+        case nodataL = "nodata_L"
+        case nodataR = "nodata_R"
+        case partialL = "partial_L"
+        case partialR = "partial_R"
+        case defaultThreshold = "default_threshold"
+        case overlayL = "overlay_L"
+        case overlayR = "overlay_R"
+    }
+}
+
+struct GridPoint: Decodable, Equatable, Sendable {
+    let i: Int
+    let j: Int
+    let ras: [Double]
+    let region: String?
+    let z: Double?
+    let inROI: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case i, j, ras, region, z
+        case inROI = "in_roi"
+    }
+}
+
+struct PickResponse: Decodable, Equatable, Sendable {
+    let ras: [Double]
+    let ijk: [Int]
+    let region: String
+    let unit: String?
+    let mapKind: String?
+    let key: String?
+    let threshold: Double?
+    let hemisphere: String?
+    let vertex: Int?
+    let requiresOverrideFlag: Bool?
+    let volumeInROI: Bool?
+    let z: Double?
+    let value: Double?
+    let restR: Double?
+    let runZ: [String: Double?]?
+    let inROI: Bool
+    let depthMM: Double?
+    let axes: [[Double]]
+    let gridPoints: [GridPoint]
+    let gridInVolume: Bool?
+    let nodesOutside: [[Int]]?
+    let surfaceVertex: Int?
+    let surfaceValue: Double?
+    let volumeValue: Double?
+    let zSurface: Double?
+    let zVolume: Double?
+    let surfaceLabel: String?
+    let volumeLabel: String?
+    let mismatch: Bool?
+    let warnings: [String]?
+    let error: String?
+    let mapHash: String?
+    let angleSign: Double?
+    let t1Sha256: String?
+    let axesMethod: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ras, ijk, region, z, unit, value, axes, warnings, error, mismatch
+        case key, threshold, hemisphere, vertex
+        case volumeInROI = "volume_in_roi"
+        case requiresOverrideFlag = "requires_override"
+        case mapKind = "map_kind"
+        case restR = "rest_r"
+        case runZ = "run_z"
+        case inROI = "in_roi"
+        case depthMM = "depth_mm"
+        case gridPoints = "grid_points"
+        case gridInVolume = "grid_in_volume"
+        case nodesOutside = "nodes_outside"
+        case surfaceVertex = "surface_vertex"
+        case surfaceValue = "surface_value"
+        case volumeValue = "volume_value"
+        case zSurface = "z_surface"
+        case zVolume = "z_volume"
+        case surfaceLabel = "surface_label"
+        case volumeLabel = "volume_label"
+        case mapHash = "map_hash"
+        case angleSign = "angle_sign"
+        case axesMethod = "axes_method"
+        case t1Sha256 = "t1_sha256"
+    }
+
+    var statistic: Double? {
+        unit == "r" ? (value ?? restR ?? z) : (value ?? zVolume ?? volumeValue ?? z)
+    }
+    var formattedValue: String { formatStatistic(statistic, unit: unit ?? "z") }
+
+    func requiresOverride(at threshold: Double) -> Bool {
+        requiresOverrideFlag == true || volumeInROI == false || !inROI || (statistic ?? -.infinity) < threshold
+            || (volumeValue ?? zVolume ?? statistic ?? -.infinity) < threshold
+    }
+
+    func notices(at threshold: Double, clickedValue: Double? = nil) -> [String] {
+        var result = warnings ?? []
+        let surface = surfaceValue ?? zSurface ?? clickedValue
+        let volume = volumeValue ?? zVolume ?? statistic
+        if let surface, let volume, (surface >= threshold) != (volume >= threshold) ||
+            formatStatistic(surface, unit: unit ?? "z") != formatStatistic(volume, unit: unit ?? "z") {
+            let text = "Surface \(formatStatistic(surface, unit: unit ?? "z")) · volume \(formatStatistic(volume, unit: unit ?? "z"))"
+            if (surface >= threshold) != (volume >= threshold) {
+                result.append("Threshold disagreement · \(text)")
+            } else {
+                result.append(text)
+            }
+        }
+        if let surfaceLabel, let volumeLabel, surfaceLabel != volumeLabel {
+            result.append("Surface \(surfaceLabel) · volume \(volumeLabel)")
+        } else if mismatch == true {
+            result.append("Surface and volume differ")
+        }
+        return result
+    }
+
+    func validate(key: String, size: Int, threshold: Double) throws {
+        if let error, !error.isEmpty { throw PlanningError(error) }
+        guard (self.key ?? key) == key, abs((self.threshold ?? threshold) - threshold) < 1e-8 else {
+            throw PlanningError("The engine returned another map or threshold.")
+        }
+        let rest = key.hasPrefix("rest/")
+        guard (unit ?? "z") == (rest ? "r" : "z"), mapKind == nil || mapKind == (rest ? "rest" : "task") else {
+            throw PlanningError("This engine cannot evaluate \(key) in the requested units. Reload with an updated engine.")
+        }
+        guard ras.isPoint, ijk.count == 3, statistic?.isFinite == true,
+              axes.count == 3, axes.allSatisfy({ $0.isPoint }),
+              gridPoints.count == size * size, gridPoints.allSatisfy({ $0.ras.isPoint }) else {
+            throw PlanningError("The engine returned an incomplete point or grid.")
+        }
+        guard gridInVolume != false, nodesOutside?.isEmpty != false else {
+            throw PlanningError("The grid extends outside the T1. Reduce its size or spacing.")
+        }
+    }
+}
+
+struct LandmarkDTO: Codable, Equatable, Sendable {
+    let name: String
+    var ras: [Double]?
+    var verified: Bool?
+    var normal: [Double]?
+    var status: String?
+    var reason: String?
+    var source: String?
+}
+
+struct LandmarksResponse: Decodable, Sendable {
+    let landmarks: [LandmarkDTO]
+    let t1_sha256: String?
+    let warnings: [String]?
+    let note: String?
+}
+
+struct LandmarkCheck: Decodable, Sendable {
+    let can_export: Bool?
+    let valid: Bool?
+    let ok: Bool?
+    let error: String?
+    let errors: [String]?
+    let warnings: [String]?
+    let note: String?
+
+    func validate() throws {
+        if let error, !error.isEmpty { throw PlanningError(error) }
+        if let errors, !errors.isEmpty { throw PlanningError(errors.joined(separator: " · ")) }
+        guard valid != false, ok != false else {
+            throw PlanningError(note ?? "Check landmark positions and sides.")
+        }
+    }
+}
+
+struct SlicePlaneInfo: Decodable, Equatable, Sendable {
+    let path: String
+    let box: [Double]
+    let xAxis: Int
+    let yAxis: Int
+    let flipX: Bool
+    var fixedAxis: Int { 3 - xAxis - yAxis }
+
+    init(path: String, box: [Double], xAxis: Int, yAxis: Int, flipX: Bool = false) {
+        self.path = path
+        self.box = box
+        self.xAxis = xAxis
+        self.yAxis = yAxis
+        self.flipX = flipX
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case path, box, axes
+        case xAxis = "x_axis"
+        case yAxis = "y_axis"
+        case flipX = "flip_x"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        box = try c.decode([Double].self, forKey: .box)
+        flipX = try c.decodeIfPresent(Bool.self, forKey: .flipX) ?? false
+        if let axes = try c.decodeIfPresent([Int].self, forKey: .axes), axes.count >= 2 {
+            xAxis = axes[0]
+            yAxis = axes[1]
+        } else {
+            xAxis = try c.decode(Int.self, forKey: .xAxis)
+            yAxis = try c.decode(Int.self, forKey: .yAxis)
+        }
+    }
+}
+
+struct SlicesResponse: Decodable, Sendable {
+    let axial: SlicePlaneInfo
+    let coronal: SlicePlaneInfo
+    let sagittal: SlicePlaneInfo
+    let ijk: [Int]
+    let ras: [Double]
+    let shape: [Int]
+    let affine: [[Double]]
+
+    let key: String?
+    let threshold: Double?
+    let warnings: [String]?
+    var planes: [SlicePlaneInfo] { [axial, coronal, sagittal] }
+
+    // Older CLI builds return PNG paths separately from the per-plane metadata.
+    private struct ViewMeta: Decodable {
+        let box: [Double]
+        let x_axis: Int
+        let y_axis: Int
+        let flip_x: Bool?
+    }
+
+    private enum CodingKeys: CodingKey { case axial, coronal, sagittal, ijk, ras, shape, affine, views, key, threshold, warnings }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decodeIfPresent(String.self, forKey: .key)
+        threshold = try c.decodeIfPresent(Double.self, forKey: .threshold)
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings)
+        ijk = try c.decode([Int].self, forKey: .ijk)
+        ras = try c.decode([Double].self, forKey: .ras)
+        shape = try c.decode([Int].self, forKey: .shape)
+        affine = try c.decode([[Double]].self, forKey: .affine)
+        let views = try c.decodeIfPresent([String: ViewMeta].self, forKey: .views)
+        func plane(_ key: CodingKeys) throws -> SlicePlaneInfo {
+            if let meta = views?[key.stringValue], let path = try? c.decode(String.self, forKey: key) {
+                return .init(path: path, box: meta.box, xAxis: meta.x_axis, yAxis: meta.y_axis, flipX: meta.flip_x ?? false)
+            }
+            return try c.decode(SlicePlaneInfo.self, forKey: key)
+        }
+        axial = try plane(.axial)
+        coronal = try plane(.coronal)
+        sagittal = try plane(.sagittal)
+    }
+}
+
+struct ExportTargetPayload: Encodable, Sendable {
+    let name: String
+    let key: String
+    let region: String
+    let ras: [Double]
+    let threshold: Double
+    let size: Int
+    let spacing: Double
+    let angle: Double
+    let allow_below_threshold: Bool
+    let map_hash: String?
+    let hemisphere: String?
+    let vertex: Int?
+}
+
+struct ExportRequestPayload: Encodable, Sendable {
+    let t1_sha256: String
+    let targets: [ExportTargetPayload]
+    let landmarks: [LandmarkDTO]
+}
+
+struct ExportResponse: Decodable, Sendable {
+    let folder: String
+    let zip: String
+    let hasBsproj: Bool
+    let summary: Summary
+    let warnings: [String]?
+
+    struct Summary: Decodable, Sendable {
+        let targets: Int
+        let grids: Int
+        let landmarks: Int
+        let overlays: Int?
+        let overrides: [String]?
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case folder, zip, summary, warnings
+        case hasBsproj = "has_bsproj"
+    }
+}
+
+struct DemoResponse: Decodable, Sendable {
+    let derivativesRoot: String
+    let subject: String
+
+    enum CodingKeys: String, CodingKey {
+        case derivativesRoot = "derivatives_root"
+        case subject
+    }
+}

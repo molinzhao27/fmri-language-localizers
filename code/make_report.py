@@ -138,6 +138,71 @@ def viewer_page():
     return out
 
 
+def rest_section(sub, rest_dir=None):
+    """Build the resting tables and panels independently of task model selection."""
+    parts = []
+    if rest_dir is None:
+        rest_dir = DERIV / "rest" / f"sub-{sub}"
+    rest_summary = rest_dir / f"sub-{sub}_rest_summary.tsv"
+    if rest_summary.exists():
+        modern = (rest_dir / f"sub-{sub}_gsr_sensitivity.tsv").exists()
+        with rest_summary.open() as f:
+            rrows = list(csv.DictReader(f, delimiter="\t"))
+        parts.append("<h2>Resting-state functional connectivity (hcprest)</h2><p>Task-free seed-based functional "
+                     "connectivity computed on this participant's own cortical surface (5 mm surface smoothing, "
+                     "24 motion params, 10 combined-mask aCompCor, cortical global signal, 0.01–0.10 Hz bandpass, "
+                     "FD &gt; 0.5 mm frame censoring, Fisher-z averaging). "
+                     "<code>split_half_r</code> is the whole-cortex spatial correlation between runs 1 and 2 "
+                     "excluding the seed. Also in the <a href='viewer.html#{sub}'>3D viewer</a> (under "
+                     "<i>Resting-state FC (hcprest)</i>).</p>".format(sub=sub))
+        if modern:
+            parts.append("<p>Joint cosine bandpass and nuisance projection. FD above 0.5 mm or standardized DVARS above 1.5 censors that frame and one adjacent "
+                         "frame on either side. Seed vertices and a 5 mm mesh margin are excluded from spatial "
+                         "comparisons. Hatching uses resting signal in each hemisphere and flags weak signal in "
+                         "either run. Same-visit agreement does not test between-day stability.</p>")
+            with (rest_dir/f"sub-{sub}_gsr_sensitivity.tsv").open() as f:
+                parts.append("<details><summary>Global signal regression and DVARS sensitivity</summary>" +
+                             table(list(csv.DictReader(f,delimiter="\t")), ["run","seed","map_r_with_vs_without_gsr","map_r_with_vs_without_dvars"]) +
+                             "</details>")
+        coverage = rest_dir / f"sub-{sub}_seed_coverage.tsv"
+        if coverage.exists():
+            with coverage.open() as f:
+                entries = list(csv.DictReader(f, delimiter="\t"))
+            parts.append("<p>Seeds use anatomical labels. Posterior MTG and STG use the same anatomical "
+                         "boundary as the production analysis. HCP labels are group atlas projections. "
+                         "The dorsal precentral half is a hand proxy. Overlapping seeds are dependent. "
+                         "This is a native-surface analysis, separate from HCP preprocessing.</p>"
+                         "<details><summary>Seed coverage by run</summary>"
+                         "<p>Counts are cortical vertices. Valid signal exceeds 10% of the hemisphere median. "
+                         "Weak signal is below 40%, including missing coverage.</p>" +
+                         table(entries, ["run", "seed", "hemi", "vertices", "valid", "weak"]) + "</details>")
+        rest_runs_tsv = rest_dir / f"sub-{sub}_rest_runs.tsv"
+        if rest_runs_tsv.exists():
+            with rest_runs_tsv.open() as f:
+                parts.append(table(list(csv.DictReader(f, delimiter="\t")),
+                                   ["run"] + (["pe","residual_dim","startup","std_dvars_thr","additional_frames_dvars"] if modern else []) + ["tr_s", "n_trs", "duration_min", "good_trs", "censored_trs", "fd_mean_mm", "fd_thr_mm"]))
+        parts.append("<p>Task matches and spatial correlations below use the original AR(1) surface maps.</p>" + table(rrows, ["seed", "title", "runs", "total_min", "split_half_r",
+                                               "contra_homolog_mean_r", "contra_homolog_peak_r",
+                                               "pct_cortex_r>0.25", "top_task_match"]))
+        rest_corrob = rest_dir / f"sub-{sub}_rest_task_corrob.tsv"
+        if rest_corrob.exists() and rest_corrob.stat().st_size > 3:
+            with rest_corrob.open() as f:
+                crows = list(csv.DictReader(f, delimiter="\t"))
+            parts.append("<details><summary>Resting-state vs task surface-map spatial correlations (click to expand)</summary>"
+                         + table(crows, ["seed", "task_contrast", "r_whole_cortex", "r_R_precentral",
+                                         "r_L_temporal", "r_R_temporal"]) + "</details>")
+        surface = DERIV / "surface" / f"sub-{sub}"
+        rpngs = [(r["title"], surface / f"sub-{sub}_seed-{r['seed']}_surface.png") for r in rrows]
+        rpngs = [(t, p) for t, p in rpngs if p.exists()]
+        if rpngs:
+            parts.append("<div class='restgrid'>"
+                         + "".join(f"<div><h3>{html.escape(t)}</h3><a href='{rel(p)}'><img src='{rel(p)}'></a></div>"
+                                   for t, p in rpngs)
+                         + "</div>")
+
+    return parts
+
+
 def main(sub):
     out = DERIV / "reports" / f"sub-{sub}.html"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -305,51 +370,7 @@ def main(sub):
                     if png.exists():
                         parts.append(f"<a href='{rel(png)}'><img src='{rel(png)}'></a>")
 
-    rest_dir = DERIV / "rest" / f"sub-{sub}"
-    rest_summary = rest_dir / f"sub-{sub}_rest_summary.tsv"
-    if rest_summary.exists():
-        modern = (rest_dir / f"sub-{sub}_gsr_sensitivity.tsv").exists()
-        with rest_summary.open() as f:
-            rrows = list(csv.DictReader(f, delimiter="\t"))
-        parts.append("<h2>Resting-state functional connectivity (hcprest)</h2><p>Task-free seed-based functional "
-                     "connectivity computed on this participant's own cortical surface (5 mm surface smoothing, "
-                     "24 motion params, 10 combined-mask aCompCor, cortical global signal, 0.01–0.10 Hz bandpass, "
-                     "FD &gt; 0.5 mm frame censoring, Fisher-z averaging). "
-                     "<code>split_half_r</code> is the whole-cortex spatial correlation between runs 1 and 2 "
-                     "excluding the seed. Also in the <a href='viewer.html#{sub}'>3D viewer</a> (under "
-                     "<i>Resting-state FC (hcprest)</i>).</p>".format(sub=sub))
-        if modern:
-            parts.append("<p>Joint cosine bandpass and nuisance projection. FD above 0.5 mm or standardized DVARS above 1.5 censors that frame and one adjacent "
-                         "frame on either side. Seed vertices and a 5 mm mesh margin are excluded from spatial "
-                         "comparisons. Hatching uses resting signal in each hemisphere and flags weak signal in "
-                         "either run. Same-visit agreement does not test between-day stability.</p>")
-            with (rest_dir/f"sub-{sub}_gsr_sensitivity.tsv").open() as f:
-                parts.append("<details><summary>Global signal regression and DVARS sensitivity</summary>" +
-                             table(list(csv.DictReader(f,delimiter="\t")), ["run","seed","map_r_with_vs_without_gsr","map_r_with_vs_without_dvars"]) +
-                             "</details>")
-        rest_runs_tsv = rest_dir / f"sub-{sub}_rest_runs.tsv"
-        if rest_runs_tsv.exists():
-            with rest_runs_tsv.open() as f:
-                parts.append(table(list(csv.DictReader(f, delimiter="\t")),
-                                   ["run"] + (["pe","residual_dim","startup","std_dvars_thr","additional_frames_dvars"] if modern else []) + ["tr_s", "n_trs", "duration_min", "good_trs", "censored_trs", "fd_mean_mm", "fd_thr_mm"]))
-        parts.append("<p>Task matches and spatial correlations below use the original AR(1) surface maps.</p>" + table(rrows, ["seed", "title", "runs", "total_min", "split_half_r",
-                                               "contra_homolog_mean_r", "contra_homolog_peak_r",
-                                               "pct_cortex_r>0.25", "top_task_match"]))
-        rest_corrob = rest_dir / f"sub-{sub}_rest_task_corrob.tsv"
-        if rest_corrob.exists() and rest_corrob.stat().st_size > 3:
-            with rest_corrob.open() as f:
-                crows = list(csv.DictReader(f, delimiter="\t"))
-            parts.append("<details><summary>Resting-state vs task surface-map spatial correlations (click to expand)</summary>"
-                         + table(crows, ["seed", "task_contrast", "r_whole_cortex", "r_R_precentral",
-                                         "r_L_temporal", "r_R_temporal"]) + "</details>")
-        surface = DERIV / "surface" / f"sub-{sub}"
-        rpngs = [(r["title"], surface / f"sub-{sub}_seed-{r['seed']}_surface.png") for r in rrows]
-        rpngs = [(t, p) for t, p in rpngs if p.exists()]
-        if rpngs:
-            parts.append("<div class='restgrid'>"
-                         + "".join(f"<div><h3>{html.escape(t)}</h3><a href='{rel(p)}'><img src='{rel(p)}'></a></div>"
-                                   for t, p in rpngs)
-                         + "</div>")
+    parts.extend(rest_section(sub))
 
     myelin_png = DERIV / "surface" / f"sub-{sub}" / f"sub-{sub}_desc-myelin_surface.png"
     if myelin_png.exists():

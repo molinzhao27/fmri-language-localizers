@@ -1,9 +1,18 @@
-# Everything is excluded except the pipeline code and the shared docs.
+# Everything is excluded except the pipeline code, native viewer, and the shared docs.
 /*
 !/README.md
 !/.gitignore
 !/code/
 !/docs/
+!/viewer/
+
+# Viewer build artifacts, bundles, and exports
+/viewer/.venv/
+/viewer/app/.build/
+/viewer/dist/
+*.bsproj
+*.tmsdata
+*.zip
 
 # OS, caches, virtual environments, and secrets
 __pycache__/

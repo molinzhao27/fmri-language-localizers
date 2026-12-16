@@ -1,0 +1,126 @@
+import AppKit
+import SwiftUI
+
+struct SliceViewerView: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.24)
+            if let frame = state.sliceFrame, let space = state.space {
+                HStack(spacing: 1) {
+                    ForEach(0..<3, id: \.self) { i in
+                        SlicePane(frame: frame, index: i, space: space, marks: state.landmarks, state: state)
+                            .equatable()
+                    }
+                }
+            } else if !state.running.contains(.slices) && !state.running.contains(.overlay) {
+                Button("Reload slices") { state.refreshSlices() }
+                    .controlSize(.small)
+            }
+            if state.running.contains(.slices) {
+                ProgressView().controlSize(.small).padding(10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+private struct SlicePane: View, Equatable {
+    let frame: SliceFrame
+    let index: Int
+    let space: VoxelSpace
+    let marks: [LandmarkEntry]
+    let state: AppState
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.frame === rhs.frame && lhs.index == rhs.index && lhs.marks == rhs.marks && lhs.state === rhs.state
+    }
+
+    var body: some View {
+        let image = frame.images[index]
+        let plane = frame.info.planes[index]
+        GeometryReader { geometry in
+            if let projection = SliceProjection(plane: plane, shape: frame.info.shape,
+                                                pixels: image.size, pane: geometry.size) {
+                let fit = projection.fitRect
+                ZStack(alignment: .topLeading) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.medium)
+                        .frame(width: fit.width, height: fit.height)
+                        .position(x: fit.midX, y: fit.midY)
+                    // Keep landmarks separate from the PNG. A verification or a
+                    // refinement can recolor all views without an engine render.
+                    ForEach(marks) { mark in
+                        if let ras = mark.ras, let voxel = space.voxel(for: ras),
+                           abs(voxel[plane.fixedAxis] - frame.info.ijk[plane.fixedAxis]) <= 3,
+                           let pin = projection.point(for: voxel) {
+                            Circle()
+                                .strokeBorder(mark.verified ? .green : .orange, lineWidth: 2)
+                                .frame(width: 9, height: 9)
+                                .shadow(color: .black, radius: 1)
+                                .position(pin)
+                        }
+                    }
+                    SliceInput(onClick: { point in
+                        guard state.sliceFrame === frame, state.requestedSlice == nil,
+                              let clicked = projection.voxel(at: point, current: frame.info.ijk),
+                              let ras = space.ras(for: clicked) else { return }
+                        state.moveCrosshair(to: ras)
+                    }, onStep: { delta in
+                        state.stepSlice(axis: plane.fixedAxis, delta: delta)
+                    })
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                }
+            }
+        }
+        .clipped()
+    }
+}
+
+private struct SliceInput: NSViewRepresentable {
+    let onClick: (CGPoint) -> Void
+    let onStep: (Int) -> Void
+
+    func makeNSView(context: Context) -> InputView { InputView() }
+    func updateNSView(_ view: InputView, context: Context) {
+        view.onClick = onClick
+        view.onStep = onStep
+    }
+
+    final class InputView: NSView {
+        var onClick: ((CGPoint) -> Void)?
+        var onStep: ((Int) -> Void)?
+        private var residual: CGFloat = 0
+        private var down: CGPoint?
+        override var isFlipped: Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            down = convert(event.locationInWindow, from: nil)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            defer { down = nil }
+            if let down, hypot(point.x - down.x, point.y - down.y) < 6 { onClick?(point) }
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            guard event.momentumPhase.isEmpty else { return }
+            if event.phase == .began { residual = 0 }
+            let delta = event.scrollingDeltaY
+            if !event.hasPreciseScrollingDeltas {
+                if delta != 0 { onStep?(delta > 0 ? 1 : -1) }
+                return
+            }
+            residual += delta
+            let steps = Int(residual / 10)
+            if steps != 0 {
+                residual -= CGFloat(steps) * 10
+                onStep?(steps)
+            }
+        }
+    }
+}

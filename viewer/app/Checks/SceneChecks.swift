@@ -1,0 +1,345 @@
+import AppKit
+import SceneKit
+import SwiftUI
+import simd
+
+@MainActor
+private func findScene(_ parent: NSView) -> CorticalSCNView? {
+    if let view = parent as? CorticalSCNView { return view }
+    for child in parent.subviews {
+        if let scene = findScene(child) { return scene }
+    }
+    return nil
+}
+
+@MainActor
+private func popupControls(_ parent: NSView) -> [NSPopUpButton] {
+    if let popup = parent as? NSPopUpButton { return [popup] }
+    return parent.subviews.flatMap { popupControls($0) }
+}
+
+@MainActor
+private func save(_ image: NSImage, name: String) throws {
+    guard let path = ProcessInfo.processInfo.environment["CHECK_RENDER_DIR"],
+          let data = image.tiffRepresentation, let rep = NSBitmapImageRep(data: data),
+          let png = rep.representation(using: .png, properties: [:]) else { return }
+    try png.write(to: URL(fileURLWithPath: path).appendingPathComponent("\(name).png"))
+}
+
+@MainActor
+private func capture(_ host: NSView, _ name: String) throws {
+    guard ProcessInfo.processInfo.environment["CHECK_RENDER_DIR"] != nil,
+          let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+    // AppKit's cacheDisplay omits the Metal drawable. Supply the actual
+    // SceneKit frame beneath the SwiftUI controls for the offscreen capture.
+    let drawable = NSImageView()
+    if let view = findScene(host) {
+        drawable.frame = view.bounds
+        drawable.image = view.snapshot()
+        drawable.imageScaling = .scaleAxesIndependently
+        view.addSubview(drawable, positioned: .below, relativeTo: nil)
+    }
+    defer { drawable.removeFromSuperview() }
+    host.cacheDisplay(in: host.bounds, to: bitmap)
+    let image = NSImage(size: host.bounds.size)
+    image.addRepresentation(bitmap)
+    try save(image, name: name)
+}
+
+@MainActor
+func checkOverlayMenus(_ state: AppState) async throws {
+    let host = NSHostingView(rootView: ContentView().environment(state))
+    let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 960, height: 620), styleMask: .borderless,
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.ignoresMouseEvents = true
+    window.alphaValue = 0
+    window.contentView = host
+    window.orderBack(nil)
+    defer { window.orderOut(nil); window.close() }
+
+    for (mode, fields) in [(OverlayMode.task, ["Subject", "Task", "Condition 1", "Condition 2", "Model"]),
+                           (.rest, ["Subject", "Task", "Seed"]), (.myelin, ["Subject", "Task"])] {
+        try await Task.sleep(for: .milliseconds(100))
+        host.layoutSubtreeIfNeeded()
+        let controls = popupControls(host)
+        try expect(state.mode == mode && Set(controls.compactMap { $0.accessibilityLabel() }) == Set(fields),
+                   "Unexpected controls for \(mode)")
+        if mode == .task {
+            let model = controls.first { $0.accessibilityLabel() == "Model" }
+            try expect(model?.itemTitles == ModelName.order.map(ModelName.label), "Model menu omitted fitted versions")
+        }
+        try capture(host, "controls-\(mode)")
+        if mode == .myelin { break }
+        guard let task = controls.first(where: { $0.accessibilityLabel() == "Task" }) else {
+            throw PlanningError("Missing task picker")
+        }
+        task.selectItem(withTitle: mode == .task ? "Resting-state FC" : "Myelin (T1w/T2w)")
+        try expect(task.sendAction(task.action, to: task.target), "Native task choice")
+        try await settle(state, "native task menu")
+    }
+    print("Hosted task, seed and myelin controls passed at minimum window size")
+}
+
+@MainActor
+func checkScene(_ state: AppState) async throws {
+    let host = NSHostingView(rootView: ContentView().environment(state))
+    let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 1280, height: 800), styleMask: [.titled, .resizable],
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.ignoresMouseEvents = true
+    window.alphaValue = 0
+    window.contentView = host
+    window.orderBack(nil)
+    defer { window.orderOut(nil); window.close() }
+    host.layoutSubtreeIfNeeded()
+    try await Task.sleep(for: .milliseconds(250))
+    guard let view = findScene(host), let scene = view.scene, let camera = view.pointOfView,
+          let meshes = state.meshes,
+          let cortex = scene.rootNode.childNode(withName: "cortex_L", recursively: true),
+          let other = scene.rootNode.childNode(withName: "cortex_R", recursively: true),
+          let marker = scene.rootNode.childNode(withName: "selection", recursively: true),
+          let targets = scene.rootNode.childNode(withName: "targets", recursively: true),
+          let previewNode = scene.rootNode.childNode(withName: "preview", recursively: true),
+          let scalp = scene.rootNode.childNode(withName: "scalp", recursively: true),
+          let pins = scene.rootNode.childNode(withName: "landmarks", recursively: true) else {
+        throw PlanningError("Hosted 3D scene is incomplete.")
+    }
+    try save(view.snapshot(), name: "cortex")
+    try capture(host, "window")
+    func sync() { view.sync(SceneSnapshot(state, meshes: meshes)) }
+    let geometry = cortex.geometry
+    let otherGeometry = other.geometry
+    let initialTransform = camera.simdTransform
+    let center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+    let p = CGPoint(x: center.x + 8.25, y: center.y + 62.75)
+    try expect(!state.tmsMode && pins.isHidden && targets.isHidden && marker.isHidden && state.placedCount == 0,
+               "TMS controls or markers leaked into viewer")
+    try expect(view.bounds.width == host.bounds.width - 287, "286 pt fixed sidebar and divider")
+    try expect(camera.camera?.fieldOfView == 30 && camera.camera?.projectionDirection == .vertical, "Vertical FOV")
+    let lights = scene.rootNode.childNodes.compactMap(\.light)
+    let keyLightNode = camera.childNodes.first { $0.light != nil }
+    try expect(lights.count == 1 && lights[0].type == .ambient && lights[0].intensity == 320 &&
+               camera.childNodes.compactMap(\.light).count == 1 && keyLightNode?.light?.intensity == 780 &&
+               keyLightNode.map { simd_dot($0.simdWorldFront, camera.simdWorldFront) > 0.9999 } == true,
+               "Web lighting rig")
+    state.setSurface(.skin)
+    state.setViewMode(.split)
+    state.armLandmark(state.landmarks[0].name)
+    try expect(state.surface == .cortex && state.viewMode == .surface3D && state.placingLandmark == nil, "Viewer gating")
+    view.pick(at: p)
+    sync()
+    guard let selection = state.selection, selection.hemisphere == "R" else { throw PlanningError("No viewer selection") }
+    try expect(marker.simdPosition == SIMD3<Float>(selection.point) && !marker.isHidden &&
+               marker.geometry?.firstMaterial?.readsFromDepthBuffer == true && (marker.geometry as? SCNSphere)?.radius == 1.2 &&
+               state.preview == nil, "Immediate pial marker")
+    try await settle(state, "inspect")
+    if state.loaded?.viewer != nil {
+        try expect(state.inspection?.vertex == selection.vertex && state.inspection?.hemisphere == "R" &&
+                   state.inspection?.values.isEmpty == false, "No inspected task values")
+    }
+    try capture(host, "viewer-pick")
+    let menus = popupControls(host)
+    try expect(menus.count >= 4 && menus.allSatisfy { $0.bounds.width > 240 && $0.bounds.width < 260 },
+               "Sidebar picker widths \(menus.map { $0.bounds.width })")
+    guard let first = menus.first(where: { $0.accessibilityLabel() == "Condition 1" }) else {
+        throw PlanningError("Condition menu is unavailable")
+    }
+    let originalIndex = first.indexOfSelectedItem
+    first.selectItem(at: 1 - originalIndex)
+    try expect(first.sendAction(first.action, to: first.target) && state.sign == -1, "Native condition picker action")
+    try await Task.sleep(for: .milliseconds(80))
+    try expect(first.indexOfSelectedItem == 1 - originalIndex, "Condition menu did not reflect the reversed direction")
+    first.selectItem(at: originalIndex)
+    try expect(first.sendAction(first.action, to: first.target) && state.sign == 1, "Return to stored direction")
+    try await Task.sleep(for: .milliseconds(80))
+    try expect(first.indexOfSelectedItem == originalIndex, "Condition menu did not follow the active map")
+    let beforeValue = state.readout?.values.first?.value
+    let overlayID = state.overlay?.id
+    state.swapConditions()
+    sync()
+    try expect(state.sign == -1 && state.overlay?.id == overlayID && state.running.isEmpty &&
+               state.readout?.values.first?.value == beforeValue.map { -$0 }, "Swap reloaded map or stale sign")
+    state.swapConditions()
+    sync()
+    let clock = ContinuousClock()
+    let before = clock.now
+    for n in 0..<128 {
+        state.setThreshold(Double(n % 81) / 10)
+        state.setVmax(4 + Double(n % 33) * 0.5)
+        state.showHatch.toggle()
+        state.swapConditions()
+        sync()
+        try expect(cortex.geometry === geometry && other.geometry === otherGeometry && state.overlay?.id == overlayID,
+                   "Uniform update rebuilt cortex geometry")
+    }
+    print(String(format: "128 threshold/scale/sign/hatch changes %.2f ms · 0 geometry rebuilds",
+                 elapsedMS(before.duration(to: clock.now))))
+    state.setThreshold(3.1)
+    state.setVmax(10)
+    state.setMeasuring(true)
+    sync()
+    try expect(marker.isHidden, "Marker visible while measuring")
+    let q = CGPoint(x: center.x - 80.5, y: center.y - 48.125)
+    for point in [p, q] {
+        view.pick(at: point)
+        sync()
+        guard let endpoint = state.endpoints.last, let screen = view.projection.project(endpoint.point) else {
+            throw PlanningError("Missing ruler endpoint")
+        }
+        try expect(hypot(screen.x - point.x, screen.y - point.y) < 1e-8, "Ruler snapped to a vertex")
+    }
+    guard let ruler = view.layer?.sublayers?.first(where: { $0.name == "RulerOverlay" }),
+          let pill = ruler.sublayers?.last,
+          let label = pill.sublayers?.first as? CATextLayer else { throw PlanningError("Missing ruler layer") }
+    try expect(!ruler.isHidden && state.endpoints.count == 2, "Ruler failed to draw")
+    let mm = simd_distance(state.endpoints[0].point, state.endpoints[1].point)
+    try expect(label.string as? String == RulerOverlay.text(mm) && RulerOverlay.text(50) == "5.00 cm" &&
+               RulerOverlay.text(49) == "49.0 mm", "Ruler units")
+    if ProcessInfo.processInfo.environment["CHECK_RENDER_DIR"] != nil {
+        let image = NSImage(size: view.bounds.size)
+        image.lockFocus()
+        view.snapshot().draw(in: view.bounds)
+        if let context = NSGraphicsContext.current?.cgContext { ruler.render(in: context) }
+        image.unlockFocus()
+        try save(image, name: "ruler")
+    }
+    let labelPosition = pill.position
+    let endpoints = state.endpoints
+    let down = view.convert(p, to: nil)
+    let drag = CGPoint(x: down.x + 27, y: down.y - 20)
+    func event(_ type: NSEvent.EventType, _ location: CGPoint) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 1, windowNumber: window.windowNumber,
+                          context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    }
+    view.mouseDown(with: event(.leftMouseDown, down))
+    view.mouseDragged(with: event(.leftMouseDragged, drag))
+    view.mouseUp(with: event(.leftMouseUp, drag))
+    try expect(pill.position != labelPosition && state.endpoints == endpoints, "Ruler did not follow orbit")
+    view.rightMouseDown(with: event(.rightMouseDown, down))
+    view.rightMouseDragged(with: event(.rightMouseDragged, drag))
+    view.rightMouseUp(with: event(.rightMouseUp, drag))
+    try expect(label.string as? String == RulerOverlay.text(mm), "Pan changed measured distance")
+    state.triggerCamera(.overview)
+    sync()
+    state.hemisphere = .left
+    sync()
+    try expect(ruler.isHidden && other.isHidden && !cortex.isHidden, "Hidden hemisphere leaked ruler")
+    state.hemisphere = []
+    sync()
+    view.pick(at: center)
+    try expect(state.endpoints == endpoints, "Hidden mesh intercepted click")
+    state.hemisphere = .both
+    state.setMeasuring(false)
+    sync()
+    try expect(!ruler.isHidden, "Completed ruler should persist")
+    state.endpoints.removeAll()
+    state.setTMSMode(true)
+    try await settle(state, "TMS activation")
+    sync()
+    try expect(ruler.isHidden && !targets.isHidden && marker.isHidden && state.placedCount == 4, "TMS activation")
+    try expect(pins.childNodes.filter { $0.geometry is SCNSphere }.count == 4, "Four proposed pins")
+    for mode in [ViewMode.slices, .split, .surface3D] {
+        state.setViewMode(mode)
+        try await settle(state, "change view")
+        try await Task.sleep(for: .milliseconds(80))
+        host.layoutSubtreeIfNeeded()
+        try expect(findScene(host) === view && view.pointOfView === camera, "Recreated scene or camera")
+        try expect(simd_equal(camera.simdTransform, initialTransform), "Mode switch changed camera")
+        if mode == .split { try capture(host, "split") }
+    }
+    state.setSurface(.both)
+    state.triggerCamera(.leftEar)
+    try await Task.sleep(for: .milliseconds(330))
+    try save(view.snapshot(), name: "both")
+    try expect(scalp.geometry?.firstMaterial?.writesToDepthBuffer == false &&
+               abs((scalp.geometry?.firstMaterial?.transparency ?? 0) - 0.35) < 1e-5, "Translucent skin")
+    let cortexStart = clock.now
+    view.pick(at: p)
+    let cortexElapsed = elapsedMS(cortexStart.duration(to: clock.now))
+    try expect(state.preview?.hit.hemisphere == "L" && state.preview?.hit.vertex != nil, "Hit cortex through skin")
+    let firstHit = state.preview!.hit
+    try await settle(state, "3D vertex pick")
+    try expect(state.preview?.pick?.vertex == firstHit.vertex, "Pick lost the clicked vertex")
+    sync()
+    guard let validated = state.preview?.pick, let onScreen = view.projection.project(firstHit.ras.vector) else {
+        throw PlanningError("Missing validated pick")
+    }
+    try expect(hypot(onScreen.x - p.x, onScreen.y - p.y) < 1e-8 && previewNode.simdPosition == firstHit.ras.vectorF &&
+               state.crosshair == validated.ras && simd_distance(firstHit.ras.vector, validated.ras.vector) > 0.01,
+               "Preview shifted to the validated voxel")
+    try capture(host, "hud")
+    state.addPreviewTarget(size: 1)
+    if state.overrideSize == 1 { state.addPreviewTarget(size: 1, confirmedControl: true) }
+    guard let point = state.selectedTarget else { throw PlanningError("Failed to add 3D point") }
+    try expect(point.markerRAS == firstHit.ras && point.payload.ras == validated.ras, "Pin and export were conflated")
+    state.selectTarget(nil)
+    sync()
+    view.pick(at: CGPoint(x: p.x + 6, y: p.y))
+    try expect(state.selectedTargetID == point.id && state.preview == nil, "Pin selection radius")
+    state.deleteTarget(point.id)
+    state.clearPreview()
+    state.setSurface(.skin)
+    state.triggerCamera(.face)
+    try await Task.sleep(for: .milliseconds(330))
+    try save(view.snapshot(), name: "skin")
+    try expect(scalp.geometry?.firstMaterial?.writesToDepthBuffer == true &&
+               scalp.geometry?.firstMaterial?.transparency == 1, "Opaque skin")
+    let original = state.landmarks
+    let name = original[0].name
+    state.armLandmark(name)
+    try await Task.sleep(for: .milliseconds(330))
+    _ = view.snapshot()
+    let skinStart = clock.now
+    view.pick(at: p)
+    let skinElapsed = elapsedMS(skinStart.duration(to: clock.now))
+    print(String(format: "First cortex hit %.2f ms; first skin hit %.2f ms", cortexElapsed, skinElapsed))
+    try expect(state.landmarks[0].source == "manual" && !state.landmarks[0].verified && state.preview == nil,
+               "Skin-only landmark hit")
+    let anchor = state.landmarks[0].ras!.vector
+    let projected = view.projection.project(anchor)!
+    try expect(hypot(projected.x - p.x, projected.y - p.y) < 1e-8, "Landmark parallax")
+    for i in original.indices.dropFirst() {
+        state.armLandmark(original[i].name)
+        sync()
+        let cursor = CGPoint(x: center.x + 1.875 * Double(i), y: center.y - 2.25 * Double(i))
+        view.pick(at: cursor)
+        guard state.landmarks[i].source == "manual", !state.landmarks[i].verified,
+              let placed = state.landmarks[i].ras, let screen = view.projection.project(placed.vector) else {
+            throw PlanningError("Missing manual skin placement for \(original[i].name)")
+        }
+        try expect(hypot(screen.x - cursor.x, screen.y - cursor.y) < 1e-8, "Off-center skin landmark moved")
+    }
+    print("All four manually placed skin landmarks reprojected within 1e-8 pt")
+    state.cancelLandmark()
+    state.landmarks = original
+    state.checkLandmarks()
+    state.setSurface(.cortex)
+    state.triggerCamera(.leftEar)
+    try await settle(state, "scene reset")
+    state.pickCortex(SurfaceHit(ras: [-48, -2, 26]))
+    try await settle(state, "3D grid preview")
+    state.addPreviewTarget(size: 5)
+    try await settle(state, "3D grid add")
+    try await Task.sleep(for: .milliseconds(280))
+    let target = state.selectedTarget!
+    guard let group = scene.rootNode.childNode(withName: "target_\(target.id)", recursively: true) else {
+        throw PlanningError("No rendered grid")
+    }
+    let primitives = group.childNodes
+    try expect(primitives.filter { !$0.isHidden && $0.geometry is SCNSphere }.count == 25, "Visible grid markers")
+    try save(view.snapshot(), name: "grid")
+    state.setGridEditing(true, id: target.id)
+    for n in 0...72 { state.editGrid(target.id, spacing: 7, angle: Double(n * 5)) }
+    state.editGrid(target.id, angle: 45)
+    try await Task.sleep(for: .milliseconds(60))
+    try expect(group.childNodes.elementsEqual(primitives, by: { $0 === $1 }), "Grid drag replaced scene nodes")
+    try expect(state.running.isEmpty, "Grid drag queued engine work")
+    try save(view.snapshot(), name: "grid-drag")
+    state.setGridEditing(false, id: target.id)
+    try await settle(state, "rendered grid sync")
+    state.deleteTarget(target.id)
+    state.undoManager?.removeAllActions(withTarget: state)
+    state.triggerCamera(.overview)
+    print("Hosted viewer/TMS gating, ruler, camera persistence, cortex/skin, pin anchoring and validated voxel checks passed")
+}

@@ -1,0 +1,772 @@
+"""Validated native cortical meshes, overlays, vertex selection and FC ribbon projection."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import nibabel as nib
+from nibabel.affines import apply_affine
+import numpy as np
+from scipy import ndimage as ndi
+from scipy.interpolate import RegularGridInterpolator
+from scipy.spatial import cKDTree
+
+from brainsight_plan import LABELS, NAMES, Study, Volume, as_ras, cached, read_image, require
+import brainsight_sources as src
+
+
+def _compute_vertex_normals(verts: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute area-weighted unit outward vertex normals; flip winding if inward."""
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int32).copy()
+    v0 = v[f[:, 0]]
+    v1 = v[f[:, 1]]
+    v2 = v[f[:, 2]]
+    face_normals = np.cross(v1 - v0, v2 - v0)
+    normals = np.zeros_like(v, dtype=np.float64)
+    np.add.at(normals, f[:, 0], face_normals)
+    np.add.at(normals, f[:, 1], face_normals)
+    np.add.at(normals, f[:, 2], face_normals)
+    lengths = np.linalg.norm(normals, axis=1, keepdims=True)
+    lengths = np.where(lengths > 1e-12, lengths, 1.0)
+    normals /= lengths
+    center = v.mean(axis=0)
+    if float(np.mean(np.sum((v - center) * normals, axis=1))) < 0.0:
+        normals = -normals
+        f = f[:, [0, 2, 1]]
+    return normals.astype(np.float32), f.astype(np.int32)
+
+
+def _compute_curvature_sulc(verts: np.ndarray, faces: np.ndarray, normals: np.ndarray) -> np.ndarray:
+    """Estimate sulcal shading in [0, 1] from local normal-projected height over smoothed neighbors."""
+    n = len(verts)
+    if n == 0 or len(faces) == 0:
+        return np.full(n, 0.5, dtype=np.float32)
+    edges = np.vstack([
+        faces[:, [0, 1]],
+        faces[:, [1, 2]],
+        faces[:, [2, 0]],
+        faces[:, [1, 0]],
+        faces[:, [2, 1]],
+        faces[:, [0, 2]],
+    ])
+    src = edges[:, 0]
+    dst = edges[:, 1]
+    deg = np.bincount(src, minlength=n).astype(np.float64)
+    deg = np.where(deg > 0, deg, 1.0)
+    smooth = verts.astype(np.float64).copy()
+    for _ in range(4):
+        acc = np.zeros_like(smooth)
+        np.add.at(acc, src, smooth[dst])
+        smooth = 0.5 * smooth + 0.5 * (acc / deg[:, None])
+    height = np.sum((verts.astype(np.float64) - smooth) * normals.astype(np.float64), axis=1)
+    lo, hi = np.percentile(height, [2.0, 98.0])
+    if hi - lo < 1e-6:
+        return np.full(n, 0.5, dtype=np.float32)
+    shading = np.clip((height - lo) / (hi - lo), 0.0, 1.0)
+    return shading.astype(np.float32)
+
+
+def _load_sulcal_shading(study, hemi, verts, faces, normals):
+    path = src.find_surface_file(study.deriv, study.subject, hemi, "sulc", study.anat_session)
+    fs_hemi = hemi.lower() + "h"
+    for native in (True, False):
+        if not native:
+            path = src.find_freesurfer_file(study.deriv, study.subject, f"surf/{fs_hemi}.sulc",
+                                           study.anat_session, len(verts))
+        if path is None:
+            continue
+        try:
+            values = _read_shape_gii(path) if native else nib.freesurfer.read_morph_data(str(path))
+        except (ValueError, OSError, nib.filebasedimages.ImageFileError):
+            continue
+        sulc = np.asarray(values, dtype=np.float64)
+        if len(sulc) == len(verts) and np.isfinite(sulc).all():
+            # Positive in sulcal fundi in both native formats.
+            scale = max(0.5 * float(np.std(sulc)), 1e-6)
+            return np.clip(0.70 - 0.13 * np.tanh(sulc / scale), 0., 1.).astype(np.float32)
+    return _compute_curvature_sulc(verts, faces, normals)
+
+
+TASK_WEAK, MEDIAL_WALL, REST_WEAK = 1, 2, 4
+
+
+def vertex_flags(study, h):
+    mesh = hemisphere(study, h)
+    if mesh.flags is not None:
+        return mesh.flags
+    n = len(mesh.verts)
+    cortex = np.ones(n, dtype=bool)
+    if mesh.native:
+        mask = src.find_surface_file(study.deriv, study.subject, h, "cortex", study.anat_session)
+        if mask:
+            cortex = _read_shape_gii(mask) > 0
+            require(len(cortex) == n, f"{mask.name}: vertex count mismatch")
+        elif study.has_atlas or np.any(mesh.labels):
+            cortex = mesh.labels != 0
+    flags = (~cortex).astype(np.uint8) * MEDIAL_WALL
+    if mesh.native:
+        for kind, bit in (("boldSignal", TASK_WEAK), ("restSignal", REST_WEAK)):
+            path = src.metric_path(study, h, kind)
+            if path.is_file():
+                ratio = _read_shape_gii(path)
+                require(len(ratio) == n, f"{path.name}: vertex count mismatch")
+                flags[cortex & (ratio < .4)] |= bit
+    flags.flags.writeable = False
+    mesh.flags = flags
+    return flags
+
+
+def _load_aparc_labels(
+    study: Study,
+    hemi: str,
+    verts: np.ndarray,
+    normals: np.ndarray,
+    midthickness_verts: np.ndarray | None,
+) -> tuple[np.ndarray, Path | None]:
+    n = len(verts)
+    fs_hemi = "lh" if hemi == "L" else "rh"
+    annot_path = src.find_freesurfer_file(study.deriv, study.subject, f"label/{fs_hemi}.aparc.annot",
+                                             study.anat_session, n)
+    if annot_path is not None:
+        try:
+            study.hashes([annot_path])
+            annot_ids, _, annot_names = nib.freesurfer.read_annot(str(annot_path))
+            if len(annot_ids) == n:
+                lut = np.zeros(len(annot_names), dtype=np.int32)
+                for idx, raw_name in enumerate(annot_names):
+                    name = raw_name.decode("utf-8", errors="ignore") if isinstance(raw_name, bytes) else str(raw_name)
+                    lut[idx] = LABELS.get(f"{hemi}-{name}", 0)
+                out = np.zeros(n, dtype=np.int32)
+                valid = (annot_ids >= 0) & (annot_ids < len(lut))
+                out[valid] = lut[annot_ids[valid]]
+                if np.any(out > 0):
+                    return out, annot_path
+        except (ValueError, IndexError, OSError):
+            pass
+
+    inv_aff = np.linalg.inv(study.ref.affine)
+    shape = np.array(study.labels.shape, dtype=int)
+    valid_min, valid_max = (1001, 1035) if hemi == "L" else (2001, 2035)
+    cc_id = 1004 if hemi == "L" else 2004
+
+    def _sample_pts(pts: np.ndarray) -> np.ndarray:
+        ijk = np.rint(apply_affine(inv_aff, pts)).astype(int)
+        ijk = np.clip(ijk, 0, shape - 1)
+        vals = study.labels[ijk[:, 0], ijk[:, 1], ijk[:, 2]].astype(np.int32)
+        ok = (vals >= valid_min) & (vals <= valid_max) & (vals != cc_id)
+        return np.where(ok, vals, 0).astype(np.int32)
+
+    if midthickness_verts is not None and len(midthickness_verts) == n:
+        out = _sample_pts(midthickness_verts)
+    else:
+        out = _sample_pts(verts - 1.0 * normals)
+
+    missing = out == 0
+    if np.any(missing):
+        for depth in (2.0, 0.5, 0.0, 3.0):
+            if not np.any(missing):
+                break
+            fill = _sample_pts(verts[missing] - depth * normals[missing])
+            out[missing] = fill
+            missing = out == 0
+    return out, None
+
+
+def _read_gifti_surface(path):
+    gii = nib.load(str(path))
+    coords = None
+    faces = None
+    coords_darray = None
+    for da in gii.darrays:
+        if da.intent == nib.nifti1.intent_codes["NIFTI_INTENT_POINTSET"]:
+            coords = np.asarray(da.data, dtype=np.float32)
+            coords_darray = da
+        elif da.intent == nib.nifti1.intent_codes["NIFTI_INTENT_TRIANGLE"]:
+            faces = np.asarray(da.data, dtype=np.int32)
+    require(coords is not None and faces is not None, f"Invalid GIFTI surface: {path.name}")
+    require(coords.ndim == 2 and coords.shape[1] == 3, f"Bad vertex array in {path.name}")
+    require(faces.ndim == 2 and faces.shape[1] == 3, f"Bad triangle array in {path.name}")
+
+    require(len(coords) > 0 and np.isfinite(coords).all() and len(faces) > 0
+            and faces.min() >= 0 and faces.max() < len(coords), f"Bad geometry in {path.name}")
+    transform = None
+    if coords_darray.coordsys is not None:
+        matrix = np.asarray(coords_darray.coordsys.xform, dtype=float)
+        require(matrix.shape == (4, 4) and np.isfinite(matrix).all(), f"Invalid transform in {path.name}")
+        if not np.allclose(matrix, np.eye(4), atol=1e-5):
+            transform = matrix
+    return coords, faces, transform
+
+
+def _icosphere(subdivisions: int = 4) -> tuple[np.ndarray, np.ndarray]:
+    phi = (1.0 + np.sqrt(5.0)) / 2.0
+    verts = np.array(
+        [
+            [-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
+            [0, -1, phi], [0, 1, phi], [0, -1, -phi], [0, 1, -phi],
+            [phi, 0, -1], [phi, 0, 1], [-phi, 0, -1], [-phi, 0, 1],
+        ],
+        dtype=np.float64,
+    )
+    verts /= np.linalg.norm(verts, axis=1, keepdims=True)
+    faces = np.array(
+        [
+            [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+            [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+            [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+            [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+        ],
+        dtype=np.int32,
+    )
+    for _ in range(subdivisions):
+        mid_cache: dict[tuple[int, int], int] = {}
+        new_verts = list(verts)
+        new_faces = []
+
+        def midpoint(a: int, b: int) -> int:
+            key = (a, b) if a < b else (b, a)
+            if key in mid_cache:
+                return mid_cache[key]
+            m = 0.5 * (new_verts[a] + new_verts[b])
+            m /= np.linalg.norm(m)
+            idx = len(new_verts)
+            new_verts.append(m)
+            mid_cache[key] = idx
+            return idx
+
+        for a, b, c in faces:
+            ab = midpoint(int(a), int(b))
+            bc = midpoint(int(b), int(c))
+            ca = midpoint(int(c), int(a))
+            new_faces.extend([(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)])
+        verts = np.asarray(new_verts, dtype=np.float64)
+        faces = np.asarray(new_faces, dtype=np.int32)
+    return verts, faces
+
+
+def _fallback_hemi_mesh(study: Study, hemi: str) -> tuple[np.ndarray, np.ndarray]:
+    """Build a smooth fallback hemisphere mesh directly from the brain mask if pial.surf.gii is absent."""
+    mask = ((study.labels >= 1001) & (study.labels <= 1035)) if hemi == "L" else ((study.labels >= 2001) & (study.labels <= 2035))
+    vox = np.argwhere(mask)
+    require(len(vox) > 0, f"No cortical voxels for hemisphere {hemi}")
+    ras_pts = apply_affine(study.ref.affine, vox)
+    center = ras_pts.mean(axis=0)
+    dirs, faces = _icosphere(3)
+    inv_aff = np.linalg.inv(study.ref.affine)
+    shape = np.array(study.ref.shape, dtype=int)
+    # Raycast outward from hemisphere centroid through brain mask
+    hemi_mask = study.brain.copy()
+    mid_x = int(round(ndi.center_of_mass(study.brain)[0]))
+    mid_x = int(np.clip(mid_x, 1, shape[0] - 2))
+    if hemi == "L":
+        hemi_mask[mid_x:, :, :] = False
+    else:
+        hemi_mask[:mid_x, :, :] = False
+    if not hemi_mask.any():
+        hemi_mask = study.brain
+    steps = np.linspace(0.0, 95.0, 191)
+    verts = np.empty_like(dirs)
+    for idx, d in enumerate(dirs):
+        pts = center[None, :] + steps[:, None] * d[None, :]
+        ijk = np.rint(apply_affine(inv_aff, pts)).astype(int)
+        inb = np.all((ijk >= 0) & (ijk < shape), axis=1)
+        ijk_c = np.clip(ijk, 0, shape - 1)
+        inside = inb & hemi_mask[ijk_c[:, 0], ijk_c[:, 1], ijk_c[:, 2]]
+        hit = np.nonzero(inside)[0]
+        r = steps[hit[-1]] if len(hit) else 10.0
+        verts[idx] = center + r * d
+    return verts.astype(np.float32), faces.astype(np.int32)
+
+
+
+@dataclass
+class Hemisphere:
+    verts: np.ndarray
+    normals: np.ndarray
+    faces: np.ndarray
+    mid: np.ndarray
+    labels: np.ndarray
+    tree: cKDTree
+    files: tuple
+    native: bool
+    measured_mid: bool
+    alignment: float | None
+    sulc: np.ndarray | None = None
+    flags: np.ndarray | None = None
+    white: np.ndarray | None = None
+
+    def shading(self, study, h):
+        if self.sulc is None:
+            self.sulc = _load_sulcal_shading(study, h, self.verts, self.faces, self.normals)
+        return self.sulc
+
+
+def hemisphere(study, h):
+    require(h in ("L", "R"), "Use hemisphere L or R")
+    if h in study.hemispheres:
+        return study.hemispheres[h]
+
+    def surface(kind):
+        return src.find_surface_file(study.deriv, study.subject, h, kind, study.anat_session)
+
+    pial = surface("pial")
+    files = []
+    alignment = None
+    measured = False
+    white = None
+    if pial is None:
+        require(study.has_atlas, f"No native cortical mesh or atlas for hemisphere {h}")
+        verts, faces = _fallback_hemi_mesh(study, h)
+        normals, faces = _compute_vertex_normals(verts, faces)
+        mid = verts - normals
+    else:
+        files.append(pial)
+        study.hashes([pial])
+        verts, faces, transform = _read_gifti_surface(pial)
+
+        def inner_surface(path):
+            inner, other_faces, other_transform = _read_gifti_surface(path)
+            require(len(inner) == len(verts) and np.array_equal(faces, other_faces),
+                    f"{h} pial and inner surface topology mismatch")
+            require((transform is None and other_transform is None) or
+                    (transform is not None and other_transform is not None and
+                     np.allclose(transform, other_transform, atol=1e-4)), f"{h} surface transforms differ")
+            return inner
+
+        mid_path, white_path = surface("midthickness"), surface("white")
+        if mid_path or white_path:
+            # The planner continues to use the measured mid surface when available.
+            files.append(mid_path or white_path)
+            study.hashes([mid_path or white_path])
+            if white_path:
+                white = inner_surface(white_path)
+            mid = inner_surface(mid_path) if mid_path else 0.5 * (verts + white)
+            require(np.percentile(np.linalg.norm(verts - mid, axis=1), 95) < 6.0,
+                    f"{h} pial and midthickness surfaces disagree")
+            measured = True
+        else:
+            normals, faces = _compute_vertex_normals(verts, faces)
+            mid = verts - normals
+        if study.has_atlas:
+            # Fitting in the field of view alone cannot distinguish scanner RAS from tkRAS.
+            mask = study.cortex & ((study.labels < 2000) if h == "L" else (study.labels >= 2000))
+            near = ndi.binary_dilation(mask, iterations=1)
+            def fraction(points):
+                vox = apply_affine(study.inv_affine, points)
+                return float(ndi.map_coordinates(near.view(np.uint8), vox.T, order=0).mean())
+            alignment = fraction(mid)
+            if transform is not None:
+                candidate = apply_affine(transform, mid)
+                score = fraction(candidate)
+                if score > alignment and alignment < 0.8:
+                    verts = apply_affine(transform, verts).astype(np.float32)
+                    if white is not None:
+                        white = apply_affine(transform, white).astype(np.float32)
+                    mid, alignment = candidate.astype(np.float32), score
+                elif score >= 0.8 and alignment >= 0.8:
+                    require(np.max(np.linalg.norm(candidate - mid, axis=1)) < 1.,
+                            f"Ambiguous scanner RAS transform for {h} surface")
+            require(alignment >= 0.8, f"{h} surface alignment failed. Only {alignment:.1%} of "
+                    "midthickness vertices near ipsilateral cortex (need 80%).")
+        elif transform is not None:
+            raise ValueError("A native atlas is required to resolve the GIFTI transform")
+        normals, faces = _compute_vertex_normals(verts, faces)
+    labels, annot = _load_aparc_labels(study, h, verts, normals, mid)
+    if annot:
+        files.append(annot)
+    mesh = Hemisphere(verts, normals, faces, mid, labels, cKDTree(mid), tuple(files),
+                      pial is not None, measured, alignment, white=white)
+    study.hemispheres[h] = mesh
+    return mesh
+
+
+def _read_shape_gii(path):
+    gii = nib.load(path)
+    require(len(gii.darrays) == 1, f"Expected one shape array in {path.name}")
+    return np.asarray(gii.darrays[0].data, dtype=np.float32).ravel()
+
+
+def _surface_overlay(study, key, pair, *, rest=False):
+    study.hashes(pair)
+    arrays = []
+    for index, h in enumerate("LR"):
+        mesh = hemisphere(study, h)
+        require(mesh.native, f"{key}: missing native {h} pial surface")
+        if rest:
+            require(mesh.measured_mid, f"{key}: missing native {h} midthickness or white surface")
+        values = _read_shape_gii(pair[index])
+        require(len(values) == len(mesh.verts), f"{key}: {h} vertex count mismatch")
+        if rest:
+            finite = values[np.isfinite(values)]
+            require(len(finite) > 0 and np.max(np.abs(finite)) <= 1.00001,
+                    f"{key}: {h} has no valid correlations or r outside [-1, 1]")
+        values.flags.writeable = False
+        arrays.append(values)
+    return tuple(arrays)
+
+
+def _make_overlay(study, key):
+    if key.startswith("rest/"):
+        seed = key.split("/", 1)[1]
+        require(seed in study.rest_seeds, f"Unknown resting-state seed map: {key}")
+        return _surface_overlay(study, key, study.rest_seeds[seed], rest=True)
+    require(key in study.maps or key in study.surface_maps, f"Unknown task map {key}")
+    if key in study.surface_maps:
+        return _surface_overlay(study, key, study.surface_maps[key])
+    arrays = []
+    for h in "LR":
+        vox = apply_affine(study.inv_affine, hemisphere(study, h).mid)
+        values = ndi.map_coordinates(study.volume(key).data, vox.T, order=1)
+        values.flags.writeable = False
+        arrays.append(values)
+    return tuple(arrays)
+
+
+def overlay(study, key):
+    # Preserve missing values here so a medial wall never wins a negative-valued peak.
+    return cached(study.overlays, key, 8, lambda: _make_overlay(study, key))
+
+
+def myelin(study):
+    """Return a validated bilateral pair and the web viewer's common display range."""
+    if not hasattr(study, "_myelin"):
+        paths = [src.metric_path(study, h, "myelin") for h in "LR"]
+        result = (None, None)
+        if all(p.is_file() for p in paths) and all(
+                src.find_surface_file(study.deriv, study.subject, h, "pial", study.anat_session) for h in "LR"):
+            arrays = tuple(_read_shape_gii(path) for path in paths)
+            if all(len(a) == len(hemisphere(study, h).verts) for a, h in zip(arrays, "LR")):
+                finite = np.concatenate([a[np.isfinite(a)] for a in arrays])
+                if finite.size:
+                    limits = np.percentile(finite.astype(float), [2, 98])
+                    result = arrays, np.round(limits, 2).tolist()
+        study._myelin = result
+    return study._myelin
+
+
+def run_counts(study, task):
+    """Optional run coverage for AR(1) surfaces, separate from missing values."""
+    if not hasattr(study, "_run_counts"):
+        study._run_counts = {}
+    if task not in study._run_counts:
+        path = src.coverage_path(study, task)
+        counts = None
+        if path.is_file():
+            with np.load(path, allow_pickle=False) as archive:
+                if "runs" in archive:
+                    counts = int(archive["runs"]), {h: archive[h] for h in "LR"}
+                    for h, a in counts[1].items():
+                        require(a.shape == (len(hemisphere(study, h).verts),), "Run count vertex mismatch")
+        study._run_counts[task] = counts
+    return study._run_counts[task]
+
+
+def _volume_mask(study, task, version, path, image, data):
+    # The processing tree has full GLS estimates. The review Mac receives only
+    # the web report's compressed masks, including in-mask z scores equal to 0.
+    runs = path.parent / "runs.npz"
+    coverage = src.coverage_path(study, task)
+    if version == "blockVolume" and runs.is_file():
+        with np.load(runs, allow_pickle=False) as archive:
+            mask = archive["mask"]
+            if "affine" in archive:
+                require(np.allclose(archive["affine"], image.affine, atol=1e-4), f"{task}: GLS mask affine mismatch")
+    elif coverage.is_file():
+        with np.load(coverage, allow_pickle=False) as archive:
+            if version not in archive:
+                return np.isfinite(data) & (data != 0)
+            require(np.allclose(archive[version + "_affine"], image.affine, atol=1e-4),
+                    f"{task}: coverage affine mismatch")
+            mask = archive[version]
+    else:
+        return np.isfinite(data) & (data != 0)
+    require(mask.shape == image.shape, f"{task}: coverage mask grid mismatch")
+    return mask
+
+
+def _sample_volume(mesh, image, data, mask):
+    """Nilearn depth sampling on the original map grid, without a Nilearn dependency."""
+    if mesh.white is None:
+        points = mesh.mid[:, None, :]
+    else:
+        steps = np.linspace(0., 1., 6)[None, :, None]
+        points = mesh.verts[:, None, :] + steps * (mesh.white - mesh.verts)[:, None, :]
+    vox = apply_affine(np.linalg.inv(image.affine), points)
+    valid = ((vox >= 0) & (vox < image.shape)).all(axis=-1)
+    grid = [np.arange(size) for size in image.shape]
+
+    def sample(array):
+        interp = RegularGridInterpolator(grid, array, bounds_error=False, fill_value=None)
+        values = interp(vox)
+        keep = valid & np.isfinite(values)
+        n = keep.sum(axis=1)
+        return np.divide(np.where(keep, values, 0.).sum(axis=1), n,
+                         out=np.full(len(n), np.nan), where=n > 0)
+
+    coverage = sample(mask.astype(np.float32))
+    raw = sample(data)
+    values = np.divide(raw, coverage, out=np.full(len(raw), np.nan, np.float32), where=coverage >= .5)
+    values.flags.writeable = False
+    return values
+
+
+def _volume_overlay(study, key, version, path):
+    image, data = read_image(path, functional=True, allow_missing=True)
+    mask = _volume_mask(study, key.split("/", 1)[0], version, path, image, data)
+    return tuple(_sample_volume(hemisphere(study, h), image, data, mask) for h in "LR")
+
+
+def viewer_version(study, key, version=None):
+    if key == "myelin" or key.startswith("rest/"):
+        require(version is None, "--version only applies to task maps")
+        return "myelin" if key == "myelin" else "rest"
+    maps = study.task_versions.get(key)
+    require(maps, f"Unknown task map {key}")
+    if version is not None:
+        require(version in maps, f"{key}: unavailable version {version}")
+        return version
+    # Preserve GLS over AR(1), and native surface over volume within each model.
+    return next(v for v in ("block", "blockVolume", "surface", "smoothed", "runT", "unsmoothed") if v in maps)
+
+
+def viewer_overlay(study, key, version):
+    """Cache display versions independently from the planner's immutable selection."""
+    if version == "myelin":
+        arrays, _ = myelin(study)
+        require(arrays is not None, "No matching bilateral myelin maps")
+        return arrays
+    if version == "rest":
+        return overlay(study, key)
+    source = study.task_versions[key][version]
+    if isinstance(source, tuple):
+        if source == study.surface_maps.get(key):
+            return overlay(study, key)
+        return cached(study.overlays, (key, version), 8, lambda: _surface_overlay(study, key, source))
+    if (study.has_atlas and source == study.maps.get(key) and key not in study.surface_maps
+            and all(hemisphere(study, h).white is None for h in "LR")):
+        return overlay(study, key)  # Legacy midthickness sampling and volume LRU.
+    return cached(study.overlays, (key, version), 8, lambda: _volume_overlay(study, key, version, source))
+
+
+def seed_mask_path(study):
+    sub = "sub-" + study.subject
+    return study.deriv / "rest" / sub / f"{sub}_seed_masks.npz"
+
+
+def seed_membership(study, seed, h, vertex):
+    path = seed_mask_path(study)
+    if not path.is_file():
+        return None
+    # The pipeline's two unsuffixed original language seeds are both left-sided.
+    seed_h = seed[-1] if seed.endswith(("_L", "_R")) else (
+        "L" if seed in ("lang_ifg", "lang_ptemp") else None)
+    if seed_h and h != seed_h:
+        return False
+    if seed not in study._seed_masks:
+        with np.load(path, allow_pickle=False) as archive:
+            if seed not in archive:
+                return None
+            mask = np.asarray(archive[seed], dtype=bool)
+        study._seed_masks[seed] = mask
+    mask = study._seed_masks[seed]
+    require(mask.ndim == 1 and len(mask) == len(hemisphere(study, h).mid), "Seed mask vertex count mismatch")
+    return bool(mask[vertex])
+
+
+def rest_volume(study, deriv, seed):
+    """Project an FC pair only onto ipsilateral labelled cortex within 3 mm of midthickness."""
+    require(study.deriv == src.resolve_derivatives(deriv), "Rest FC derivatives root mismatch")
+    key = f"rest/{seed}"
+    pair = overlay(study, key)
+    files = list(study.rest_seeds[seed])
+    data = np.zeros(study.ref.shape, dtype=np.float32)
+    coverage = {}
+    for h, values in zip("LR", pair):
+        mesh = hemisphere(study, h)
+        files.extend(mesh.files)
+        mask = study.cortex & ((study.labels < 2000) if h == "L" else (study.labels >= 2000))
+        voxels = np.argwhere(mask)
+        distance, idx = mesh.tree.query(apply_affine(study.ref.affine, voxels), distance_upper_bound=3.)
+        within = np.isfinite(distance)
+        val = values[idx[within]]
+        coverage[h] = float(np.isfinite(val).sum() / len(voxels))
+        require(coverage[h] > 0, f"{key}: no mapped {h} cortical voxels")
+        data[tuple(voxels[within].T)] = np.where(np.isfinite(val), val, 0.)
+    if seed_mask_path(study).is_file():
+        files.append(seed_mask_path(study))
+    info = {"key": key, "map_kind": "rest", "unit": "r", "model": "rest_fc",
+            "source": [study.source_key(p) for p in study.rest_seeds[seed]],
+            "method": "ipsilateral nearest midthickness, cortical ribbon <3 mm, missing to zero",
+            "coverage": coverage}
+    data.flags.writeable = False
+    return Volume(key, data, (), tuple(files), study.hashes(files), info, float(data.max()))
+
+
+def _same_bank(mesh, vertex, candidates):
+    """A spatial neighbour across a fold may be distant along the surface.
+
+    Require the candidate's closest mid-surface vertex to be reachable through
+    local triangle edges without leaving the 4 mm neighbourhood of the click.
+    """
+    nearest = mesh.tree.query(candidates)[1]
+    if np.all(nearest == vertex):
+        return np.ones(len(candidates), bool)
+    if not hasattr(mesh, "_adjacency"):
+        from scipy.sparse import csr_matrix
+        a = mesh.faces.ravel()
+        b = mesh.faces[:, [1, 2, 0]].ravel()
+        graph = csr_matrix((np.ones(len(a), bool), (a, b)), shape=(len(mesh.mid),) * 2)
+        mesh._adjacency = graph.maximum(graph.T)
+    graph = mesh._adjacency
+    allowed = set(mesh.tree.query_ball_point(mesh.mid[vertex], 4.))
+    pending = [vertex]
+    found = {vertex}
+    while pending:
+        v = pending.pop()
+        for u in graph.indices[graph.indptr[v]:graph.indptr[v + 1]]:
+            if u not in found and u in allowed:
+                found.add(u)
+                pending.append(u)
+    return np.array([v in found for v in nearest])
+
+
+def snap_to_cortex(study, ras, max_dist_mm=3., h=None, mesh=None, vertex=None, parcel=None):
+    p = study.voxel(ras)
+    # Measure from voxel centre when snapping a slice/RAS coordinate without a vertex
+    # so re-submitting the returned voxel centre is strictly idempotent.
+    pos = apply_affine(study.inv_affine, ras) if vertex is not None else np.asarray(p, dtype=float)
+    radius = int(np.ceil(max_dist_mm))
+    lo = np.maximum(np.array(p) - radius, 0)
+    crop = tuple(slice(a, b + radius + 1) for a, b in zip(lo, p))
+    labels = study.labels[crop]
+    eligible = study.cortex[crop].copy()
+    if h:
+        eligible &= (labels < 2000) if h == "L" else (labels >= 2000)
+    if parcel is not None:
+        eligible &= labels == parcel
+    cand = np.argwhere(eligible) + lo
+    distances = np.linalg.norm(cand - pos, axis=1)
+    order = np.argsort(distances)
+    valid = cand[order[distances[order] <= max_dist_mm + 1e-6]]
+    if vertex is not None and len(valid):
+        valid = valid[_same_bank(mesh, vertex, apply_affine(study.ref.affine, valid))]
+    if len(valid):
+        return tuple(int(v) for v in valid[0])
+    require(h is None and parcel is None and vertex is None,
+            "No cortex on the selected hemisphere and bank in the same parcel within 3 mm")
+    sl = tuple(slice(max(0, c - 2), c + 3) for c in p)
+    require(study.brain[sl].any(), "Custom target must be on or adjacent to cortex")
+    return p
+
+
+def locate(study, key, threshold, *, ras=None, peak=None, h=None, vertex=None, region=None):
+    """Resolve a surface or slice click without changing its requested map, side or parcel."""
+    rest = key.startswith("rest/")
+    require(h in (None, "L", "R"), "Use hemisphere L or R")
+    require((peak is not None) != (ras is not None or vertex is not None),
+            "Supply a click (--ras or --hemisphere and --vertex) or --peak-in-region")
+    if peak is not None:
+        require(peak in study.parcels, f"Unknown cortical parcel: {peak}")
+        require(h is None or h == peak[0], "Peak and hemisphere disagree")
+        h = peak[0]
+        if rest:
+            values = overlay(study, key)[0 if h == "L" else 1]
+            valid = (hemisphere(study, h).labels == LABELS[peak]) & np.isfinite(values)
+            require(valid.any(), f"No finite r vertices in {peak}")
+            vertex = int(np.argmax(np.where(valid, values, -np.inf)))
+        else:
+            ijk = tuple(study.peak(peak, threshold))
+            ras = study.ras(ijk)
+
+    if vertex is not None:
+        require(h is not None, "--vertex requires --hemisphere L or R")
+        mesh = hemisphere(study, h)
+        require(type(vertex) is int and 0 <= vertex < len(mesh.mid), f"Invalid {h} vertex {vertex}")
+        require(mesh.native, "Vertex picking requires a native surface")
+        parcel = int(mesh.labels[vertex])
+        require(parcel in NAMES, "No cortical parcel at this surface vertex")
+        click = mesh.mid[vertex]
+        if ras is not None:
+            point = as_ras(ras)
+            require(min(np.linalg.norm(point - click), np.linalg.norm(point - mesh.verts[vertex])) <= 6.,
+                    "Click and chosen vertex do not agree")
+        ijk = snap_to_cortex(study, click, h=h, mesh=mesh, vertex=vertex, parcel=parcel)
+    elif peak is None:
+        click = ras
+        if region == "custom":
+            p = study.voxel(ras)
+            sl = tuple(slice(max(0, c - 2), c + 3) for c in p)
+            require(study.brain[sl].any(), "Custom target must be on or adjacent to cortex")
+            ijk = p
+        else:
+            parcel = None
+            if region:
+                require(region in LABELS, f"Unknown cortical parcel: {region}")
+                parcel = LABELS[region]
+                label = NAMES.get(int(study.labels[study.voxel(ras)]))
+                require(label is None or label == region, f"Expected {region}, found {label}")
+            ijk = snap_to_cortex(study, ras, h=h, parcel=parcel)
+    else:
+        click = ras
+    snapped = study.ras(ijk)
+    volume_label = NAMES.get(int(study.labels[ijk]), "custom")
+    if region and region != "custom":
+        require(region == volume_label, f"Expected {region}, found {volume_label}")
+    chosen = region or volume_label
+    if h is None and volume_label != "custom":
+        h = volume_label[0]
+    if rest:
+        require(h and volume_label != "custom", "Rest FC targets require a labelled cortical voxel")
+    projected = float(study.z[ijk])
+    surface_value = surface_label = index = None
+    in_seed = None
+    warnings = []
+    native = h and (study.hemispheres[h].native if h in study.hemispheres else
+                    src.find_surface_file(study.deriv, study.subject, h, "pial", study.anat_session))
+    if h and native:
+        mesh = hemisphere(study, h)
+        index = vertex if vertex is not None else int(mesh.tree.query(snapped)[1])
+        surface_label = NAMES.get(int(mesh.labels[index]))
+        raw = float(overlay(study, key)[0 if h == "L" else 1][index])
+        if np.isfinite(raw):
+            surface_value = raw
+        if rest:
+            require(surface_value is not None, "No finite r at the selected vertex")
+            in_seed = seed_membership(study, key[5:], h, index)
+            if in_seed:
+                warnings.append("Target is inside the seed mask. Its correlation includes the seed itself.")
+    value = surface_value if rest else projected
+    disagree = bool(surface_value is not None and (projected >= threshold) != (surface_value >= threshold))
+    if disagree:
+        warnings.append("Surface and volume values are on opposite sides of the threshold.")
+    mismatch = surface_label is not None and surface_label != volume_label
+    if mismatch:
+        warnings.append("Surface and volume parcels differ.")
+    member = bool(study.cortex[ijk] and value >= threshold)
+    volume_member = bool(study.cortex[ijk] and projected >= threshold)
+    return {
+        "key": key, "threshold": threshold, "model": study.map_info["model"],
+        "map_kind": "rest" if rest else "task", "unit": "r" if rest else "z",
+        "ras": snapped, "ijk": list(ijk), "hemisphere": h, "vertex": vertex,
+        "surface_vertex": index, "snap_mm": float(np.linalg.norm(np.array(snapped) - click)),
+        "surface_label": surface_label, "volume_label": volume_label, "label_mismatch": mismatch,
+        "region": chosen, "z": value, "value": value, "rest_r": value if rest else None,
+        "surface_value": surface_value, "volume_value": projected,
+        "z_surface": None if rest else surface_value, "z_volume": None if rest else projected,
+        "volume_map": None if rest else key, "run_z": study.evidence(ijk),
+        "in_roi": member, "volume_in_roi": volume_member, "requires_override": not (member and volume_member),
+        "threshold_disagreement": disagree, "in_seed": in_seed, "warnings": warnings,
+    }
+
+
+def display_files(study, key):
+    """Bind a selection to the same native geometry regardless of request order."""
+    files = list(study.surface_maps.get(key, ()))
+    for h in "LR":
+        mesh = study.hemispheres.get(h)
+        if mesh is None and src.find_surface_file(study.deriv, study.subject, h, "pial", study.anat_session):
+            mesh = hemisphere(study, h)
+        if mesh is not None:
+            files.extend(mesh.files)
+    return files

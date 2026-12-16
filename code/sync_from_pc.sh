@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sync processed neuroimaging derivatives, reports, MRIQC, and 3D viewers from the
-# processing PC (molinpc) to local derivatives/ for BrainsightTMS and offline review.
+# processing PC (molinpc) to local derivatives/ for fMRIViewer, BrainsightTMS and offline review.
 #
 # Usage:
 #   code/sync_from_pc.sh [--dry-run]                  # sync all subjects + cohort reports
@@ -18,8 +18,9 @@ usage() {
   cat <<'EOF'
 Usage: code/sync_from_pc.sh [--dry-run] [SUBJECT ...]
 
-Syncs BrainsightTMS inputs (native T1w, brain mask, aparc+aseg, pial/midthickness
-surfaces, FreeSurfer sulc/curv/aparc.annot, task z-maps, rest FC maps) plus all HTML
+Syncs fMRIViewer and BrainsightTMS inputs (native T1w, brain mask, aparc+aseg,
+pial/midthickness/white surfaces, sulc, cortex masks, FreeSurfer annotations,
+task z-maps, rest FC, myelin, coverage and BOLD signal ratios) plus all HTML
 reports, check figures, MRIQC pages, and offline 3D viewers from molinpc into
 derivatives/. Excludes rawdata, 4D BOLD time series, *_space-* volumes,
 firstlevel/*/estimates/, and runs.npz.
@@ -367,7 +368,7 @@ fi
 for s in "${SUBJECTS[@]}"; do
   sub="sub-${s}"
 
-  # 4a. fMRIPrep native anatomy (full-head T1w, brain mask, aparc+aseg, pial & midthickness surfaces)
+  # 4a. fMRIPrep native anatomy, cortical geometry, shading and medial wall masks
   #     EXCLUDING *_space-*, func/, fmap/, *.h5
   if remote_dir_exists "fmriprep/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/fmriprep/${sub}"
@@ -391,6 +392,12 @@ for s in "${SUBJECTS[@]}"; do
       --include='*_hemi-R_pial.surf.gii' \
       --include='*_hemi-L_midthickness.surf.gii' \
       --include='*_hemi-R_midthickness.surf.gii' \
+      --include='*_hemi-L_white.surf.gii' \
+      --include='*_hemi-R_white.surf.gii' \
+      --include='*_hemi-L_sulc.shape.gii' \
+      --include='*_hemi-R_sulc.shape.gii' \
+      --include='*_hemi-L_desc-cortex_mask.label.gii' \
+      --include='*_hemi-R_desc-cortex_mask.label.gii' \
       --exclude='*' \
       "${SSH_TARGET}:${REMOTE_DERIV}/fmriprep/${sub}/" \
       "${LOCAL_DERIV}/fmriprep/${sub}/"
@@ -405,7 +412,7 @@ for s in "${SUBJECTS[@]}"; do
       "${LOCAL_DERIV}/fmriprep/${sub}/figures/"
   fi
 
-  # 4c. First-level task z-maps, temporal GLS maps, summaries, and small figures
+  # 4c. First-level task z-maps (including *_desc-unsmoothed_stat-z.nii.gz), GLS maps and summaries
   #     EXCLUDING estimates/ and runs.npz
   if remote_dir_exists "firstlevel/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/firstlevel/${sub}"
@@ -426,6 +433,7 @@ for s in "${SUBJECTS[@]}"; do
       --include='/temporal/surface/**/' \
       --include='/temporal/surface/**/*.shape.gii' \
       --include='/temporal/**/*.tsv' \
+      --include='/*_space-fsnative*_stat-z.shape.gii' \
       --include='/*_stat-z.nii.gz' \
       --include='/*.tsv' \
       --exclude='*' \
@@ -438,6 +446,7 @@ for s in "${SUBJECTS[@]}"; do
     ensure_dir "${LOCAL_DERIV}/rest/${sub}"
     run_rsync "rest/${sub}" \
       --include='*_space-fsnative_desc-fc_stat-r.shape.gii' \
+      --include='*_desc-restSignal.shape.gii' \
       --include='*_seed_masks.npz' \
       --include='*.tsv' \
       --exclude='*' \
@@ -445,7 +454,7 @@ for s in "${SUBJECTS[@]}"; do
       "${LOCAL_DERIV}/rest/${sub}/"
   fi
 
-  # 4e. Surface panels, myelin maps, and offline 3D viewers
+  # 4e. Surface panels, myelin, task signal ratios, coverage and offline 3D viewers
   if remote_dir_exists "surface/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/surface/${sub}"
     run_rsync "surface/${sub}" \
@@ -479,6 +488,8 @@ for fs_dir in "${FS_SUB_DIRS[@]}"; do
     --include='/surf/rh.sulc' \
     --include='/surf/lh.curv' \
     --include='/surf/rh.curv' \
+    --include='/surf/lh.white' \
+    --include='/surf/rh.white' \
     --include='/label/' \
     --include='/label/lh.aparc.annot' \
     --include='/label/rh.aparc.annot' \

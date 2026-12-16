@@ -13,6 +13,7 @@ from scipy.io import savemat
 from nilearn.glm.contrasts import Contrast
 
 import block_check
+import check_hcp_rest as hcp
 import calibration
 import firstlevel as fl
 import motor_events
@@ -96,6 +97,50 @@ class PipelineChecks(unittest.TestCase):
         np.testing.assert_allclose(q.sum(0), 0, atol=1e-10)
         with self.assertRaises(ValueError):
             rest.band_basis(20, 1.0, x[:20], bad[:20])
+
+    def test_hcp_screen(self):
+        expected = (104, 104, 72, 488)
+        self.assertFalse(list(hcp.differences(hcp.TARGET, expected, (2, 2, 2))))
+        actual = dict(hcp.TARGET, RepetitionTime=1.079, EchoTime=.0542, ReconMatrixPE=188)
+        self.assertEqual(len(list(hcp.differences(actual, (104, 188, 72, 1100), (2, 2, 2)))), 4)
+        with patch.object(hcp.nib, "load") as load:
+            img = load.return_value
+            img.shape = expected
+            img.affine = np.diag([2., 2., 2., 1.])
+            img.header.get_zooms.return_value = (2., 2., 2., .8)
+            paths = [self.base / f"{key}.nii.gz" for key in ("ap", "pa")]
+            for path, pe in zip(paths, ["j-", "j"]):
+                path.with_suffix("").with_suffix(".json").write_text(
+                    json.dumps(dict(hcp.TARGET, PhaseEncodingDirection=pe)))
+            self.assertFalse(list(hcp.check_pair(paths)))
+            self.assertTrue(list(hcp.check_pair(paths[::-1])))
+
+    def test_bilateral_rest_seeds(self):
+        with patch.object(fl, "ROOT", self.base):
+            self.assertEqual(len(rest.seeds_for("X")), 18)
+            atlas = self.base / "atlases/HCP-MMP1"
+            atlas.mkdir(parents=True)
+            (atlas / "lh.HCP-MMP1.annot").touch()
+            with self.assertRaisesRegex(ValueError, "Both"):
+                rest.seeds_for("X")
+            (atlas / "rh.HCP-MMP1.annot").touch()
+            seeds = rest.seeds_for("X")
+            self.assertEqual(len({s[0] for s in seeds}), 24)
+            self.assertEqual(seeds[:7], rest.SEEDS)
+            for key, title, h, spec, (other, kind, arg) in seeds:
+                self.assertNotEqual(h, other)
+                self.assertEqual(spec, (kind, arg))
+                self.assertEqual(sum(r[2] == other and r[3] == spec for r in seeds), 1)
+
+    def test_seed_map_uses_only_valid_vertices(self):
+        mask = np.array([True] * 6 + [False])
+        valid = {"L": np.array([False] + [True] * 6), "R": np.ones(7, bool)}
+        clean = {"L": np.array([[1, 0]] * 5 + [[0, 1]]), "R": np.array([[-1, 0]] * 7)}
+        result = rest.corr_map(clean, valid, {"L": 7, "R": 7}, "L", mask)
+        np.testing.assert_allclose(result["L"], [np.nan] + [1] * 5 + [0])
+        np.testing.assert_allclose(result["R"], -1)
+        mask[1] = False
+        self.assertIsNone(rest.corr_map(clean, valid, {"L": 7, "R": 7}, "L", mask))
 
     def test_censor_neighbors_and_startup(self):
         n = 400

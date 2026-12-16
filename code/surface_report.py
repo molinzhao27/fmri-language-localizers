@@ -17,6 +17,8 @@ Outputs in derivatives/surface/sub-<label>/:
       T1w/T2w myelin map (HCP approach: the raw T1w over the raw T2w, so the receive-coil bias
       cancels; a linear trend left in white matter is divided out; sampled at 20-80% cortical depth;
       4 mm FWHM on the surface; 1 = the subject's median over cortex)
+  sub-<label>_hemi-{L,R}_desc-boldSignal.shape.gii, sub-<label>_task-*_desc-coverage.npz
+      Native viewer inputs for signal warnings, volume masks and surface run coverage.
   sub-<label>_desc-3d_viewer.html
       standalone viewer (works offline): spin, zoom, pick a task and the two conditions to
       compare (every pair of a task's conditions, from firstlevel.pairs), smoothed/unsmoothed,
@@ -408,7 +410,7 @@ def rest_maps_for(sub, hemis):
     if not rdir.is_dir():
         return []
     out = []
-    for key, title, *_ in resting_state.SEEDS:
+    for key, title, *_ in resting_state.seeds_for(sub):
         paths = {h: rdir / f"sub-{sub}_seed-{key}_hemi-{h}_{resting_state.SUFFIX}" for h in "LR"}
         if not all(p.exists() for p in paths.values()):
             continue
@@ -500,6 +502,9 @@ def subject(sub):
     ratios = signal_ratios(sub, hemis)
     for h, d in hemis.items():
         d["weak"] = None if ratios is None else (ratios[h] < WEAK_SIGNAL) & d["cortex"]
+        if ratios is not None:
+            array = nib.gifti.GiftiDataArray(ratios[h].astype(np.float32), intent="NIFTI_INTENT_SHAPE")
+            nib.save(nib.gifti.GiftiImage(darrays=[array]), out / f"sub-{sub}_hemi-{h}_desc-boldSignal.shape.gii")
         signal = fl.ROOT/"derivatives"/"rest"/f"sub-{sub}"/f"sub-{sub}_hemi-{h}_desc-restSignal.shape.gii"
         d["rest_weak"] = ((nib.load(signal).darrays[0].data < WEAK_SIGNAL) & d["cortex"]
                           if signal.exists() else None)
@@ -513,6 +518,8 @@ def subject(sub):
     wanted = {(task, contrast): paths for task, contrast, _, paths in maps}
     wanted.update({(task, contrast): paths for task, _, _, _, found in tasks for _, _, contrast, paths in found})
     sampled, no_data, coverage = {}, {}, {}
+    # Retain the exact analysis masks without transferring run estimates or BOLD series.
+    viewer_inputs = {}
     for (task, contrast), paths in wanted.items():
         for v, p in paths.items():
             if v in ("surface","block","runT"):  # already on the surface: one GIFTI per hemisphere, NaN = no data / medial wall
@@ -527,6 +534,9 @@ def subject(sub):
                 if v=="blockVolume":
                     with np.load(p.parent/"runs.npz") as archive:
                         inside=nib.Nifti1Image(archive["mask"].astype(np.float32),img.affine)
+                inputs = viewer_inputs.setdefault(task, {})
+                inputs[v] = np.asarray(inside.dataobj, dtype=bool)
+                inputs[v + "_affine"] = inside.affine
                 coverage[task, v] = {h: np.asarray(sf.sample(sub, inside, h), dtype=np.float64) for h in "LR"}
             cov = coverage[task, v]
             # Divide by the in-mask depth fraction where cov >= 0.5 so out-of-mask zeros don't dilute boundary z-scores.
@@ -538,6 +548,14 @@ def subject(sub):
                 nd_map[h] = hemis[h]["cortex"] & (cov[h] < 0.5)
             sampled[task, contrast, v] = s_map
             no_data[task, contrast, v] = nd_map
+    for task, *_ in tasks:
+        if all(task in hemis[h]["counts"] for h in "LR"):
+            inputs = viewer_inputs.setdefault(task, {})
+            inputs["runs"] = len(fl.runs_for(sub, task))
+            for h in "LR":
+                inputs[h] = hemis[h]["counts"][task].astype(np.uint16)
+    for task, inputs in viewer_inputs.items():
+        np.savez_compressed(out / f"sub-{sub}_task-{task}_desc-coverage.npz", **inputs)
     print(f"sub-{sub}: {len(sampled)} maps sampled; weak signal at "
           + ", ".join(f"{h} {np.mean(d['weak'][d['cortex']]):.1%}" for h, d in hemis.items() if d["weak"] is not None)
           + " of cortical vertices", flush=True)
@@ -616,6 +634,20 @@ html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:14px/
 #panel{width:300px;flex:none;overflow-y:auto;background:var(--panel);border-right:1px solid var(--line);padding:16px}
 #view{flex:1;position:relative;min-width:0}
 #view canvas{display:block;width:100%;height:100%;cursor:grab}
+#view.measuring canvas{cursor:crosshair}
+#measureBar{position:absolute;z-index:2;top:10px;left:10px;display:flex;align-items:center;pointer-events:none;
+  font:12px system-ui;color:#151515;background:#fff;border:1px solid #0002;border-radius:6px;overflow:hidden}
+#measureBar button{cursor:pointer;pointer-events:auto;font:inherit;color:inherit;background:transparent;
+  border:0;border-radius:0;padding:7px 10px;line-height:16px}
+#measureBar button:hover{background:#eee}
+#measureBar button[aria-pressed=true]{background:#171717;color:#fff}
+#measureBar svg{vertical-align:middle;margin-right:5px}
+#measureHint{padding:0 9px;border-left:1px solid #ddd;color:#555}
+#ruler{position:absolute;inset:0;z-index:1;overflow:hidden;pointer-events:none}
+#ruler i,#rulerLabel,#rulerLine{position:absolute;top:0;left:0}
+#ruler i{width:7px;height:7px;box-sizing:border-box;border:1.25px solid #fff;background:#111;border-radius:50%;margin:-3.5px}
+#rulerLabel{color:#111;background:white;font:500 11px/16px system-ui;font-variant-numeric:tabular-nums;
+  box-shadow:0 0 0 .5px #0003;border-radius:10px;padding:1px 6px;white-space:nowrap}
 h1{font-size:18px;margin:0 0 2px}
 .sub{color:var(--muted);font-size:12px;margin-bottom:14px}
 label.block{display:block;margin:12px 0 4px;font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
@@ -679,7 +711,23 @@ select{font-size:14px;padding:4px}
 <p class="note">Pick a task, then the two conditions to compare: every pair of a task's conditions has its own map, fitted in the same model. Warm colors mark where condition 1 gives the larger response and cool colors where condition 2 does. Conditions of different tasks were scanned in different runs and cannot be compared here.</p>
 <p class="note">Volume z-values are averaged over 6 depths between the white and pial surfaces and drawn on the pial surface, the subject's own FreeSurfer reconstruction at full resolution. Volume and surface fits use 5 mm smoothing in 3D and along the cortex respectively, except for the unsmoothed AR(1) fit. Block GLS and run t require coverage in every run. Hatching includes partial run coverage on surface fits. Research maps only. Thresholds are uncorrected and are unsuitable for deciding implant placement. Rest uses the weakest run relative to its own hemisphere. AR(1) exceeded the expected threshold rate in synthetic block tests. These tests assess different effects from the maps. Hatched cortex has no data (outside the analysis mask) or weak BOLD signal (below 40% of this subject's median), mostly from signal loss near the sinuses and skull base: no color there does not mean no activation.</p>
 </div>
-<div id="view"><div id="loading">Loading surfaces…</div></div>
+<div id="view"><div id="loading">Loading surfaces…</div>
+<div id="measureBar">
+<button type="button" id="measure" aria-pressed="false" title="Measure straight-line distance between two points">
+<svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+<path d="M2 13 13 2l5 5L7 18zM5 10l2 2m1-5 3 3m0-6 2 2"/></svg>Measure</button>
+<button type="button" id="clearMeasure" hidden>Clear</button>
+<span id="measureHint" role="status" hidden></span>
+</div>
+<div id="ruler" hidden>
+<svg id="rulerLine" width="100%" height="100%" fill="none" aria-hidden="true">
+<defs><path id="rulerTicks"/></defs>
+<use href="#rulerTicks" stroke="white" stroke-width="2.25"/>
+<use href="#rulerTicks" stroke="#111" stroke-width="1"/>
+</svg>
+<i id="pointA"></i><i id="pointB"></i><output id="rulerLabel"></output>
+</div>
+</div>
 </div>
 <script id="payload" type="application/octet-stream">__DATA__</script>
 <script>__THREE__</script>
@@ -982,11 +1030,92 @@ function start(buffer) {
     $("readout").innerHTML = lines.join("<br>");
   }
 
+  // Both meshes use the same native T1w millimetres. Keep the exact triangle
+  // hits, independent of the nearest-vertex readout and of all map changes.
+  let measuring = false;
+  const endpoints = [];
+  function updateMeasure() {
+    const n = endpoints.length;
+    view.classList.toggle("measuring", measuring);
+    $("measure").setAttribute("aria-pressed", String(measuring));
+    $("clearMeasure").hidden = !n;
+    $("measureHint").hidden = !measuring || n === 2;
+    $("measureHint").textContent = ["Pick first point", "Pick second point", ""][n];
+    if (n === 2) {
+      const mm = endpoints[0].point.distanceTo(endpoints[1].point);
+      $("rulerLabel").textContent = mm < 50 ? mm.toFixed(1) + " mm" : (mm / 10).toFixed(2) + " cm";
+    }
+    draw();
+  }
+  $("measure").addEventListener("click", () => {
+    measuring = !measuring;
+    if (!measuring && endpoints.length === 1) endpoints.length = 0;
+    marker.visible = !measuring && !!picked;
+    updateMeasure();
+  });
+  $("clearMeasure").addEventListener("click", () => {
+    endpoints.length = 0;
+    updateMeasure();
+  });
+
+  // Project after rendering, when Three.js has updated the camera and mesh
+  // matrices. CSS pixels keep the cap and label sizes fixed while zooming.
+  function drawRuler() {
+    const layer = $("ruler");
+    layer.hidden = !endpoints.length || endpoints.some(e => !e.mesh.visible);
+    if (layer.hidden) return;
+    const w = view.clientWidth, h = view.clientHeight;
+    const [start, end] = endpoints.map(({mesh, point}) => point.clone().applyMatrix4(mesh.matrixWorld));
+    const a = start.clone().project(camera), b = end && end.clone().project(camera);
+    if ([a,b].some(p => p && Math.abs(p.z) > 1)) { layer.hidden = true; return; }
+    function place(p, id) {
+      p.x = (1 + p.x) * w / 2;
+      p.y = (1 - p.y) * h / 2;
+      $(id).style.transform = `translate(${p.x}px,${p.y}px)`;
+    }
+    place(a, "pointA");
+    const line = $("rulerLine"), label = $("rulerLabel");
+    $("pointB").hidden = label.hidden = !b;
+    line.style.display = b ? "" : "none";
+    if (!b) return;
+    place(b, "pointB");
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const length = Math.hypot(dx, dy), angle = Math.atan2(dy, dx);
+    // Place ticks along the 3D chord before projection. Skip fine divisions
+    // when the view is too foreshortened to distinguish adjacent marks.
+    const mm = start.distanceTo(end);
+    const step = [1, 5, 10].find(s => s * length >= 2.5 * mm) ?? Infinity;
+    const ticks = $("rulerTicks");
+    let path = `M0 0H${length}`;
+    const tick = new THREE.Vector3();
+    for (let i = step; i < mm; i += step) {
+      tick.lerpVectors(start, end, i / mm).project(camera);
+      const x = Math.hypot((tick.x+1)*w/2 - a.x, (1-tick.y)*h/2 - a.y);
+      if (x < 4 || length - x < 4) continue;
+      const size = i % 10 === 0 ? 5 : i % 5 === 0 ? 3.5 : 2;
+      path += `M${x} ${-size}V${size}`;
+    }
+    ticks.setAttribute("d", path);
+    ticks.setAttribute("transform", `translate(${a.x} ${a.y}) rotate(${angle*180/Math.PI})`);
+    // Keep the text upright. Lift the label clear of short or foreshortened spans.
+    const tilt = dx < 0 ? angle + Math.PI : angle;
+    const lift = length < 88 ? -17 : 0;
+    label.style.transform = `translate(${(a.x+b.x)/2}px,${(a.y+b.y)/2}px) translate(-50%,-50%) rotate(${tilt}rad) translateY(${lift}px)`;
+  }
+
   const raycaster = new THREE.Raycaster();
   let down = null;
-  renderer.domElement.addEventListener("pointerdown", e => { down = [e.clientX, e.clientY]; });
+  renderer.domElement.addEventListener("pointerdown", e => {
+    down = e.isPrimary && e.button === 0 ? e : null;
+  });
+  renderer.domElement.addEventListener("pointercancel", () => { down = null; });
+  renderer.domElement.addEventListener("pointermove", e => {
+    if (down && Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) > 4) down = null;
+  });
   renderer.domElement.addEventListener("pointerup", e => {
-    if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
+    const press = down;
+    down = null;
+    if (!press || press.pointerId !== e.pointerId || Math.hypot(e.clientX - press.clientX, e.clientY - press.clientY) > 4) return;
     const r = renderer.domElement.getBoundingClientRect();
     raycaster.setFromCamera({x:(e.clientX - r.left) / r.width * 2 - 1, y:-(e.clientY - r.top) / r.height * 2 + 1}, camera);
     const targets = Object.values(hemis).filter(d => d.mesh.visible).map(d => d.mesh);
@@ -999,6 +1128,17 @@ function start(buffer) {
     for (const i of [hit.face.a, hit.face.b, hit.face.c]) {
       const dd = (p[3*i] - local.x) ** 2 + (p[3*i+1] - local.y) ** 2 + (p[3*i+2] - local.z) ** 2;
       if (dd < bestD) { bestD = dd; best = i; }
+    }
+    if (measuring) {
+      if (hemis[h].weak[best] & 2) {
+        $("measureHint").hidden = false;
+        $("measureHint").textContent = "Pick outside the medial wall";
+        return;
+      }
+      if (endpoints.length === 2) endpoints.length = 0;
+      endpoints.push({mesh:hit.object, point:local});
+      updateMeasure();
+      return;
     }
     picked = {h, i:best};
     marker.position.set(p[3*best], p[3*best+1], p[3*best+2]);
@@ -1019,7 +1159,11 @@ function start(buffer) {
   function draw() {
     if (queued) return;
     queued = true;
-    requestAnimationFrame(() => { queued = false; renderer.render(scene, camera); });
+    requestAnimationFrame(() => {
+      queued = false;
+      renderer.render(scene, camera);
+      drawRuler();
+    });
   }
 
   // The all-participants page (derivatives/reports/viewer.html) shows this page in a frame. When

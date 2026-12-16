@@ -32,6 +32,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
 import firstlevel as fl
+from native_regions import freesurfer_dir, regions
 import surface_figures as sf
 import surface_glm
 
@@ -60,6 +61,34 @@ SEEDS = [
     ("visual_L", "Visual network (L calcarine seed)", "L", ("aparc", ["pericalcarine"]),
      ("R", "aparc", ["pericalcarine"])),
 ]
+
+def seeds_for(sub):
+    """Keep the original seven keys, add homologues and the task anatomical masks."""
+    seeds = list(SEEDS)
+    for key, title, h, spec, (opposite, kind, arg) in SEEDS:
+        if key in ("motor_ventral_L", "motor_ventral_R"):
+            continue
+        new_key = key.removesuffix("_" + h) + "_" + opposite
+        seeds.append((new_key, title.replace(f"({h} ", f"({opposite} "), opposite,
+                      (kind, arg), (h, *spec)))
+    bilateral = [
+        ("pMTG", "Posterior middle temporal"),
+        ("pSTG", "Posterior superior temporal"),
+        ("supramarginal", "Supramarginal gyrus"),
+    ]
+    atlas = fl.ROOT / "atlases" / "HCP-MMP1"
+    available = [(atlas / f"{h}h.HCP-MMP1.annot").is_file() for h in "lr"]
+    if any(available) and not all(available):
+        raise ValueError("Both HCP-MMP1 hemisphere annotations are required")
+    if all(available):
+        bilateral.extend([("55b", "Projected HCP 55b"), ("6v", "Projected HCP 6v"),
+                          ("55b_in_precentral", "Projected HCP 55b within precentral")])
+    for name, title in bilateral:
+        spec = ("aparc", [name]) if name == "supramarginal" else ("region", name)
+        for h, opposite in ("LR", "RL"):
+            seeds.append((f"{name}_{h}", f"{title} ({h})", h, spec, (opposite, *spec)))
+    return seeds
+
 
 CORROB_TASKS = [
     ("almsemanticvisual", "language_gt_control"),
@@ -90,14 +119,6 @@ def rest_runs(sub):
         seen[pL.name] = pL
         out.append((pL, pR))
     return out
-
-
-def freesurfer_dir(sub):
-    fs_root = fl.FMRIPREP / "sourcedata" / "freesurfer"
-    for cand in [fs_root / f"sub-{sub}_ses-01", fs_root / f"sub-{sub}"] + sorted(fs_root.glob(f"sub-{sub}*")):
-        if (cand / "label" / "lh.aparc.annot").exists():
-            return cand
-    return None
 
 
 def roi_mask(annot_labels, annot_names, verts, kind, arg):
@@ -256,15 +277,27 @@ def fit_subject(sub):
         assert len(lab) == n_verts[h], (sub, h, len(lab), n_verts[h])
         annot_lab[h], annot_nm[h] = lab, [n.decode() for n in names]
 
+    seeds = seeds_for(sub)
+    anatomical = {h: regions(sub, h) for h in "LR"}
+
+    def mask(h, kind, arg):
+        if kind == "region":
+            return anatomical[h][0][arg] & cortex[h]
+        return roi_mask(annot_lab[h], annot_nm[h], verts[h], kind, arg) & cortex[h]
+
     seed_masks = {}
     contra_masks = {}
-    for key, _, sh, (skind, sarg), (ch, ckind, carg) in SEEDS:
-        seed_masks[key] = roi_mask(annot_lab[sh], annot_nm[sh], verts[sh], skind, sarg) & cortex[sh]
-        contra_masks[key] = (ch, roi_mask(annot_lab[ch], annot_nm[ch], verts[ch], ckind, carg) & cortex[ch])
+    for key, _, sh, (skind, sarg), (ch, ckind, carg) in seeds:
+        seed_masks[key] = mask(sh, skind, sarg)
+        contra_masks[key] = (ch, mask(ch, ckind, carg))
 
+    # Retain the exact seed definitions, before run-specific dropout exclusions.
+    np.savez_compressed(out / f"sub-{sub}_seed_masks.npz", **seed_masks,
+                        **{f"area_{h}": anatomical[h][1] for h in "LR"})
+    coverage = []
     exclude, ratios, sensitivity = {}, {h:[] for h in "LR"}, []
     for h in "LR":
-        exclude.update(buffered_masks(sub,h,{key:seed_masks[key] for key,_,sh,_,_ in SEEDS if sh==h}))
+        exclude.update(buffered_masks(sub,h,{key:seed_masks[key] for key,_,sh,_,_ in seeds if sh==h}))
     run_fc = {}  # key -> list of (n_good, {L, R} fisher_z)
     run_info = []
     valid_all = {h: cortex[h].copy() for h in "LR"}
@@ -321,7 +354,11 @@ def fit_subject(sub):
         print(f"sub-{sub} {run_label}: {n_trs} TRs ({n_trs*tr/60:.1f} min), {n_good} uncensored "
               f"(FD mean {fd_mean:.3f} mm, thr {fd_thr} mm)", flush=True)
 
-        for key, _, sh, _, _ in SEEDS:
+        for key, _, sh, _, _ in seeds:
+            m = seed_masks[key]
+            coverage.append(dict(run=run_label, seed=key, hemi=sh, vertices=int(m.sum()),
+                                 valid=int((m & valid_run[sh]).sum()),
+                                 weak=int((m & (ratios[sh][-1] < 0.4)).sum())))
             rmap = corr_map(cleaned, valid_run, n_verts, sh, seed_masks[key])
             alt = corr_map(no_gsr,valid_run,n_verts,sh,seed_masks[key])
             fd_map = corr_map(fd_only,valid_run,n_verts,sh,seed_masks[key])
@@ -335,6 +372,7 @@ def fit_subject(sub):
             fz = {h: np.arctanh(np.clip(rmap[h], -0.999, 0.999)).astype(np.float32) for h in "LR"}
             run_fc.setdefault(key, []).append((n_good, fz))
         del cleaned, no_gsr, fd_only
+    pd.DataFrame(coverage).to_csv(out / f"sub-{sub}_seed_coverage.tsv", sep="\t", index=False)
     pd.DataFrame(sensitivity).to_csv(out/f"sub-{sub}_gsr_sensitivity.tsv",sep="\t",index=False)
     for h in "LR":
         signal = np.min(ratios[h],axis=0).astype(np.float32)
@@ -364,7 +402,7 @@ def fit_subject(sub):
                    "parahippocampal", "superiortemporal", "temporalpole", "transversetemporal"]
     temp_mask = {h: roi_mask(annot_lab[h], annot_nm[h], verts[h], "aparc", temp_labels) & cortex[h] for h in "LR"}
 
-    for key, title, sh, _, _ in SEEDS:
+    for key, title, sh, _, _ in seeds:
         entries = run_fc.get(key, [])
         if not entries:
             continue

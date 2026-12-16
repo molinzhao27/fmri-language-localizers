@@ -18,7 +18,7 @@ extension AppState {
         preview = PickPreview(hit: hit, key: key, threshold: threshold)
         crosshair = hit.ras
         request(.preview, operation: { [bridge] in
-            try await bridge.pick(study, key: key, hit: hit, threshold: threshold)
+            try await bridge.pick(study, key: key, hit: hit, threshold: threshold, grid: GridSettings(size: 1))
         }, failure: { [self] error in
             preview = nil
             report(error, in: .preview)
@@ -42,27 +42,25 @@ extension AppState {
             return
         }
         overrideSize = nil
-        let grid = GridSettings(size: size)
+        let grid = GridSettings(size: size, spacing: 10, angle: 0, curved: size > 1)
         if size == 1 {
             commitTarget(pick, preview: preview, grid: grid, control: needsControl)
             return
         }
 
-        guard pick.axesMethod != "unoriented_marker" else {
+        guard pick.isOriented else {
             report("No reliable grid orientation here. Choose a point or pick another location.", in: .preview)
             return
         }
-        let localGrid = grid.points(center: pick.ras, axes: pick.axes)
-        guard space?.contains(localGrid) == true else {
-            report("This \(GridSettings.label(size)) grid extends outside the T1.", in: .preview)
-            return
-        }
-        // Show the grid immediately. The HUD remains locked until the engine
-        // confirms all nodes; a second press cannot create a duplicate target.
+        // Check the actual cortical nodes, since a flat approximation can leave
+        // the T1 even when the curved grid fits. Lock the HUD until confirmation.
         self.preview?.addingSize = size
-        request(.preview, operation: { [bridge] in
+        request(.preview, operation: { [bridge, space] in
             let result = try await bridge.pick(study, key: preview.key, hit: preview.hit,
                                                threshold: preview.threshold, grid: grid)
+            guard space?.contains(result.gridPoints) == true else {
+                throw PlanningError("This \(GridSettings.label(size)) grid extends outside the T1.")
+            }
             guard result.ijk == pick.ijk, result.region == pick.region, result.mapHash == pick.mapHash,
                   result.requiresOverride(at: preview.threshold) == needsControl else {
                 throw PlanningError("The selected location changed. Pick the target again.")
@@ -79,6 +77,7 @@ extension AppState {
     private func commitTarget(_ pick: PickResponse, preview: PickPreview, grid: GridSettings, control: Bool) {
         guard preview.key == selectedContrastKey, preview.threshold == threshold,
               control || !pick.requiresOverride(at: threshold) else { return }
+        let grid = grid.confirmed(by: pick)
         let name = TargetPlan.uniqueName(pick.region, region: pick.region, existing: targets.map(\.name))
         let target = TargetPlan(name: name, key: preview.key, threshold: preview.threshold, pick: pick,
                                 allowBelowThreshold: control, grid: grid, validatedGrid: grid,
@@ -149,13 +148,17 @@ extension AppState {
         }
     }
 
-    func editGrid(_ id: UUID, size: Int? = nil, spacing: Double? = nil, angle: Double? = nil) {
-        guard tmsMode, let index = targets.firstIndex(where: { $0.id == id }), !isBusy else { return }
+    func editGrid(_ id: UUID, size: Int? = nil, spacing: Double? = nil, angle: Double? = nil, curved: Bool? = nil) {
+        guard tmsMode, let index = targets.firstIndex(where: { $0.id == id }),
+              targets[index].pick.isOriented, !isBusy else { return }
         var grid = targets[index].grid
-        if let size, [1, 3, 5].contains(size) { grid.size = size }
+        if let size, [1, 3, 5].contains(size) {
+            if grid.size == 1 && size > 1 { grid.curved = true }
+            grid.size = size
+        }
         if let spacing { grid.spacing = min(20, max(5, spacing)) }
         if let angle { grid.angle = min(360, max(0, angle)) }
-        if grid.size == 1 { grid.angle = 0 }
+        if let curved, grid.size > 1 { grid.curved = curved }
         guard grid != targets[index].grid else { return }
         cancel(.grid(id))
         dismissIssue(.grid(id))
@@ -163,17 +166,19 @@ extension AppState {
         dirty = true
         // A drag sends nothing until mouse-up. The debounce also covers
         // accessibility and keyboard changes that have no editing callback.
-        if draggingGrid != id { syncGrid(id, snap: false, delay: size == nil ? .milliseconds(160) : .zero) }
+        if size != nil || curved != nil { syncGrid(id, snap: false) }
+        else if draggingGrid != id { syncGrid(id, snap: false, delay: .milliseconds(160)) }
     }
 
     func syncGrid(_ id: UUID, snap: Bool, delay: Duration = .zero) {
         guard let study, let target = targets.first(where: { $0.id == id }),
               snap ? target.pick.region != "custom" : target.isEditing else { return }
-        request(.grid(id), delay: delay, operation: { [bridge] in
+        request(.grid(id), delay: delay, operation: { [bridge, space] in
             let hit = SurfaceHit(ras: target.pick.ras, hemisphere: target.pick.hemisphere, vertex: target.pick.vertex)
             let result = try await bridge.pick(study, key: target.key, hit: snap ? nil : hit,
                                                peakInRegion: snap ? target.pick.region : nil,
                                                threshold: target.threshold, grid: target.grid)
+            guard space?.contains(result.gridPoints) == true else { throw PlanningError("Grid extends outside the T1.") }
             guard result.mapHash == target.pick.mapHash else { throw PlanningError("Source files changed. Reload the subject.") }
             guard result.region == target.pick.region, snap || result.ijk == target.pick.ijk else {
                 throw PlanningError("The engine returned a different location. Pick the target again.")
@@ -189,7 +194,9 @@ extension AppState {
         }) { [self] result in
             guard let i = targets.firstIndex(where: { $0.id == id }),
                   targets[i].grid == target.grid, targets[i].pick.ijk == target.pick.ijk else { return }
-            targets[i].validatedGrid = target.grid
+            let grid = target.grid.confirmed(by: result)
+            targets[i].grid = grid
+            targets[i].validatedGrid = grid
             targets[i].pick = result
             if snap {
                 targets[i].surfaceAnchor = surfaceAnchor(for: result)
@@ -202,5 +209,16 @@ extension AppState {
             }
             dirty = true
         }
+    }
+}
+
+private extension GridSettings {
+    // Legacy engines return only flat nodes. Keep the checkbox and export in
+    // sync with what was actually evaluated, including after Snap to Peak.
+    func confirmed(by pick: PickResponse) -> Self {
+        var result = self
+        if size > 1 { result.curved = pick.curved == true }
+        if !pick.isOriented { result.angle = 0 }
+        return result
     }
 }

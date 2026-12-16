@@ -6,6 +6,7 @@ private func expectFailure<T>(_ operation: () throws -> T, _ message: String) th
     throw PlanningError("Expected rejection: \(message)")
 }
 
+@MainActor
 func checkContracts(_ root: URL, mesh: BinaryMesh, descriptor: MeshDescriptor) throws {
     try expect(mesh.nearestVertex(face: 0, position: [-0.95, -0.95, 0]) == 0, "Nearest triangle vertex")
     try expect(mesh.nearestVertex(face: 1, position: .zero) == nil, "Out-of-range face")
@@ -34,6 +35,9 @@ func checkContracts(_ root: URL, mesh: BinaryMesh, descriptor: MeshDescriptor) t
     """.utf8)
     let task = try JSONDecoder().decode(PickResponse.self, from: json)
     try task.validate(key: "production/test", size: 1, threshold: 3.1)
+    try expect(task.curved == nil && task.trajectory == nil && task.scalpRAS == nil && task.gridPoints[0].axes == nil,
+               "Legacy picks may omit all trajectory fields")
+    try checkTrajectoryContracts(legacy: task)
     try expect(task.runZ?["a"] == .some(nil), "Nullable run value")
     try expectFailure({ try task.validate(key: "rest/legacy", size: 1, threshold: 0.3) }, "task value under a rest key")
     try expect(TargetPlan.uniqueName("  IFG (op) ", region: "custom", existing: ["IFG_op"]) == "IFG_op_2", "Unique safe name")
@@ -77,6 +81,81 @@ func checkContracts(_ root: URL, mesh: BinaryMesh, descriptor: MeshDescriptor) t
         }
     }
     print("Schema, mesh integrity, threshold provenance, naming and letterboxed slice checks passed")
+}
+
+@MainActor
+private func checkTrajectoryContracts(legacy: PickResponse) throws {
+    let key = "production/test"
+    let grid = GridSettings(size: 5)
+    let center = SIMD3<Double>(-1, 2, 3)
+    let basis: [[Double]] = [[1,0,0], [0,1,0], [0,0,1]]
+    var nodes = [[String: Any]]()
+    for j in -2...2 {
+        for i in -2...2 {
+            let point = center + SIMD3(Double(i * 10), Double(j * 10), -0.6 * Double(i * i + j * j))
+            let normal = simd_normalize(SIMD3(Double(i) / 10, Double(j) / 10, 1))
+            let x = simd_normalize(simd_cross(SIMD3(0, 1, 0), normal))
+            let axes = [x.array, simd_cross(normal, x).array, normal.array]
+            nodes.append(["i": i, "j": j, "ras": point.array, "axes": axes, "in_roi": i == 0,
+                          "scalp_ras": (point + 18.5 * normal).array, "depth_mm": 18.5])
+        }
+    }
+    // Use noncanonical wire order to exercise adjacency by index.
+    let object: [String: Any] = ["ras": center.array, "ijk": [4,5,6], "region": "custom", "z": 3.9,
+                                 "in_roi": true, "axes": basis, "axes_method": "scalp_normal",
+                                 "curved": true, "trajectory": true, "trajectory_method": "scalp_normal",
+                                 "scalp_ras": [-1,2,21.5], "depth_mm": 18.5, "grid_points": Array(nodes.reversed())]
+    let pick = try JSONDecoder().decode(PickResponse.self, from: JSONSerialization.data(withJSONObject: object))
+    try pick.validate(key: key, size: grid.size, threshold: 3.1)
+    var incomplete = object
+    nodes[0]["axes"] = [[0,0,1]]
+    incomplete["grid_points"] = nodes
+    let invalid = try JSONDecoder().decode(PickResponse.self, from: JSONSerialization.data(withJSONObject: incomplete))
+    try expectFailure({ try invalid.validate(key: key, size: 5, threshold: 3.1) }, "incomplete per-node frame")
+    nodes[0].removeValue(forKey: "axes")
+    incomplete["grid_points"] = nodes
+    let missing = try JSONDecoder().decode(PickResponse.self, from: JSONSerialization.data(withJSONObject: incomplete))
+    try missing.validate(key: key, size: 5, threshold: 3.1)
+    try expect(missing.gridPoints[0].axes == nil, "Optional per-node frame")
+    nodes[0] = nodes[1]
+    incomplete["grid_points"] = nodes
+    let duplicate = try JSONDecoder().decode(PickResponse.self, from: JSONSerialization.data(withJSONObject: incomplete))
+    try expectFailure({ try duplicate.validate(key: key, size: 5, threshold: 3.1) }, "duplicate grid index")
+    let corner = pick.gridPoints[0]
+    try expect(pick.curved == true && pick.trajectory == true && pick.trajectoryMethod == "scalp_normal" &&
+               pick.scalpRAS == [-1,2,21.5] && pick.validDepthMM == 18.5 && corner.depthMM == 18.5 &&
+               corner.axes?.isFrame == true && corner.scalpRAS?.isPoint == true &&
+               corner.axes?[2] != pick.axes[2], "Center and per-node trajectory schema")
+    var target = TargetPlan(name: "Test", key: key, threshold: 3.1, pick: pick, allowBelowThreshold: false,
+                            grid: grid, validatedGrid: grid, surfaceAnchor: [-1, 2, 4])
+    let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(target.payload)) as? [String: Any]
+    try expect(payload?["curved"] as? Bool == true && payload?["trajectory"] as? Bool == true &&
+               payload?["ras"] as? [Double] == center.array, "Curved trajectory export uses the validated target")
+    try checkTrajectoryScene(target, legacy: legacy)
+    target.grid.angle = 90
+    let rotated = target.points[0]
+    try expect(simd_distance(target.axes[1].vector, [-1, 0, 0]) < 1e-10 && target.axes[2] == basis[2] &&
+               simd_distance(rotated.ras.vector - center, [-20, 20, -4.8]) < 1e-10 &&
+               abs(rotated.axes![2][0] + corner.axes![2][1]) < 1e-10 && rotated.inROI == nil, "Local curved rotation")
+    target.grid.spacing = 5
+    try expect(simd_distance(target.points[0].ras.vector - center, [-10, 10, -2.4]) < 1e-10 &&
+               target.pick.gridPoints[0] == corner, "Local spacing preview preserves the validated nodes")
+    target.grid.curved = false
+    try expect(target.points.allSatisfy { $0.ras[2] == center.z } && !target.payload.curved, "Flat local preview")
+    let marker = try JSONDecoder().decode(PickResponse.self, from: Data("""
+    {"ras":[-1,2,3],"ijk":[4,5,6],"region":"custom","z":3.9,"in_roi":true,"axes_method":"unoriented_marker",
+    "axes":[[1,0,0],[0,1,0],[0,0,1]],"grid_points":[{"i":0,"j":0,"ras":[-1,2,3]}]}
+    """.utf8))
+    target.pick = marker
+    target.grid = GridSettings(size: 1)
+    target.validatedGrid = target.grid
+    try expect(!marker.isOriented && !target.payload.curved && !target.payload.trajectory, "Unoriented marker export")
+    let flat = EngineRequest(id: 1, cmd: "pick", args: ["curved": .flag(false), "trajectory": .flag(true)])
+    let wire = try JSONSerialization.jsonObject(with: flat.line()) as? [String: Any]
+    let flags = wire?["args"] as? [String: Bool]
+    try expect(try flat.cli() == ["pick", "--trajectory"] && flags == ["curved": false, "trajectory": true],
+               "CLI omits a false flag while worker JSON preserves it")
+    try expect(try EngineArgument.flag(true).cli(key: "curved") == ["--curved"], "Curved CLI flag")
 }
 
 @MainActor

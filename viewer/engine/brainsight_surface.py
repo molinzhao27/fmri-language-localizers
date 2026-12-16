@@ -43,6 +43,7 @@ from brainsight_sources import (
     find_surface_task_maps as _find_surface_task_maps,
 )
 from brainsight_v17 import TEMPLATE as V17_TEMPLATE
+from brainsight_trajectory import _compute_depth_mm as _compute_depth_mm
 
 TASK_LABELS = {
     "production": "Production",
@@ -225,25 +226,6 @@ def _default_map_key(study):
 
 def _estimate_head_mask(study):
     return study.head.envelope.mask
-
-
-def _compute_depth_mm(study, ijk, normal, head_mask=None):
-    """First exit along the outward ray. A clipped ray has unknown depth."""
-    if head_mask is None:
-        if not study.head.envelope.full:
-            return None
-        head_mask = _estimate_head_mask(study)
-    n = np.asarray(normal, dtype=float)
-    if np.linalg.norm(n) < 1e-6 or not head_mask[ijk]:
-        return None
-    steps = np.arange(.5, 100.5, .5)
-    voxels = np.rint(ijk + steps[:, None] * (n / np.linalg.norm(n))).astype(int)
-    valid = np.all((voxels >= 0) & (voxels < np.array(study.ref.shape)), axis=1)
-    exits = np.flatnonzero(~head_mask[tuple(voxels[valid].T)])
-    if len(exits) == 0:
-        return None
-    first = int(exits[0])
-    return float(steps[first])
 
 
 def cmd_discover(args):
@@ -446,27 +428,23 @@ def cmd_pick(args):
     base = _study(args)
     key = args.map
     threshold = _threshold(key, args.threshold)
-    bp.validate_grid(args.size, args.spacing, args.angle)
+    curved, trajectory = getattr(args, "curved", False), getattr(args, "trajectory", False)
+    bp.validate_grid(args.size, args.spacing, args.angle, curved, trajectory)
     study = base.for_map(key)
     h, vertex = _vertex(getattr(args, "hemisphere", None), getattr(args, "vertex", None))
     site = cortex.locate(study, key, threshold, ras=args.ras, peak=args.peak_in_region, h=h, vertex=vertex)
-    ijk = tuple(site["ijk"])
-    try:
-        axes, method = bp.grid_frame(study, ijk, args.angle)
-    except ValueError:
-        if args.size > 1:
-            raise
-        # A point marker has no orientation. Leave the preview depth unknown.
-        axes, method, depth = np.eye(3), "unoriented_marker", None
-    else:
-        depth = _compute_depth_mm(base, ijk, axes[2])
-    spec = {**site, "axes": axes.tolist(), "size": args.size, "spacing": args.spacing}
+    geometry = bp.plan_geometry(study, site["ras"], args.size, args.spacing, args.angle,
+                                curved, trajectory, preview=True)
+    site["warnings"].extend(bp.geometry_warnings(geometry))
+    spec = {**site, **geometry, "size": args.size, "spacing": args.spacing}
     points = list(bp.grid_samples(study, spec))
     outside = [[p["i"], p["j"]] for p in points if not p["in_volume"]]
     if outside:
         site["warnings"].append(f"{len(outside)} grid nodes outside the T1. Reduce size or spacing.")
-    return {**site, "axes": axes.tolist(), "axes_method": method, "depth_mm": depth,
-            "angle_sign": -1 if bp.axes_from_normal(axes[2])[1, 2] < -1e-12 else 1,
+    geometry.pop("nodes", None)
+    geometry.pop("coil_angle", None)
+    sign = 1 if trajectory or bp.axes_from_normal(geometry["axes"][2])[1, 2] >= -1e-12 else -1
+    return {**site, **geometry, "angle_sign": sign,
             "grid_points": points, "grid_in_volume": not outside, "nodes_outside": outside,
             "map_hash": _map_hash(study, key), "t1_sha256": study.refhash,
             "mismatch": site["label_mismatch"] or site["threshold_disagreement"]}
@@ -683,7 +661,8 @@ def _draft_target(study, entry):
     spacing = entry.get("spacing", 10.)
     angle = entry.get("angle", entry.get("coil_angle", 0.))
     require(entry.get("coil_angle", angle) == angle, "Conflicting angle and coil_angle")
-    bp.validate_grid(size, spacing, angle)
+    curved, trajectory = entry.get("curved", False), entry.get("trajectory", False)
+    bp.validate_grid(size, spacing, angle, curved, trajectory)
     allow = entry.get("allow_below_threshold", False)
     require(type(allow) is bool, "allow_below_threshold must be an explicit boolean")
     region = entry.get("region")
@@ -706,7 +685,7 @@ def _draft_target(study, entry):
     if entry.get("map_hash") is not None:
         require(entry["map_hash"] == _map_hash(view, key), "Source files changed. Reload.")
     item = view.draft(site["region"], threshold, site["ijk"], spacing, size, angle,
-                      allow, entry.get("name"), site)
+                      allow, entry.get("name"), site, curved=curved, trajectory=trajectory)
     item["source_digest"] = _map_hash(view, key)
     if auto:
         item["selection"] = "region vertex peak" if key.startswith("rest/") else "largest component peak"
@@ -806,6 +785,11 @@ def build_parser():
     pick.add_argument("--size", type=int, default=3)
     pick.add_argument("--spacing", type=float, default=10.)
     pick.add_argument("--angle", type=float, default=0.)
+    for flag, opposite in (("curved", "flat"), ("trajectory", "marker-only")):
+        group = pick.add_mutually_exclusive_group()
+        group.add_argument("--" + flag, action="store_true")
+        group.add_argument("--" + opposite, dest=flag, action="store_false")
+    pick.set_defaults(curved=False, trajectory=False)
     command("landmarks", cmd_landmarks, study=True).add_argument("--cache")
     command("head", cmd_landmarks, study=True).add_argument("--cache", required=True)
     command("check_landmarks", cmd_check_landmarks, study=True).add_argument("--landmarks", required=True)
@@ -830,6 +814,11 @@ def _arguments(cmd, args):
     argv = [cmd]
     for name, value in args.items():
         require(re.fullmatch("[a-z_]+", name) and name != "help", f"Invalid argument {name}")
+        if cmd == "pick" and name in ("curved", "trajectory"):
+            require(type(value) is bool, f"{name} must be boolean")
+            opposite = {"curved": "flat", "trajectory": "marker-only"}[name]
+            argv.append("--" + (name if value else opposite))
+            continue
         if value is None:
             continue
         flag = "--" + name.replace("_", "-")

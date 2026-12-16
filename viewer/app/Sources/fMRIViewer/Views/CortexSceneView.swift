@@ -149,7 +149,7 @@ final class CorticalSCNView: SCNView {
         if changedStudy || old?.hemispheres != new.hemispheres || old?.surface != new.surface || old?.tmsMode != new.tmsMode {
             for (side, surface) in corticalSurfaces { surface.node.isHidden = !new.hemispheres.shows(side) }
             cortexRootNode.isHidden = new.surface == .skin
-            markers.targetRoot.isHidden = !new.tmsMode || new.surface == .skin
+            markers.targetRoot.isHidden = !new.tmsMode
             skinNode.isHidden = !new.tmsMode || new.surface == .cortex
             markers.landmarkRoot.isHidden = skinNode.isHidden
             let both = new.surface == .both
@@ -159,9 +159,11 @@ final class CorticalSCNView: SCNView {
             skinNode.childNodes.first?.renderingOrder = both ? 10 : 0
         }
         if changedStudy || old?.selection != new.selection { markers.updateSelection(new.selection) }
-        if changedStudy || old?.preview != new.preview { markers.updatePreview(new.preview) }
-        if changedStudy || old?.targets != new.targets || old?.selectedTarget != new.selectedTarget {
-            markers.updateTargets(new.targets, selected: new.selectedTarget)
+        if changedStudy || old?.surface != new.surface || old?.preview != new.preview {
+            markers.updatePreview(new.preview, surface: new.surface, meshes: new.meshes)
+        }
+        if changedStudy || old?.surface != new.surface || old?.targets != new.targets || old?.selectedTarget != new.selectedTarget {
+            markers.updateTargets(new.targets, selected: new.selectedTarget, surface: new.surface, meshes: new.meshes)
         }
         if changedStudy || old?.landmarks != new.landmarks || old?.placingLandmark != new.placingLandmark {
             markers.updateLandmarks(new.landmarks, selected: new.placingLandmark)

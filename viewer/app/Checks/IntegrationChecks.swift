@@ -2,6 +2,23 @@ import AppKit
 import Foundation
 import simd
 
+private struct ExportedPlan: Decodable {
+    struct Target: Decodable {
+        let annotation_type: String
+        let axes: [[Double]]
+        let scalp_ras: [Double]?
+        let depth_mm: Double?
+    }
+    struct Grid: Decodable {
+        let curved: Bool
+        let nodes: [GridPoint]
+    }
+    struct Overlay: Decodable { let kind: String }
+    let overlays: [Overlay]
+    let targets: [Target]
+    let grids: [Grid]
+}
+
 @MainActor
 func settle(_ state: AppState, _ name: String, allowIssue: Bool = false) async throws {
     let clock = ContinuousClock()
@@ -69,6 +86,10 @@ func checkIntegration(_ root: URL) async throws {
     let hit = SurfaceHit(ras: [-48, -2, 26])
     let warm = try await bridge.pick(study, key: key, hit: hit, threshold: 3.1)
     print("Demo pick", warm.region, warm.formattedValue, warm.ras)
+    try expect(warm.curved == false && warm.trajectory == true && warm.trajectoryMethod == "scalp_normal" &&
+               warm.validDepthMM != nil && warm.scalpRAS?.isPoint == true && warm.isOriented &&
+               warm.gridPoints[0].axes == warm.axes && warm.gridPoints[0].scalpRAS == warm.scalpRAS &&
+               warm.gridPoints[0].depthMM == warm.depthMM, "Oriented scalp-normal point")
     let clock = ContinuousClock()
     var times = [Double]()
     for _ in 0..<12 {
@@ -85,6 +106,19 @@ func checkIntegration(_ root: URL) async throws {
     try expect(state.preview?.pick?.inROI == true, "Active task location")
     state.addPreviewTarget(size: 1)
     try expect(state.targets.count == 1 && !state.targets[0].allowBelowThreshold, "Direct point")
+    let point = state.targets[0]
+    state.setGridEditing(true, id: point.id)
+    state.editGrid(point.id, angle: 90)
+    let pointAxes = state.targets[0].axes
+    try expect(state.running.isEmpty && state.targets[0].isEditing && state.targets[0].grid.angle == 90 &&
+               simd_distance(pointAxes[0].vector, warm.axes[1].vector) < 1e-8 && pointAxes[2] == warm.axes[2],
+               "Local point rotation around +Z")
+    state.setGridEditing(false, id: point.id)
+    try await settle(state, "point synchronization")
+    try expect(state.targets[0].grid.angle == 90 && !state.targets[0].isEditing &&
+               simd_distance(pointAxes[1].vector, state.targets[0].pick.axes[1].vector) < 1e-8 &&
+               state.targets[0].pick.scalpRAS == warm.scalpRAS && state.targets[0].payload.trajectory &&
+               !state.targets[0].payload.curved, "Point angle persisted through engine validation")
     state.pickCortex(hit)
     try await settle(state, "grid click")
     state.addPreviewTarget(size: 3)
@@ -92,6 +126,13 @@ func checkIntegration(_ root: URL) async throws {
     try await settle(state, "grid add")
     try expect(state.targets.count == 2 && state.targets.last?.points.count == 9, "Exactly one 3x3 grid")
     let id = state.selectedTargetID!
+    try expect(state.selectedTarget?.pick.curved == true && state.selectedTarget?.payload.curved == true &&
+               state.selectedTarget?.pick.trajectory == true, "3×3 defaults to curved trajectories")
+    state.editGrid(id, curved: false)
+    try expect(state.running.contains(.grid(id)), "Curvature toggle must synchronize immediately")
+    try await settle(state, "switch to flat")
+    try expect(state.selectedTarget?.pick.curved == false && state.selectedTarget?.payload.trajectory == true,
+               "Flat grid keeps trajectories")
     state.setGridEditing(true, id: id)
     for n in 0...72 { state.editGrid(id, spacing: 9, angle: Double(n * 5)) }
     state.editGrid(id, angle: 65)
@@ -100,6 +141,19 @@ func checkIntegration(_ root: URL) async throws {
     state.setGridEditing(false, id: id)
     try await settle(state, "grid synchronization")
     try comparePoints(previewPoints, state.selectedTarget!.points)
+    state.editGrid(id, curved: true)
+    try await settle(state, "restore curved grid")
+    state.setGridEditing(true, id: id)
+    state.editGrid(id, angle: 105)
+    try expect(state.selectedTarget!.points.allSatisfy { $0.axes?.isFrame == true && $0.inROI == nil } &&
+               state.running.isEmpty, "Curved drag must retain local frames without resampling")
+    state.setGridEditing(false, id: id)
+    try await settle(state, "curved grid synchronization")
+    let exact = try await bridge.pick(study, key: key, hit: hit, threshold: 3.1,
+                                      grid: GridSettings(size: 3, spacing: 9, angle: 105))
+    try expect(state.selectedTarget?.points == exact.gridPoints && exact.curved == true &&
+               exact.gridPoints.allSatisfy { $0.axes?.isFrame == true && $0.scalpRAS?.isPoint == true && $0.depthMM != nil },
+               "Mouse-up must replace local estimates with exact per-node trajectories")
 
     state.setViewMode(.split)
     try await settle(state, "slices")
@@ -187,20 +241,42 @@ func checkIntegration(_ root: URL) async throws {
     try expect(state.selectedTarget?.grid.angle == 35 && state.selectedTarget?.pick.vertex == vertex, "Latest geometry wins")
     for region in ["L-precentral", "R-precentral"] {
         let base = try await bridge.pick(study, key: key, peakInRegion: region, threshold: 3.1)
-        let settings = GridSettings(size: 5, spacing: 8, angle: 60)
+        let settings = GridSettings(size: 5, spacing: 8, angle: 60, curved: false)
         let axes = settings.rotatedAxes(base.axes, from: 0, angleSign: base.angleSign ?? 1)
         let actual = try await bridge.pick(study, key: key, peakInRegion: region, threshold: 3.1, grid: settings)
         try comparePoints(settings.points(center: base.ras, axes: axes), actual.gridPoints)
+        var curved = settings
+        curved.curved = true
+        let bent = try await bridge.pick(study, key: key, peakInRegion: region, threshold: 3.1, grid: curved)
+        try expect(bent.curved == true && bent.gridPoints[12].ras == base.ras &&
+                   bent.gridPoints.contains { abs(simd_dot($0.ras.vector - base.ras.vector, axes[2].vector)) > 0.1 } &&
+                   bent.gridPoints.contains { $0.axes?[2] != bent.axes[2] }, "Curved 5×5 shape and diverging normals")
     }
     let payload = try state.makePayload()
     try expect(payload.landmarks.count == 4 && payload.targets.last?.vertex == vertex &&
                payload.targets.allSatisfy { $0.map_hash != nil }, "Export provenance")
+    try expect(payload.targets.map(\.curved) == [false, true, true] && payload.targets.allSatisfy(\.trajectory) &&
+               payload.targets.map(\.angle) == [90, 105, 35], "Export geometry and coil angles")
     let result = try await bridge.exportProject(study, payload: payload, out: root.appendingPathComponent("export"), imagesOnly: true)
     try expect(!result.hasBsproj && result.summary.landmarks == 4 && result.summary.grids == 2 &&
                result.summary.targets == 3 && FileManager.default.fileExists(atPath: result.zip), "Images-only export")
-    let plan = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: result.folder).appendingPathComponent("plan.json"))) as! [String: Any]
-    let overlays = plan["overlays"] as! [[String: Any]]
-    try expect(overlays.contains { ($0["kind"] as? String) == "r" }, "Rest provenance in the exported plan")
+    let planURL = URL(fileURLWithPath: result.folder).appendingPathComponent("plan.json")
+    let plan = try JSONDecoder().decode(ExportedPlan.self, from: Data(contentsOf: planURL))
+    try expect(plan.overlays.contains { $0.kind == "r" }, "Rest provenance in the exported plan")
+    try expect(plan.targets.count == 3 && plan.targets.allSatisfy { $0.annotation_type == "trajectory" },
+               "Expected three oriented target annotations")
+    try expect(plan.grids.count == 2 && plan.grids.allSatisfy(\.curved), "Expected two curved grids")
+    for (saved, target) in zip(plan.targets, state.targets) {
+        try expect(saved.axes == target.pick.axes, "Exported center axes differ for \(target.name)")
+        try expect(saved.scalp_ras == target.pick.scalpRAS && saved.depth_mm == target.pick.depthMM,
+                   "Exported scalp contact or depth differs for \(target.name)")
+    }
+    for (grid, target) in zip(plan.grids, state.targets.dropFirst()) {
+        try comparePoints(grid.nodes, target.pick.gridPoints)
+        try expect(grid.nodes.map(\.axes) == target.pick.gridPoints.map(\.axes) &&
+                   grid.nodes.map(\.scalpRAS) == target.pick.gridPoints.map(\.scalpRAS) &&
+                   grid.nodes.map(\.depthMM) == target.pick.gridPoints.map(\.depthMM), "Exported node trajectories changed")
+    }
     print("Images-only export", result.summary.targets, "targets,", result.summary.grids, "grids,", result.summary.landmarks, "verified landmarks")
     if state.loaded?.nativeExport == true {
         let project = try await bridge.exportProject(study, payload: payload, out: root.appendingPathComponent("native"), imagesOnly: false)
@@ -214,6 +290,9 @@ func checkIntegration(_ root: URL) async throws {
     state.setTMSMode(false)
     try expect(!state.canExport && state.targets.count == 3 && state.surface == .cortex && state.viewMode == .surface3D,
                "Viewer mode hid planning without losing the plan")
+    let viewer = SceneSnapshot(state, meshes: meshes)
+    try expect(viewer.targets.isEmpty && viewer.preview == nil && viewer.selectedTarget == nil && viewer.landmarks.isEmpty,
+               "Saved trajectories or landmarks leaked into Viewer mode")
     state.setTMSMode(true)
     try expect(state.canExport && state.verifiedCount == 4, "Toggle preserved reviewed landmarks")
     state.clearLandmarks()

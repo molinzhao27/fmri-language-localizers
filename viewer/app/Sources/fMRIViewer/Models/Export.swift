@@ -32,6 +32,10 @@ extension AppState {
             }
             do {
                 try target.pick.validate(key: target.key, size: target.grid.size, threshold: target.threshold)
+                guard target.grid.usesCurvature == (target.pick.curved == true),
+                      target.pick.isOriented || (target.grid.size == 1 && target.grid.angle == 0) else {
+                    throw PlanningError("Target geometry changed. Revalidate the target before exporting.")
+                }
                 guard space.contains(target.pick.gridPoints) else { throw PlanningError("Grid extends outside the T1.") }
                 guard !target.pick.requiresOverride(at: target.threshold) || target.allowBelowThreshold else {
                     throw PlanningError("Outside the thresholded ROI. Add explicitly as a control.")

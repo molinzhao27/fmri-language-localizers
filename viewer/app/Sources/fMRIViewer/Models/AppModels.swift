@@ -15,6 +15,15 @@ extension SIMD3 where Scalar == Double {
     var array: [Double] { [x, y, z] }
 }
 
+extension Array where Element == [Double] {
+    var isFrame: Bool {
+        guard count == 3, allSatisfy({ $0.isPoint && abs(simd_length_squared($0.vector) - 1) < 0.001 }) else {
+            return false
+        }
+        return simd_distance(simd_cross(self[0].vector, self[1].vector), self[2].vector) < 0.001
+    }
+}
+
 func formatStatistic(_ value: Double?, unit: String) -> String {
     guard let value, value.isFinite else { return "\(unit) —" }
     return unit + " " + String(format: unit == "r" ? "%.2f" : "%.1f", value)
@@ -87,16 +96,20 @@ struct GridSettings: Equatable, Sendable {
     var size: Int = 1
     var spacing: Double = 10
     var angle: Double = 0
+    var curved: Bool = true
+    var usesCurvature: Bool { size > 1 && curved }
 
     static func label(_ size: Int) -> String { size == 1 ? "Point" : "\(size)×\(size)" }
 
-    // Match plane() and grid_points(). Always rotate from the last validated frame,
-    // never from the last slider tick, to avoid accumulating roundoff.
-    func rotatedAxes(_ axes: [[Double]], from baseAngle: Double, angleSign: Double) -> [[Double]] {
+    // Always rotate from the last validated frame, never from the previous slider tick.
+    func rotation(around normal: [Double], from baseAngle: Double, angleSign: Double) -> simd_quatd {
         let radians = angleSign * (angle - baseAngle) * .pi / 180
-        let c = cos(radians), s = sin(radians)
-        let x = axes[0].vector, y = axes[1].vector
-        return [(c * x + s * y).array, (c * y - s * x).array, axes[2]]
+        return simd_quatd(angle: radians, axis: simd_normalize(normal.vector))
+    }
+
+    func rotatedAxes(_ axes: [[Double]], from baseAngle: Double, angleSign: Double) -> [[Double]] {
+        let transform = rotation(around: axes[2], from: baseAngle, angleSign: angleSign)
+        return [transform.act(axes[0].vector).array, transform.act(axes[1].vector).array, axes[2]]
     }
 
     func points(center: [Double], axes: [[Double]]) -> [GridPoint] {
@@ -130,14 +143,29 @@ struct TargetPlan: Identifiable, Equatable, Sendable {
 
     var isEditing: Bool { grid != validatedGrid }
     var axes: [[Double]] {
-        isEditing ? grid.rotatedAxes(pick.axes, from: validatedGrid.angle, angleSign: pick.angleSign ?? 1) : pick.axes
+        guard grid.angle != validatedGrid.angle else { return pick.axes }
+        return grid.rotatedAxes(pick.axes, from: validatedGrid.angle, angleSign: pick.angleSign ?? 1)
     }
     var points: [GridPoint] {
-        isEditing ? grid.points(center: pick.ras, axes: axes) : pick.gridPoints
+        guard isEditing else { return pick.gridPoints }
+        guard grid.usesCurvature, pick.curved == true, grid.size == validatedGrid.size else {
+            return grid.points(center: pick.ras, axes: axes)
+        }
+        // Keep the measured shape and fan of normals while dragging. Membership,
+        // contact and depth are unknown at the new nodes until the engine replies.
+        let rotation = grid.rotation(around: pick.axes[2], from: validatedGrid.angle, angleSign: pick.angleSign ?? 1)
+        let scale = grid.spacing / validatedGrid.spacing
+        let center = pick.ras.vector
+        return pick.gridPoints.map { point in
+            let position = center + rotation.act(point.ras.vector - center) * scale
+            let frame = point.axes?.map { rotation.act($0.vector).array }
+            return GridPoint(i: point.i, j: point.j, ras: position.array, region: nil, z: nil, inROI: nil, axes: frame)
+        }
     }
     var payload: ExportTargetPayload {
         ExportTargetPayload(name: name, key: key, region: pick.region, ras: pick.ras, threshold: threshold,
                             size: grid.size, spacing: grid.spacing, angle: grid.angle,
+                            curved: grid.usesCurvature, trajectory: pick.isOriented,
                             allow_below_threshold: allowBelowThreshold, map_hash: pick.mapHash,
                             hemisphere: pick.hemisphere, vertex: pick.vertex)
     }

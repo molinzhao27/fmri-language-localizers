@@ -1,6 +1,6 @@
 # Brainsight research engine contract · version 1
 
-Use `engine/brainsight_surface.py` for every Swift request. All positions are absolute native NIfTI scanner RAS+ millimetres. Positive axes are right, anterior and superior. Keep the T1, surfaces, caches, slices, request files, draft and ZIP private. The T1 and skin include the face. These are research drafts. A grid specifies sample locations only. No coil pose, registration, stimulation parameters or device commands are produced.
+Use `engine/brainsight_surface.py` for every Swift request. All positions are absolute native NIfTI scanner RAS+ millimetres. Positive axes are right, anterior and superior. Keep the T1, surfaces, caches, slices, request files, draft and ZIP private. The T1 and skin include the face. These are research drafts. Optional trajectory poses require independent review of orientation, twist and accessibility in Brainsight 2.3.12. The engine produces no registration, stimulation parameters or device commands.
 
 ## Transport
 
@@ -17,7 +17,7 @@ Run from the project root with the environment created by `scripts/setup_venv.sh
 {"id":"bad","ok":false,"error":"the following arguments are required: --root, --subject, --cache"}
 ```
 
-IDs are strings or integers. A malformed request without a usable ID returns `id:null`. A handler error leaves the worker running. EOF and `shutdown` exit cleanly. `args` defaults to `{}`. Use snake_case keys and finite JSON numbers. Send arrays for `ras` and landmark rows, an object for `request` and a real boolean for `images_only`. A null option is omitted. `request` and `landmarks` also accept a filename or inline JSON text. Clients should ignore extra response keys.
+IDs are strings or integers. A malformed request without a usable ID returns `id:null`. A handler error leaves the worker running. EOF and `shutdown` exit cleanly. `args` defaults to `{}`. Use snake_case keys and finite JSON numbers. Send arrays for `ras` and landmark rows, an object for `request` and a real boolean for `images_only`. A null option is omitted except for the strict pick booleans `curved` and `trajectory`. `request` and `landmarks` also accept a filename or inline JSON text. Clients should ignore extra response keys.
 
 One-shot calls use the same commands, result objects and defaults. stdout contains the bare result with no envelope. An error prints `Error: …` to stderr and exits 1. Use hyphens in option names, three separate numbers for `--ras` and presence of `--images-only` for true. The command name `check_landmarks` keeps its underscore.
 
@@ -27,7 +27,7 @@ engine=(.venv/bin/python -B engine/brainsight_surface.py)
 "${engine[@]}" demo --out "$study_dir"
 common=(--root "$study_dir" --subject DEMO --anat-session ses-01)
 "${engine[@]}" load "${common[@]}" --cache "$study_dir/cache"
-"${engine[@]}" pick "${common[@]}" --map rest/55b_L --peak-in-region L-precentral --size 5 --spacing 6 --angle 37
+"${engine[@]}" pick "${common[@]}" --map rest/55b_L --peak-in-region L-precentral --size 5 --spacing 6 --angle 37 --curved --trajectory
 "${engine[@]}" landmarks "${common[@]}"
 "${engine[@]}" check_landmarks "${common[@]}" --landmarks '[]'
 ```
@@ -44,7 +44,7 @@ common=(--root "$study_dir" --subject DEMO --anat-session ses-01)
 | `discover` | `--root PATH` |
 | `load` | `S --cache DIR` |
 | `overlay` | `S --map KEY --cache DIR` |
-| `pick` | `S --map KEY [--ras R A S] [--peak-in-region NAME] [--hemisphere L/R] [--vertex INDEX] [--threshold T] [--size N] [--spacing MM] [--angle DEG]` |
+| `pick` | `S --map KEY [--ras R A S] [--peak-in-region NAME] [--hemisphere L/R] [--vertex INDEX] [--threshold T] [--size N] [--spacing MM] [--angle DEG] [--curved or --flat] [--trajectory or --marker-only]` |
 | `landmarks` | `S [--cache DIR]` |
 | `head` | `S --cache DIR`, same as `landmarks` with a cache |
 | `check_landmarks` | `S --landmarks JSON_OR_FILE` |
@@ -119,7 +119,7 @@ Supply exactly one selection mode.
 * A cortex click uses `hemisphere:"L"` or `"R"` plus `vertex` as a zero-based integer. `hemi` is an alias. A string such as `"L:123"` also supplies the side. Optional `ras` must be within 6 mm of that pial or midthickness vertex. The engine snaps from midthickness to a labelled voxel within 3 mm on the same side, parcel and locally connected bank. It fails if no match exists.
 * `peak_in_region` uses an exact parcel name such as `L-precentral`. A task peak is the maximum of the largest suprathreshold component, falling back to the parcel maximum for review if necessary. A rest peak is the maximum finite correlation over the parcel's surface vertices, followed by the same constrained snap.
 
-`threshold` defaults to 3.1 for z and 0.3 for r. It must be positive and at most 1 for r. `size` is 1, 3 or 5 (default 3), `spacing` is in (0,30] mm (default 10) and `angle` is finite degrees (default 0). Size 1 is an unoriented marker and requires angle 0.
+`threshold` defaults to 3.1 for z and 0.3 for r. It must be positive and at most 1 for r. `size` is 1, 3 or 5 (default 3), `spacing` is in (0,30] mm (default 10) and `angle` is finite degrees (default 0). Worker requests use independent booleans `curved` and `trajectory`. Both default to false for legacy picks and export targets. Send both explicitly on each pick and export. Size 1 always returns `curved:false`. A single marker requires angle 0. A single trajectory accepts a twist angle.
 
 ```text
 pick = {
@@ -130,10 +130,13 @@ pick = {
   value:num, z:num, rest_r:num?, surface_value:num?, volume_value:num,
   z_surface:num?, z_volume:num?, volume_map:str?, run_z:{filename:num?},
   in_seed:bool?, in_roi:bool, volume_in_roi:bool, requires_override:bool,
+  curved:bool, trajectory:bool, trajectory_method:Method, scalp_ras:V?,
   depth_mm:num?, axes:B, axes_method:str, angle_sign:1|-1,
   grid_points:[Node], grid_in_volume:bool, nodes_outside:[[i,j]], warnings:[str]
 }
+Method = "scalp_normal"|"brain_normal"|"unoriented_marker"
 Node = {
+  axes:B, scalp_ras:V?, depth_mm:num?, trajectory_method:Method,
   i:int, j:int, ras:V, region:str, unit:"z"|"r", value:num, z:num, in_roi:bool,
   in_volume:bool, volume_value:num?, volume_in_roi:bool,
   surface_vertex?:int, surface_distance_mm?:num
@@ -144,11 +147,18 @@ Use `value` with `unit`. In pick and node responses `z` is a compatibility alias
 
 `ras` and `ijk` identify the snapped voxel centre. `vertex` preserves an explicit vertex selection or a rest peak. `surface_vertex` may also identify a nearest sample for a slice click. On resize and export preserve the returned `vertex` if present. Do not replace a null `vertex` with `surface_vertex`. Retain `hemisphere`, `key`, `threshold`, `region`, `ras` and the opaque `map_hash` from the same pick.
 
-The projected rest volume assigns each labelled cortical voxel the nearest same-hemisphere midthickness sample at distance **less than 3 mm**. Unmapped, non-finite and non-cortical voxels are zero. `volume_value` and `volume_in_roi` describe this image or the native task image. `in_roi` at the centre checks cortical membership and `value >= threshold`. `requires_override` is true if either centre membership fails. `mismatch` combines parcel and threshold disagreement. Preserve all warnings. `depth_mm` estimates the first exit from the head envelope along the normal and is null if unknown.
+The projected rest volume assigns each labelled cortical voxel the nearest same-hemisphere midthickness sample at distance **less than 3 mm**. Unmapped, non-finite and non-cortical voxels are zero. `volume_value` and `volume_in_roi` describe this image or the native task image. `in_roi` at the centre checks cortical membership and `value >= threshold`. `requires_override` is true if either centre membership fails. `mismatch` combines parcel and threshold disagreement. Preserve all warnings.
 
-Grid axes are rows `[x,y,n]` in scanner coordinates with `y = n × x`. The outward normal is estimated from a local 9 mm Gaussian brain mask gradient (`brain_mask_gradient_sigma9mm`). At zero degrees x is projected posterior, using projected superior when the first projection's length is below 0.3. Positive angles rotate toward superior on the lateral surfaces. For a local preview from axes at angle `a`, use `d = angle_sign × (new_angle − a) × π / 180`, `x′ = cos(d)x + sin(d)y` and `y′ = n × x′`. Re-pick before accepting the grid. A failed plane is an error for grids. A single marker can return identity axes with `axes_method:"unoriented_marker"` and null depth. Marker axes are never exported.
+### Geometry and orientation
 
-Nodes use `ras + spacing × (i x + j y)` with `j` outermost and `i` innermost, each from `−floor(size/2)` to `+floor(size/2)`. Task node values use linear interpolation. Their membership uses the nearest voxel. Rest nodes sample the nearest midthickness vertex in the target hemisphere, preserving the clicked vertex at the centre. The distance and vertex are reported for in-volume rest nodes. Missing node correlations display as zero. Rest `in_roi` compares the vertex r with the threshold and the nearest voxel label with the requested parcel. `volume_in_roi` always describes the voxel ROI. For custom targets the parcel mask is all labelled cortex. A node outside the T1 has `in_volume:false`, a null volume value, zero display value and false membership. Unlabelled nodes use `region:"-"`. Block acceptance if `grid_in_volume:false`. Export rejects any such node and identifies the target.
+* In trajectory mode the rows of `axes` are the right-handed scanner RAS vectors `[X,Y,Z]`. X spans the coil wings, Y points forward along the junction, the handle extends along −Y and Z points outward. The zero-angle frame is transported from the superior pole with X posterior. Positive angles rotate X toward Y about +Z. At the inferior antipode the half-turn uses X. Each node inherits the centre twist by the shortest rotation from the centre Z to its own Z. `angle_sign` is +1.
+* A 9 mm Gaussian brain-mask gradient gives the initial outward direction. The engine scores nearby outward-facing skin vertices by normal alignment and distance, then averages neighbouring normals. For `scalp_normal`, `scalp_ras` is the selected vertex and `depth_mm` is its Euclidean distance d from the target. Z is the normalized blend of the contact ray and smoothed normal with ray weight `0.0025 d² / (1 + 0.0025 d²)`. The blended axis need not intersect that vertex exactly. `brain_normal` indicates a missing, clipped or unsuitable skin patch. Its contact is null and depth is the estimated mask exit or null.
+* In marker mode `trajectory_method` is `unoriented_marker`. The grid plane uses the existing brain gradient with projected posterior X, switching to projected superior when the first projection's length is below 0.3. Positive angles turn toward superior on lateral surfaces. A flat legacy preview can include the estimated exit depth. A failed plane is an error for grids. A single marker can return identity axes with `axes_method:"unoriented_marker"` and null depth. Point markers have no exported orientation.
+* For a local preview from axes at angle a use `d = angle_sign × (new_angle − a) × π / 180`, `X′ = cos(d)X + sin(d)Y` and `Y′ = Z × X′`. Re-pick before accepting any change. Always use returned node coordinates and axes for the validated grid.
+
+Flat positions are `ras + spacing × (i X + j Y)` with j outermost and i innermost, each from −floor(size/2) to +floor(size/2). Curved grids bend each radial offset along a circular arc of the same length toward −Z. The working envelope is an 8 mm spherical closing of the brain mask with its signed distance blurred at 2 mm sigma. The centre is exact. The solver follows its relative depth, easing extreme offsets toward −8 to +2 mm, keeping flat or concave directions planar and limiting the bend to 1.4 radians. The envelope bridges narrow sulci. Reduce size or spacing if the bend limit leaves a node outside both the envelope allowance and the head mask. Inspect individual nodes for anatomical fit.
+
+Task node values use linear interpolation. Their membership uses the nearest voxel. Rest nodes sample the nearest midthickness vertex in the target hemisphere, preserving the clicked vertex at the centre. The distance and vertex are reported for in-volume rest nodes. Missing node correlations display as zero. Rest `in_roi` compares the vertex r with the threshold and the nearest voxel label with the requested parcel. `volume_in_roi` always describes the voxel ROI. For custom targets the parcel mask is all labelled cortex. A node outside the T1 has `in_volume:false`, a null volume value, zero display value and false membership. Unlabelled nodes use `region:"-"`. Block acceptance if `grid_in_volume:false`. Export rejects any such node and identifies the target.
 
 ## Skin, landmarks and review
 
@@ -217,14 +227,14 @@ Convert a tap to the original PNG's top-left pixel coordinates after undoing any
 Send a fresh, unused output folder and a request object. Use `images_only:true` only after the user chooses an image bundle. When false or omitted the engine requires native creation and fails if unavailable. It never silently downgrades. The following example selects a demo rest peak by region. For reviewed targets preserve the full pick fields below.
 
 ```json
-{"targets":[{"key":"rest/55b_L","region":"L-precentral","name":"FC","threshold":0.3,"size":5,"spacing":6,"angle":37,"allow_below_threshold":false}],"landmarks":[]}
+{"targets":[{"key":"rest/55b_L","region":"L-precentral","name":"FC","threshold":0.3,"size":5,"spacing":6,"angle":37,"curved":true,"trajectory":true,"allow_below_threshold":false}],"landmarks":[]}
 ```
 
 ```text
 request = {subject?:str, anat_session?:str?, t1_sha256?:SHA, targets:[Target], landmarks?:[Mark]}
 Target = {key:str, name?:str, region?:str, ras?:V, point?:I, hemisphere?:side?,
           vertex?:int?, threshold?:num, size?:int, spacing?:num, angle?:num,
-          allow_below_threshold?:bool, map_hash?:SHA}
+          curved?:bool, trajectory?:bool, allow_below_threshold?:bool, map_hash?:SHA}
 Mark = {name:str, ras:V, verified:true, source:"manual"|"auto"}
 export = {
   folder:str, zip:str, has_bsproj:bool, warnings:[str],
@@ -233,8 +243,8 @@ export = {
 ```
 
 * Send at least one target. Pass the original `key`, `map_hash`, `ras`, `region`, `hemisphere`, `vertex` and `threshold` plus the last validated grid settings. Preserve `load.t1_sha256` at request level. Supplied subject and session must match the normalized study. Hash fields are optional for direct batch creation. Swift should always supply them.
-* `point` is a working-grid voxel triple and is mutually exclusive with `ras`. A vertex requires its side. A region alone triggers peak selection. `map` and `coil_angle` are compatibility aliases for `key` and `angle`. Conflicting aliases fail. The angle only sets a flat grid's rotation.
-* A threshold override requires explicit `allow_below_threshold:true` on that target. This never bypasses a missing map, invalid geometry or an out-of-bounds grid. The default is false. Failures include the target index and name. Names are ASCII-folded and sanitized with a region fallback and a numeric prefix. `summary.overrides` contains the resulting marker names.
+* `point` is a working-grid voxel triple and is mutually exclusive with `ras`. A vertex requires its side. A region alone triggers peak selection. `map` and `coil_angle` are compatibility aliases for `key` and `angle`. Conflicting aliases fail. The engine recomputes all poses and node locations from the selected anatomy and settings.
+* A threshold override requires explicit `allow_below_threshold:true` on that target. This never bypasses a missing map, invalid geometry or an out-of-bounds grid. The default is false. Failures include the target index and name. Names are ASCII-folded and sanitized with a region fallback and a numeric prefix. `summary.overrides` contains the resulting target names.
 * Omit landmarks, send `[]`, or supply all four confirmed rows. The engine repeats the geometry, source and verification checks on fresh anatomy. `verified:true` must reflect human review. Any edit requires fresh confirmation.
 * Existing folders and ZIPs are preserved. Timestamped app names of the form `Brainsight_sub-ID_YYYYMMDD_HHMMSS` automatically get a suffix on collision. Use the returned paths. Failures in image writing, native building, hashing or packaging remove the newly created private draft and any partial archive.
 
@@ -242,7 +252,11 @@ The folder and adjacent ZIP contain the T1 and overlays in the same 1 mm scanner
 
 `plan.json` retains source and working affines, source shape, resampling flag, T1 digest, `sources` keyed by source-relative path, output `images` digests, `maps` with model and projection or sampling provenance, `overlays`, `selection`, `targets`, `grids`, `landmarks` and `warnings`. Each `selection[].map_hash` is a **per-file dictionary**. The opaque pick token is stored as `selection[].source_digest` for bridge exports. Rest records include both source GIFTI hashes, `r`, `z:null`, `unit:"r"` and projection details. Projected correlations are preserved as signed float32. An ROI is the positive threshold mask intersected with the parcel. Custom targets share an all-cortex ROI per map and threshold. An empty ROI adds a warning.
 
-`grid.tsv` row order follows pick. `column` and `row` are signed offsets. `brainsight_node` uses one-based `(column+radius+1,row+radius+1)`. Coordinates are rounded to four decimals in mm. `unit` and `value` carry the node statistic. The legacy z column stays blank for r. Compare `in_functional_ROI` with `volume_in_ROI` and `volume_value` to distinguish a surface readout from the projected image.
+Each target and grid has an `annotation_type` of `marker` (also the legacy default) or `trajectory`. Trajectory targets store `axes`, `scalp_ras`, `depth_mm` and `trajectory_method`. Grids store `curved`. A curved grid or a trajectory grid also stores a complete `nodes` array with signed `i`, `j`, `ras` and the same pose fields as the target. Marker nodes use their axes for grid geometry.
+
+The v17 store uses annotation type and trajectory shape (0, 0) for markers and (1, 2) for trajectories. Children inherit the grid annotation. With `M` built from axis columns and RAS translation, the internal pose is `inverse(world) × M`. The node position stays a flat translation F and its adjustment is `inverse(parent) × inverse(world) × M_node × inverse(F)`. Global curvature and node twist are zero. The reader verifies the reconstructed pose of every node.
+
+`grid.tsv` row order follows pick. `column` and `row` are signed offsets. `brainsight_node` uses one-based `(column+radius+1,row+radius+1)`. Coordinates are rounded to four decimals in mm. `unit` and `value` carry the node statistic. The legacy z column stays blank for r. Compare `in_functional_ROI` with `volume_in_ROI` and `volume_value` to distinguish a surface readout from the projected image. A bundle with any curved grid or trajectory appends `scalp_R_mm`, `scalp_A_mm`, `scalp_S_mm`, `depth_mm`, `traj_Zx`, `traj_Zy` and `traj_Zz`. Unknown and inapplicable values are blank.
 
 ## Synthetic data and companion CLIs
 

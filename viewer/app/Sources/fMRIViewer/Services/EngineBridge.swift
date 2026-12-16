@@ -285,7 +285,9 @@ struct EngineBridge: Sendable {
         args["threshold"] = .number(threshold)
         args["size"] = .integer(grid.size)
         args["spacing"] = .number(grid.spacing)
-        args["angle"] = .number(grid.size > 1 ? grid.angle : 0)
+        args["angle"] = .number(grid.angle)
+        args["curved"] = .flag(grid.usesCurvature)
+        args["trajectory"] = .flag(true)
         let result = try await worker.run(PickResponse.self, "pick", args)
         if let expected = study.t1Sha256, let actual = result.t1Sha256, expected != actual {
             throw PlanningError("The source T1 changed. Reload the subject.")

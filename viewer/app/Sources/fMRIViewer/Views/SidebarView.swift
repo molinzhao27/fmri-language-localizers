@@ -412,17 +412,28 @@ private struct TargetEditor: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .disabled(target.pick.axesMethod == "unoriented_marker")
+            .disabled(!target.pick.isOriented)
             if target.grid.size > 1 {
                 GridSlider(label: "Spacing", suffix: " mm", value: target.grid.spacing, bounds: 5...20, step: 1,
                            id: target.id) { state.editGrid(target.id, spacing: $0) }
-                GridSlider(label: "Grid angle", suffix: "°", value: target.grid.angle, bounds: 0...360, step: 5,
+                Toggle("Curved to cortex", isOn: Binding(get: { target.grid.curved },
+                                                         set: { state.editGrid(target.id, curved: $0) }))
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+            }
+            if target.pick.isOriented {
+                GridSlider(label: "Coil angle", suffix: "°", value: target.grid.angle, bounds: 0...360, step: 5,
                            id: target.id) { state.editGrid(target.id, angle: $0) }
             }
             HStack {
                 Button("Snap to Peak") { state.syncGrid(target.id, snap: true) }
                     .disabled(target.pick.region == "custom" || state.running.contains(.grid(target.id)) || target.isEditing)
                 Spacer()
+                if let depth = target.pick.validDepthMM {
+                    Text(String(format: "Depth %.1f mm", depth))
+                        .foregroundStyle(ViewerStyle.muted)
+                        .lineLimit(1)
+                }
                 if state.running.contains(.grid(target.id)) {
                     ProgressView().controlSize(.mini)
                 }

@@ -2,13 +2,13 @@
 
 The writer uses the v17 Core Data schema and stock display scenes from the
 vendor's local MNI project template. Each output has a fresh store ID, native
-T1 anatomy, image bookmarks, marker targets and grids, and image landmarks.
+T1 anatomy, image bookmarks, marker or trajectory targets and grids, and image landmarks.
 The coordinate conversion is only defined for a 1 mm axis-aligned RAS+ grid.
 """
 
 import base64
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import errno
 import hashlib
 import json
@@ -119,6 +119,12 @@ def _read_transform(value):
 def _translation(xyz):
     matrix = np.eye(4)
     matrix[:3, 3] = xyz
+    return matrix
+
+
+def _pose(ras, axes):
+    matrix = _translation(ras)
+    matrix[:3, :3] = axes.T
     return matrix
 
 
@@ -243,6 +249,9 @@ class Grid:
     spacing: float
     size: int
     axes: np.ndarray
+    annotation_type: str = 'marker'
+    curved: bool = False
+    nodes: dict | None = None
 
     def offsets(self):
         half = (self.size - 1) / 2
@@ -250,6 +259,11 @@ class Grid:
             for x in range(self.size):
                 offset = self.spacing * np.array([x - half, y - half, 0.0])
                 yield x, y, offset
+
+    def node_pose(self, x, y, offset):
+        if self.nodes is None:
+            return _pose(self.ras + offset @ self.axes, self.axes)
+        return self.nodes[x - self.size // 2, y - self.size // 2]
 
 
 @dataclass(frozen=True)
@@ -263,6 +277,7 @@ class Plan:
     targets: dict
     grids: list
     landmarks: dict
+    target_axes: dict = field(default_factory=dict)
 
 
 def _number(value, label):
@@ -270,14 +285,88 @@ def _number(value, label):
     return float(value)
 
 
+def _array(value, shape, label):
+    _require(isinstance(value, list) and np.shape(value) == shape and
+             all(type(v) in (int, float) for v in np.asarray(value, dtype=object).flat),
+             f'Invalid {label}')
+    array = np.asarray(value, dtype=float)
+    _require(np.isfinite(array).all(), f'Invalid {label}')
+    return array
+
+
+def _axes(entry, name):
+    axes = _array(entry.get('axes'), (3, 3), f'axes for {name}')
+    _require(np.allclose(axes @ axes.T, np.eye(3), rtol=0, atol=ATOL) and
+             np.isclose(np.linalg.det(axes), 1, rtol=0, atol=ATOL),
+             f'Expected right-handed orthonormal grid axes: {name}')
+    return axes
+
+
+def _annotation(entry):
+    kind = entry.get('annotation_type', 'marker')
+    _require(kind in ('marker', 'trajectory'), f'Invalid annotation type for {entry["name"]}')
+    return kind
+
+
+def _check_contact(entry, name, ras, axes, annotation):
+    method = entry.get('trajectory_method')
+    scalp, depth = entry.get('scalp_ras'), entry.get('depth_mm')
+    if annotation == 'marker':
+        _require(method in (None, 'unoriented_marker') and scalp is None and depth is None,
+                 f'Unexpected trajectory on marker {name}')
+        return
+    _require(method in (None, 'scalp_normal', 'brain_normal'), f'Invalid trajectory method for {name}')
+    if depth is not None:
+        depth = _number(depth, f'depth for {name}')
+        _require(depth > 0., f'Invalid depth for {name}')
+    if scalp is not None:
+        delta = _array(scalp, (3,), f'scalp RAS for {name}') - ras
+        _require(method != 'brain_normal' and delta @ axes[2] > 0. and
+                 (depth is None or np.isclose(np.linalg.norm(delta), depth, rtol=0., atol=ATOL)),
+                 f'Inconsistent scalp contact for {name}')
+    else:
+        _require(method != 'scalp_normal', f'Missing scalp contact for {name}')
+
+
+def _grid_nodes(entry, centre, axes, annotation, spacing):
+    name, size = entry['name'], entry['size']
+    curved = entry.get('curved', False)
+    _require(type(curved) is bool, f'Invalid curved flag for {name}')
+    if 'nodes' not in entry:
+        _require(not curved, f'Missing curved grid nodes for {name}')
+        return None, False
+    raw = entry['nodes']
+    _require(isinstance(raw, list) and len(raw) == size**2 and size % 2 == 1,
+             f'Expected a complete odd grid for {name}')
+    nodes = {}
+    for node in raw:
+        _require(isinstance(node, dict), f'Invalid grid node for {name}')
+        i, j = node.get('i'), node.get('j')
+        _require(all(type(k) is int and abs(k) <= size // 2 for k in (i, j)) and (i, j) not in nodes,
+                 f'Invalid or duplicate grid node index for {name}')
+        label = f'{name} ({i},{j})'
+        ras = _array(node.get('ras'), (3,), f'node RAS for {label}')
+        frame = _axes(node, label)
+        _check_contact(node, label, ras, frame, annotation)
+        _require(node.get('annotation_type', annotation) == annotation,
+                 f'Grid node must inherit annotation type for {label}')
+        if i == j == 0:
+            _require(np.allclose(_pose(ras, frame), _pose(centre, axes), rtol=0, atol=ATOL),
+                     f'Grid centre node mismatch for {name}')
+        flat = centre + spacing * (i * axes[0] + j * axes[1])
+        if not np.allclose(ras, flat, rtol=0, atol=ATOL):
+            _require(entry.get('curved', True), f'Non-planar position on flat grid for {label}')
+            curved = True
+        nodes[i, j] = _pose(ras, frame)
+    return nodes, curved
+
+
 def _points(entries, label):
     points = {}
     for entry in entries:
         name = _text(entry['name'], f'{label} name')
         _require(name not in points, f'Duplicate {label}: {name}')
-        ras = np.asarray(entry['ras'], dtype=float)
-        _require(ras.shape == (3,) and np.isfinite(ras).all(), f'Invalid RAS coordinate for {name}')
-        points[name] = ras
+        points[name] = _array(entry['ras'], (3,), f'RAS coordinate for {name}')
     return points
 
 
@@ -317,28 +406,34 @@ def _load_plan(folder):
         overlays.append(Overlay(path, name, kind, lower, upper, mask))
 
     targets = _points(raw['targets'], 'target')
+    target_axes = {}
+    for entry in raw['targets']:
+        name, annotation = entry['name'], _annotation(entry)
+        if annotation == 'trajectory':
+            target_axes[name] = _axes(entry, name)
+        else:
+            _require('axes' not in entry, f'Unexpected orientation on point marker {name}')
+        _check_contact(entry, name, targets[name], target_axes.get(name), annotation)
     landmarks = _points(raw['landmarks'], 'landmark')
     centres = _points(raw['grids'], 'grid')
     grids = []
     for entry in raw['grids']:
         name, size = entry['name'], entry['size']
         spacing = _number(entry['spacing'], f'{name} spacing')
-        axes = np.asarray(entry['axes'], dtype=float)
+        axes = _axes(entry, name)
         _require(type(size) is int and 1 <= size <= 15 and spacing > 0, f'Invalid grid size or spacing: {name}')
-        _require(axes.shape == (3, 3) and np.isfinite(axes).all() and
-                 np.allclose(axes @ axes.T, np.eye(3), rtol=0, atol=ATOL) and
-                 np.isclose(np.linalg.det(axes), 1, rtol=0, atol=ATOL),
-                 f'Expected right-handed orthonormal grid axes: {name}')
-        grid = Grid(name, centres[name], spacing, size, axes)
+        annotation = _annotation(entry)
+        nodes, curved = _grid_nodes(entry, centres[name], axes, annotation, spacing)
+        grid = Grid(name, centres[name], spacing, size, axes, annotation, curved, nodes)
         grids.append(grid)
         _require(name not in targets, f'Duplicate target or grid name: {name}')
 
     for name, ras in [*targets.items(), *landmarks.items(), *centres.items(),
-                      *((g.name, g.ras + offset @ g.axes) for g in grids for _, _, offset in g.offsets())]:
+                      *((g.name, g.node_pose(x, y, offset)[:3, 3]) for g in grids for x, y, offset in g.offsets())]:
         voxel = nib.affines.apply_affine(np.linalg.inv(image.affine), ras)
         _require(np.all(voxel >= -ATOL) and np.all(voxel <= np.array(image.shape) - 1 + ATOL),
                  f'Coordinate lies outside the anatomical volume: {name}')
-    return Plan(subject, anatomy, image.shape, world, (low, high), overlays, targets, grids, landmarks)
+    return Plan(subject, anatomy, image.shape, world, (low, high), overlays, targets, grids, landmarks, target_axes)
 
 
 class _Store:
@@ -455,19 +550,28 @@ def _write_store(db, template, plan, bookmarks):
 
     to_internal = np.linalg.inv(plan.world)
     for name, ras in plan.targets.items():
-        _write_target(store, 'Trajectory', name, _translation(nib.affines.apply_affine(to_internal, ras)),
-                      scene_refs)
+        axes = plan.target_axes.get(name)
+        position = (to_internal @ _pose(ras, axes) if axes is not None
+                    else _translation(nib.affines.apply_affine(to_internal, ras)))
+        _write_target(store, 'Trajectory', name, position, scene_refs, trajectory=axes is not None)
     for grid in plan.grids:
-        matrix = _translation(grid.ras)
-        matrix[:3, :3] = grid.axes.T
-        parent = _write_target(store, 'RectangularGrid', grid.name, to_internal @ matrix, scene_refs,
+        position = to_internal @ _pose(grid.ras, grid.axes)
+        parent = _write_target(store, 'RectangularGrid', grid.name, position, scene_refs,
+                               trajectory=grid.annotation_type == 'trajectory',
                                SIZEX=grid.size, SIZEY=grid.size, SPACINGX=grid.spacing, SPACINGY=grid.spacing,
                                CURVATURE=0., NODETWIST=0., NAMINGSCHEME=0)
+        inverse_parent = np.linalg.inv(position)
         for x, y, offset in grid.offsets():
+            # BSGridNode.realPosition = parent @ adjustment @ flat @ Rz(nodeTwist).
+            # Children inherit the parent annotation. Keep their editable flat offsets.
+            adjustment = np.eye(4)
+            if grid.nodes is not None:
+                desired = to_internal @ grid.node_pose(x, y, offset)
+                adjustment = inverse_parent @ desired @ _translation(-offset)
             store.insert('RectangularGridNode', TYPE=4, ISLEAF=1, ENABLED=1, INDEXX=x, INDEXY=y,
                          NAME=f'{grid.name} ({x + 1},{y + 1})', CREATIONDATE=store.date, PARENT=parent,
                          **{'51_PARENT': store.entity('RectangularGrid')},
-                         POSITION=_transform(_translation(offset)), TRANSFORM=_transform(np.eye(4)))
+                         POSITION=_transform(_translation(offset)), TRANSFORM=_transform(adjustment))
     for name, ras in plan.landmarks.items():
         prop = store.next_pk.get('ZACTORPROPERTY', 1)
         landmark = store.insert('LandmarkActor', TYPE=0, SHAPE=0, DEFAULTPROPERTY=prop, CREATIONDATE=store.date,
@@ -499,15 +603,16 @@ def _write_roi(store, overlay, anatomy, encoded_world, plan, layer, scenes, rgb)
         store.db.execute('INSERT INTO Z_20SCENESSTRONG VALUES (?,?)', (roi, scene))
 
 
-def _write_target(store, entity, name, matrix, scenes, **grid_fields):
+def _write_target(store, entity, name, matrix, scenes, *, trajectory=False, **grid_fields):
     prop = store.next_pk.get('ZACTORPROPERTY', 1)
-    is_marker = entity == 'Trajectory'
-    if is_marker:  # Required schema defaults for the marker's underlying entity.
+    is_point = entity == 'Trajectory'
+    if is_point:  # Required schema defaults for the point target entity.
         grid_fields.update(CHAMBERHEIGHT=30., CHAMBERLENGTH=20., CHAMBEROFFSET=0.,
                            CHAMBEROUTERDIAMETER=20., CHAMBERWIDTH=20.)
-    pk = store.insert(entity, NAME=name, TYPE=1 if is_marker else 2, ISLEAF=int(is_marker), ANNOTATIONTYPE=0,
+    pk = store.insert(entity, NAME=name, TYPE=1 if is_point else 2, ISLEAF=int(is_point),
+                      ANNOTATIONTYPE=int(trajectory),
                       POSITION=_transform(matrix), DEFAULTPROPERTY=prop, CREATIONDATE=store.date,
-                      MARKERSHAPE=0, TRAJECTORYSHAPE=0, CHAMBERSHAPE=0, SIZE2D=3., SIZE3D=3.,
+                      MARKERSHAPE=0, TRAJECTORYSHAPE=2 if trajectory else 0, CHAMBERSHAPE=0, SIZE2D=3., SIZE3D=3.,
                       COLOUR=_archive(_colour(0.1, 1., 0.4, 2), _class('NSColor')), **grid_fields)
     store.actor('TargetProperty', DEFAULTTARGETACTOR=pk, **{'56_DEFAULTTARGETACTOR': store.entity(entity)})
     for scene, row in scenes.values():
@@ -601,40 +706,52 @@ def _check_store(project, plan, bookmarks=None):
             check(len(records) == len(result) and result.keys() == set(expected), f'incorrect {entity} names')
             return result
 
-        def marker(row, entity, name):
+        def annotation_position(row, entity, name, trajectory):
             prop = props[row['ZDEFAULTPROPERTY']]
-            check(row['ZANNOTATIONTYPE'] == 0 and prop['ZDEFAULTTARGETACTOR'] == row['Z_PK'] and
-                  prop['Z56_DEFAULTTARGETACTOR'] == ent[entity], f'bad marker properties for {name}')
-            return _read_transform(row['ZPOSITION'])
+            kind = 'trajectory' if trajectory else 'marker'
+            check(row['ZANNOTATIONTYPE'] == int(trajectory) and row['ZTRAJECTORYSHAPE'] == (2 if trajectory else 0)
+                  and prop['ZDEFAULTTARGETACTOR'] == row['Z_PK'] and prop['Z56_DEFAULTTARGETACTOR'] == ent[entity],
+                  f'bad {kind} properties for {name}')
+            position = _read_transform(row['ZPOSITION'])
+            near(position[3], [0., 0., 0., 1.], f'bad homogeneous position for {name}')
+            return position
 
         for name, row in named('Trajectory', plan.targets).items():
             check(row['ZTYPE'] == 1 and row['ZISLEAF'] == 1, f'wrong marker type for {name}')
-            position = marker(row, 'Trajectory', name)
-            near(position[:3, :3], np.eye(3), f'orientation on point marker {name}')
-            near((plan.world @ position)[:3, 3], plan.targets[name], f'marker RAS mismatch for {name}')
+            axes = plan.target_axes.get(name)
+            position = annotation_position(row, 'Trajectory', name, axes is not None)
+            if axes is None:
+                near(position[:3, :3], np.eye(3), f'orientation on point marker {name}')
+            else:
+                near((plan.world @ position)[:3, :3], axes.T, f'trajectory axes mismatch for {name}')
+            near((plan.world @ position)[:3, 3], plan.targets[name], f'target RAS mismatch for {name}')
         grids = named('RectangularGrid', (g.name for g in plan.grids))
         nodes = rows('RectangularGridNode')
         check(len(nodes) == sum(g.size ** 2 for g in plan.grids), 'incorrect grid node count')
         for grid in plan.grids:
             row = grids[grid.name]
-            position = marker(row, 'RectangularGrid', grid.name)
+            position = annotation_position(row, 'RectangularGrid', grid.name, grid.annotation_type == 'trajectory')
             check((row['ZSIZEX'], row['ZSIZEY']) == (grid.size, grid.size) and
-                  row['ZTYPE'] == 2 and row['ZNODETWIST'] == 0, f'wrong grid shape for {grid.name}')
+                  row['ZTYPE'] == 2 and row['ZNODETWIST'] == 0 and row['ZCURVATURE'] == 0,
+                  f'wrong grid shape for {grid.name}')
             near([row['ZSPACINGX'], row['ZSPACINGY']], [grid.spacing] * 2, f'wrong grid spacing for {grid.name}')
             centre = plan.world @ position
             near(centre[:3, 3], grid.ras, f'wrong grid centre for {grid.name}')
             near(centre[:3, :3], grid.axes.T, f'wrong grid axes for {grid.name}')
             children = {(n['ZINDEXX'], n['ZINDEXY']): n for n in nodes if n['ZPARENT'] == row['Z_PK']}
-            check(len(children) == grid.size ** 2, f'missing grid nodes for {grid.name}')
+            check(children.keys() == {(x, y) for x, y, _ in grid.offsets()}, f'missing grid nodes for {grid.name}')
             for x, y, offset in grid.offsets():
                 node = children[x, y]
                 check(node['ZNAME'] == f'{grid.name} ({x + 1},{y + 1})', f'bad grid node name for {grid.name}')
                 check(node['Z51_PARENT'] == ent['RectangularGrid'] and node['ZTYPE'] == 4 and node['ZENABLED'] == 1,
                       f'wrong parent or grid node type for {grid.name}')
                 transform = _read_transform(node['ZTRANSFORM'])
-                near(transform, np.eye(4), f'non-planar grid adjustment for {grid.name}')
-                result = centre @ transform @ _read_transform(node['ZPOSITION'])
-                near(result[:3, 3], grid.ras + offset @ grid.axes, f'grid node RAS mismatch for {grid.name}')
+                if grid.nodes is None:
+                    near(transform, np.eye(4), f'non-planar grid adjustment for {grid.name}')
+                flat = _read_transform(node['ZPOSITION'])
+                near(flat, _translation(offset), f'wrong flat node offset for {grid.name}')
+                result = centre @ transform @ flat
+                near(result, grid.node_pose(x, y, offset), f'grid node pose mismatch for {grid.name} ({x},{y})')
         for name, row in named('LandmarkActor', plan.landmarks).items():
             location = plistlib.loads(row['ZLOCATION'])['$objects'][1]
             xyz = [location[f'{axis}Value'] for axis in 'xyz']

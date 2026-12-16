@@ -368,9 +368,10 @@ def grid_png(study, item, out, samples):
     panel = Image.new("RGB", (side * 250, side * 260 + 70), "#08101a")
     pen = ImageDraw.Draw(panel)
     font = ImageFont.load_default(size=15)
+    geometry = "curved" if item.get("curved") else "planar"
     pen.text(
         (12, 9),
-        f"{item['region']}    /    {item['spacing']:g} mm planar grid    /    DRAFT",
+        f"{item['region']}    /    {item['spacing']:g} mm {geometry} grid    /    DRAFT",
         font=font,
         fill="white",
     )

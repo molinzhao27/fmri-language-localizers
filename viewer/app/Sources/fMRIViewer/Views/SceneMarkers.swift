@@ -11,6 +11,7 @@ final class SceneMarkers {
     private var targets: [UUID: MarkerNode] = [:]
     private var previous: [UUID: TargetPlan] = [:]
     private var selected: UUID?
+    private var previousSurface: SurfaceMode?
 
     init() {
         let marker = SCNSphere(radius: 1.2)
@@ -31,17 +32,18 @@ final class SceneMarkers {
         if let selection { viewer.simdPosition = SIMD3<Float>(selection.point) }
     }
 
-    func updatePreview(_ preview: PickPreview?) {
+    func updatePreview(_ preview: PickPreview?, surface: SurfaceMode, meshes: MeshBundle? = nil) {
         previewNode.root.isHidden = preview == nil
         guard let preview else { return }
-        let size = preview.addingSize ?? 1
-        let axes = preview.pick?.axes ?? []
-        let origin = preview.markerRAS
-        let points = size == 1 ? [] : GridSettings(size: size).points(center: origin, axes: axes)
-        previewNode.update(anchor: origin, center: origin, points: points, size: size, color: .green, selected: true)
+        let grid = GridSettings(size: preview.addingSize ?? 1)
+        let points: [GridPoint]
+        if grid.size > 1, let pick = preview.pick { points = grid.points(center: pick.ras, axes: pick.axes) }
+        else { points = [] }
+        previewNode.update(anchor: preview.markerRAS, pick: preview.pick, axes: preview.pick?.axes ?? [], points: points,
+                           grid: grid, color: .green, selected: true, surface: surface, meshes: meshes)
     }
 
-    func updateTargets(_ plans: [TargetPlan], selected: UUID?) {
+    func updateTargets(_ plans: [TargetPlan], selected: UUID?, surface: SurfaceMode, meshes: MeshBundle? = nil) {
         let live = Set(plans.map(\.id))
         for id in Array(targets.keys) where !live.contains(id) {
             targets.removeValue(forKey: id)?.root.removeFromParentNode()
@@ -49,18 +51,20 @@ final class SceneMarkers {
         }
         for plan in plans {
             let active = plan.id == selected
-            guard previous[plan.id] != plan || active != (plan.id == self.selected) else { continue }
+            guard previousSurface != surface || previous[plan.id] != plan || active != (plan.id == self.selected) else { continue }
             let node = targets[plan.id] ?? MarkerNode()
             if node.root.parent == nil {
                 node.root.name = "target_\(plan.id)"
                 targetRoot.addChildNode(node.root)
                 targets[plan.id] = node
             }
-            node.update(anchor: plan.markerRAS, center: plan.pick.ras, points: plan.points, size: plan.grid.size,
-                        color: active ? .selected : (plan.allowBelowThreshold ? .amber : .target), selected: active)
+            node.update(anchor: plan.markerRAS, pick: plan.pick, axes: plan.axes, points: plan.points, grid: plan.grid,
+                        color: active ? .selected : (plan.allowBelowThreshold ? .amber : .target), selected: active,
+                        surface: surface, meshes: meshes)
             previous[plan.id] = plan
         }
         self.selected = selected
+        previousSurface = surface
     }
 
     func updateLandmarks(_ marks: [LandmarkEntry], selected: String?) {
@@ -78,7 +82,7 @@ final class SceneMarkers {
 }
 
 private enum MarkerColor: CaseIterable {
-    case selected, target, amber, green, unknown, line
+    case selected, target, amber, green, insideROI, outsideROI, unknown, line, normal, field
 
     @MainActor func material() -> SCNMaterial {
         let rgb: Int = switch self {
@@ -86,8 +90,12 @@ private enum MarkerColor: CaseIterable {
         case .target: 0x15645f
         case .amber: 0xc06a15
         case .green: 0x00a650
-        case .unknown: 0x546d80
+        case .insideROI: 0x18a058
+        case .outsideROI: 0xd97706
+        case .unknown: 0x8296a6
         case .line: 0x243848
+        case .normal: 0x496779
+        case .field: 0x0079ad
         }
         let material = SCNMaterial()
         material.lightingModel = .constant
@@ -108,68 +116,215 @@ private enum MarkerColor: CaseIterable {
     @MainActor var sphere: SCNSphere { Self.spheres[self]! }
 }
 
-// Only the visual origin is moved from the validated voxel to its surface hit.
-// Relative grid geometry, sample values and exported coordinates stay unchanged.
+// Geometry is shared across targets. Drags only change node transforms and tints.
 @MainActor
 private final class MarkerNode {
     let root = SCNNode()
     private let pin = SCNNode()
     private var dots: [SCNNode] = []
     private var lines: [SCNNode] = []
-    private static let cylinder: SCNCylinder = {
-        let cylinder = SCNCylinder(radius: 1, height: 1)
-        cylinder.radialSegmentCount = 8
-        cylinder.firstMaterial = MarkerColor.line.material()
-        return cylinder
-    }()
+    private var ticks: [SCNNode] = []
+    private var trajectory: TrajectoryNode?
 
-    init() { root.addChildNode(pin) }
+    init() {
+        pin.name = "center"
+        root.addChildNode(pin)
+    }
 
-    func update(anchor: [Double], center: [Double], points: [GridPoint], size: Int,
-                color: MarkerColor, selected: Bool) {
+    func update(anchor: [Double], pick: PickResponse?, axes: [[Double]], points: [GridPoint],
+                grid: GridSettings, color: MarkerColor, selected: Bool, surface: SurfaceMode, meshes: MeshBundle?) {
         root.simdPosition = anchor.vectorF
+        pin.isHidden = surface == .skin
         if pin.geometry !== color.sphere { pin.geometry = color.sphere }
         pin.simdScale = SIMD3(repeating: selected ? 1.35 : 1.1)
-        guard size > 1, points.count == size * size else {
+        if let pick, pick.isOriented {
+            if trajectory == nil { trajectory = TrajectoryNode(parent: root) }
+            trajectory?.update(pick: pick, axes: axes, surface: surface, anchor: anchor.vectorF)
+        } else {
+            trajectory?.root.isHidden = true
+        }
+
+        guard let pick, surface != .skin, grid.size > 1, points.count == grid.size * grid.size else {
             dots.forEach { $0.isHidden = true }
             lines.forEach { $0.isHidden = true }
+            ticks.forEach { $0.isHidden = true }
             return
         }
-        while dots.count < points.count {
-            let dot = SCNNode()
-            dot.simdScale = SIMD3(repeating: 0.72)
-            root.addChildNode(dot)
-            dots.append(dot)
+        let showTicks = selected && grid.usesCurvature && pick.curved == true
+        let cortex = grid.usesCurvature ? pick.hemisphere.flatMap { meshes?.cortex[$0]?.bvh } : nil
+        let wire = GridWire(points: points, axes: axes, center: pick.ras.vectorF, anchor: anchor.vectorF, cortex: cortex)
+        resize(&dots, count: points.count - 1, name: "gridDot")
+        resize(&lines, count: wire.edges.count, name: "gridEdge", geometry: MarkerColor.line.cylinder)
+        resize(&ticks, count: showTicks ? points.count - 1 : 0, name: "gridNormal", geometry: MarkerColor.normal.cylinder)
+        var index = 0
+        for (k, point) in points.enumerated() where point.i != 0 || point.j != 0 {
+            let position = wire.positions[k]
+            let dot = dots[index]
+            let tint = point.inROI.map { $0 ? MarkerColor.insideROI : .outsideROI } ?? .unknown
+            if dot.geometry !== tint.sphere { dot.geometry = tint.sphere }
+            dot.simdScale = SIMD3(repeating: 0.95)
+            dot.simdPosition = position
+            if showTicks { segment(ticks[index], from: position, to: position + 4.5 * wire.normals[k], radius: 0.15) }
+            index += 1
         }
-        let r = size / 2
-        var ends: [SIMD2<Int>: SIMD3<Float>] = [:]
-        for (index, node) in dots.enumerated() {
-            guard index < points.count else { node.isHidden = true; continue }
-            let point = points[index]
-            let position = point.ras.vectorF - center.vectorF
-            if abs(point.i) == r || abs(point.j) == r { ends[SIMD2(point.i, point.j)] = position }
-            node.isHidden = point.i == 0 && point.j == 0
-            let tint = point.inROI.map { $0 ? MarkerColor.green : .amber } ?? .unknown
-            if node.geometry !== tint.sphere { node.geometry = tint.sphere }
-            node.simdPosition = position
+        for (line, edge) in zip(lines, wire.edges) {
+            segment(line, from: wire.positions[edge.x], to: wire.positions[edge.y], radius: 0.14)
         }
-        while lines.count < size * 2 {
-            let line = SCNNode(geometry: Self.cylinder)
-            root.addChildNode(line)
-            lines.append(line)
+    }
+
+    private func resize(_ nodes: inout [SCNNode], count: Int, name: String, geometry: SCNGeometry? = nil) {
+        while nodes.count < count {
+            let node = SCNNode(geometry: geometry)
+            node.name = name
+            root.addChildNode(node)
+            nodes.append(node)
         }
-        for (i, line) in lines.enumerated() {
-            let k = i / 2 - r
-            let a = i.isMultiple(of: 2) ? SIMD2(k, -r) : SIMD2(-r, k)
-            let b = i.isMultiple(of: 2) ? SIMD2(k, r) : SIMD2(r, k)
-            guard i < 2 * size, let start = ends[a], let end = ends[b] else { line.isHidden = true; continue }
-            let d = end - start
-            let length = simd_length(d)
-            guard length > 0.0001 else { line.isHidden = true; continue }
-            line.isHidden = false
-            line.simdPosition = (start + end) / 2
-            line.simdScale = SIMD3(0.095, length, 0.095)
-            line.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: d / length)
+        for (index, node) in nodes.enumerated() { node.isHidden = index >= count }
+    }
+
+    private func segment(_ node: SCNNode, from start: SIMD3<Float>, to end: SIMD3<Float>, radius: Float) {
+        let delta = end - start
+        let length = simd_length(delta)
+        guard length > 0.0001 else { node.isHidden = true; return }
+        node.simdPosition = (start + end) / 2
+        node.simdScale = SIMD3(radius, length, radius)
+        node.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: delta / length)
+    }
+}
+
+// Display-only coordinates relative to the pial pin. Engine samples and exports
+// retain the original scanner RAS positions, including the validated center.
+private struct GridWire {
+    let normals: [SIMD3<Float>]
+    var positions: [SIMD3<Float>]
+    var edges: [SIMD2<Int>] = []
+
+    init(points: [GridPoint], axes: [[Double]], center: SIMD3<Float>, anchor: SIMD3<Float>, cortex: MeshBVH?) {
+        // Pair neighbors by index regardless of the order in the response.
+        let indices = Dictionary(uniqueKeysWithValues: points.enumerated().map { (SIMD2($1.i, $1.j), $0) })
+        for (k, point) in points.enumerated() {
+            if let right = indices[SIMD2(point.i + 1, point.j)] { edges.append(SIMD2(k, right)) }
+            if let up = indices[SIMD2(point.i, point.j + 1)] { edges.append(SIMD2(k, up)) }
         }
+        normals = points.map { ($0.axes ?? axes)[2].vectorF }
+        positions = points.map { $0.ras.vectorF - center }
+        for k in positions.indices { positions[k] += 0.35 * normals[k] }
+        guard let cortex, let pin = indices[.zero] else { return }
+
+        // The engine fits a smooth cortical envelope. Where a pial fold rises
+        // above it, find the local surface along the node's outward trajectory.
+        func clearance(_ position: SIMD3<Float>, _ normal: SIMD3<Float>) -> Float {
+            let reach = 10.0
+            let n = SIMD3<Double>(normal)
+            let ray = SurfaceRay(origin: SIMD3<Double>(anchor + position) + reach * n,
+                                 direction: -n, maximum: reach + 0.35)
+            guard let hit = cortex.intersect(ray) else { return 0 }
+            return Float(reach + 0.35 - hit.t)
+        }
+        for k in positions.indices where k != pin {
+            positions[k] += clearance(positions[k], normals[k]) * normals[k]
+        }
+
+        // A straight segment can still cut a convex ridge between two samples.
+        // Share the necessary clearance across adjoining edges. Keep the center
+        // fixed and bound the correction to avoid following distant folds.
+        var extra = [Float](repeating: 0, count: points.count)
+        for edge in edges {
+            let a = edge.x, b = edge.y
+            let delta = positions[b] - positions[a]
+            let steps = Int(min(16, max(2, ceil(simd_length(delta) / 2))))
+            for step in 1..<steps {
+                let t = Float(step) / Float(steps)
+                let n = normals[a] * (1 - t) + normals[b] * t
+                guard simd_length_squared(n) > 1e-8 else { continue }
+                let lift = clearance(positions[a] + t * delta, simd_normalize(n))
+                if a != pin { extra[a] = max(extra[a], b == pin ? lift / (1 - t) : lift) }
+                if b != pin { extra[b] = max(extra[b], a == pin ? lift / t : lift) }
+            }
+        }
+        for k in positions.indices { positions[k] += min(extra[k], 2.5) * normals[k] }
+    }
+}
+
+private extension MarkerColor {
+    @MainActor static let cylinders: [MarkerColor: SCNCylinder] = Dictionary(uniqueKeysWithValues: [line, normal, field].map {
+        let cylinder = SCNCylinder(radius: 1, height: 1)
+        cylinder.radialSegmentCount = 12
+        cylinder.firstMaterial = $0.material()
+        return ($0, cylinder)
+    })
+
+    @MainActor var cylinder: SCNCylinder { Self.cylinders[self]! }
+}
+
+// A single transform orients the complete coil indicator. The local +Y tip
+// and longer -Y handle turn about +Z without replacing any SceneKit geometry.
+@MainActor
+private final class TrajectoryNode {
+    let root = SCNNode()
+    private let stem = SCNNode(geometry: MarkerColor.line.cylinder)
+    private let contact = SCNNode(geometry: ring)
+    private static let ring: SCNTorus = {
+        let ring = SCNTorus(ringRadius: 1.3, pipeRadius: 0.18)
+        ring.ringSegmentCount = 32
+        ring.pipeSegmentCount = 8
+        ring.firstMaterial = MarkerColor.line.material()
+        return ring
+    }()
+    private static let tip: SCNCone = {
+        let tip = SCNCone(topRadius: 0, bottomRadius: 0.85, height: 2.2)
+        tip.radialSegmentCount = 16
+        tip.firstMaterial = MarkerColor.field.material()
+        return tip
+    }()
+
+    init(parent: SCNNode) {
+        root.name = "trajectory"
+        parent.addChildNode(root)
+        stem.name = "stem"
+        contact.name = "scalpContact"
+        contact.simdOrientation = simd_quatf(angle: .pi / 2, axis: SIMD3(1, 0, 0))
+        let handle = SCNNode(geometry: MarkerColor.line.cylinder)
+        handle.name = "handle"
+        handle.simdScale = SIMD3(0.38, 9, 0.38)
+        handle.simdPosition.y = -4.5
+        let wings = SCNNode(geometry: MarkerColor.line.cylinder)
+        wings.name = "wings"
+        wings.simdScale = SIMD3(0.22, 6.8, 0.22)
+        wings.simdOrientation = simd_quatf(angle: .pi / 2, axis: SIMD3(0, 0, 1))
+        let forward = SCNNode(geometry: MarkerColor.field.cylinder)
+        forward.name = "forward"
+        forward.simdScale = SIMD3(0.28, 4.8, 0.28)
+        forward.simdPosition.y = 2.4
+        let tip = SCNNode(geometry: Self.tip)
+        tip.name = "fieldTip"
+        tip.simdPosition.y = 5.9
+        for node in [stem, contact, handle, wings, forward, tip] { root.addChildNode(node) }
+    }
+
+    func update(pick: PickResponse, axes: [[Double]], surface: SurfaceMode, anchor: SIMD3<Float>) {
+        let normal = axes[2].vectorF
+        root.simdOrientation = simd_quatf(simd_float3x3(columns: (axes[0].vectorF, axes[1].vectorF, normal)))
+        if surface != .cortex, let scalp = pick.scalpRAS, pick.validDepthMM != nil {
+            // Keep the ring at the measured scalp contact, independent of the
+            // visual anchor offset. Lift the bar just clear of the skin.
+            let lift: Float = 0.65
+            root.simdPosition = scalp.vectorF - anchor + normal * lift
+            contact.simdPosition.z = -lift
+            contact.isHidden = false
+        } else {
+            guard surface != .skin else { root.isHidden = true; return }
+            root.simdPosition = normal * 14
+            contact.isHidden = true
+        }
+        root.isHidden = false
+        // The clicked pial point and the validated voxel can differ. Join the
+        // visible pin to the contact while retaining the engine's coil frame.
+        let axis = root.simdOrientation.inverse.act(root.simdPosition)
+        let length = simd_length(axis)
+        guard length > 0.0001 else { root.isHidden = true; return }
+        stem.simdPosition = -axis / 2
+        stem.simdOrientation = simd_quatf(from: SIMD3(0, 1, 0), to: axis / length)
+        stem.simdScale = SIMD3(0.28, length, 0.28)
     }
 }

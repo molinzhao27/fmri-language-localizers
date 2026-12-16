@@ -4,6 +4,81 @@ import SwiftUI
 import simd
 
 @MainActor
+func checkTrajectoryScene(_ target: TargetPlan, legacy: PickResponse) throws {
+    let markers = SceneMarkers()
+    markers.updateTargets([target], selected: target.id, surface: .cortex)
+    guard let group = markers.targetRoot.childNode(withName: "target_\(target.id)", recursively: false),
+          let pose = group.childNode(withName: "trajectory", recursively: false),
+          let stem = pose.childNode(withName: "stem", recursively: false),
+          let cap = pose.childNode(withName: "scalpContact", recursively: false),
+          let handle = pose.childNode(withName: "handle", recursively: false),
+          let tip = pose.childNode(withName: "fieldTip", recursively: false) else {
+        throw PlanningError("Missing trajectory primitives")
+    }
+    func visible(_ name: String) -> [SCNNode] { group.childNodes.filter { !$0.isHidden && $0.name == name } }
+    let edges = visible("gridEdge"), ticks = visible("gridNormal")
+    try expect(edges.count == 40 && ticks.count == 24 && visible("gridDot").count == 24 &&
+               visible("center").first?.simdWorldPosition == target.markerRAS.vectorF, "Curved 5×5 mesh counts and pin")
+    try expect((edges + ticks + [stem, cap, handle, tip]).allSatisfy {
+        $0.geometry?.firstMaterial?.readsFromDepthBuffer == true && $0.geometry?.firstMaterial?.writesToDepthBuffer == true
+    }, "TMS primitives must obey normal depth testing")
+    try expect(cap.isHidden && !pose.isHidden && abs(stem.simdScale.x - 0.28) < 1e-5 &&
+               simd_distance(stem.simdConvertPosition([0, -0.5, 0], to: group), .zero) < 1e-4 &&
+               simd_distance(stem.simdConvertPosition([0, 0.5, 0], to: group), [0, 0, 14]) < 1e-4,
+               "Cortex stem starts at the pial anchor and follows +Z")
+    let samples = target.points
+    let positions = Dictionary(uniqueKeysWithValues: samples.map {
+        (SIMD2($0.i, $0.j), $0.ras.vectorF - target.pick.ras.vectorF + 0.35 * $0.axes![2].vectorF)
+    })
+    var connections = Set<[SIMD2<Int>]>()
+    for edge in edges {
+        let a = edge.simdConvertPosition([0,-0.5,0], to: group)
+        let b = edge.simdConvertPosition([0,0.5,0], to: group)
+        guard let from = positions.first(where: { simd_distance($0.value, a) < 1e-4 })?.key,
+              let to = positions.first(where: { simd_distance($0.value, b) < 1e-4 })?.key else {
+            throw PlanningError("Grid edge missed a lifted cortical sample")
+        }
+        try expect(abs(edge.simdScale.x - 0.14) < 1e-5 && abs(from.x - to.x) + abs(from.y - to.y) == 1 &&
+                   connections.insert([from, to]).inserted, "Long or duplicate grid edge")
+    }
+    for (tick, point) in zip(ticks, samples.filter({ $0.i != 0 || $0.j != 0 })) {
+        let base = positions[SIMD2(point.i, point.j)]!
+        try expect(abs(tick.simdScale.x - 0.15) < 1e-5 &&
+                   simd_distance(tick.simdConvertPosition([0,-0.5,0], to: group), base) < 1e-4 &&
+                   simd_distance(tick.simdConvertPosition([0,0.5,0], to: group), base + 4.5 * point.axes![2].vectorF) < 1e-4,
+                   "Each normal tick follows its own node frame")
+    }
+    let primitives = group.childNodes
+    let geometry = primitives.map(\.geometry)
+    var renamed = target
+    renamed.name = "Renamed"
+    markers.updateTargets([renamed], selected: target.id, surface: .cortex)
+    try expect(group.childNodes.elementsEqual(primitives, by: { $0 === $1 }) &&
+               zip(primitives, geometry).allSatisfy { $0.geometry === $1 }, "Renaming rebuilt TMS geometry")
+    for surface in [SurfaceMode.both, .skin] {
+        markers.updateTargets([target], selected: target.id, surface: surface)
+        try expect(!cap.isHidden && !pose.isHidden &&
+                   simd_distance(cap.simdWorldPosition, target.pick.scalpRAS!.vectorF) < 1e-4 &&
+                   visible("gridEdge").count == (surface == .skin ? 0 : 40), "Measured scalp contact and skin visibility")
+    }
+    markers.updateTargets([target], selected: nil, surface: .cortex)
+    try expect(visible("gridNormal").isEmpty && visible("gridEdge").count == 40, "Only selected curved grids fan out")
+    var point = target
+    point.pick = legacy
+    point.grid = GridSettings(size: 1)
+    point.validatedGrid = point.grid
+    point.grid.angle = 90
+    markers.updateTargets([point], selected: point.id, surface: .both)
+    try expect(visible("gridDot").isEmpty && visible("gridEdge").isEmpty && !pose.isHidden && cap.isHidden &&
+               simd_distance(handle.simdConvertPosition(.zero, to: group), [4.5, 0, 14]) < 1e-4 &&
+               simd_distance(tip.simdConvertPosition(.zero, to: group), [-5.9, 0, 14]) < 1e-4 &&
+               !point.payload.curved && point.payload.trajectory, "Oriented point and legacy center-axis fallback")
+    markers.updateTargets([point], selected: point.id, surface: .skin)
+    try expect(pose.isHidden, "Missing scalp coordinates must not produce a skin contact")
+    print("Curved grid adjacency, per-node normals, point rotation, contact, depth testing and geometry reuse passed")
+}
+
+@MainActor
 private func findScene(_ parent: NSView) -> CorticalSCNView? {
     if let view = parent as? CorticalSCNView { return view }
     for child in parent.subviews {
@@ -16,6 +91,20 @@ private func findScene(_ parent: NSView) -> CorticalSCNView? {
 private func popupControls(_ parent: NSView) -> [NSPopUpButton] {
     if let popup = parent as? NSPopUpButton { return [popup] }
     return parent.subviews.flatMap { popupControls($0) }
+}
+
+@MainActor
+private func editorSliders(_ parent: NSView) -> [NSSlider] {
+    if let slider = parent as? NSSlider, slider.numberOfTickMarks > 0 { return [slider] }
+    return parent.subviews.flatMap { editorSliders($0) }
+}
+
+@MainActor
+private func captureEditor(_ host: NSView, slider: NSSlider, name: String) async throws {
+    guard ProcessInfo.processInfo.environment["CHECK_RENDER_DIR"] != nil else { return }
+    slider.scrollToVisible(slider.bounds.insetBy(dx: 0, dy: -60))
+    try await Task.sleep(for: .milliseconds(100))
+    try capture(host, name)
 }
 
 @MainActor
@@ -268,11 +357,48 @@ func checkScene(_ state: AppState) async throws {
     try expect(hypot(onScreen.x - p.x, onScreen.y - p.y) < 1e-8 && previewNode.simdPosition == firstHit.ras.vectorF &&
                state.crosshair == validated.ras && simd_distance(firstHit.ras.vector, validated.ras.vector) > 0.01,
                "Preview shifted to the validated voxel")
+    try expect(validated.trajectory == true && previewNode.childNode(withName: "stem", recursively: true) != nil,
+               "Point preview lacks automatic trajectory")
     try capture(host, "hud")
     state.addPreviewTarget(size: 1)
     if state.overrideSize == 1 { state.addPreviewTarget(size: 1, confirmedControl: true) }
     guard let point = state.selectedTarget else { throw PlanningError("Failed to add 3D point") }
     try expect(point.markerRAS == firstHit.ras && point.payload.ras == validated.ras, "Pin and export were conflated")
+    try await Task.sleep(for: .milliseconds(100))
+    host.layoutSubtreeIfNeeded()
+    sync()
+    let pointSliders = editorSliders(host)
+    guard pointSliders.count == 1, let angle = pointSliders.first, angle.numberOfTickMarks == 73 else {
+        throw PlanningError("The point editor must expose only the 0–360° coil slider in 5° steps.")
+    }
+    try await captureEditor(host, slider: angle, name: "point-controls")
+    guard let pointGroup = targets.childNode(withName: "target_\(point.id)", recursively: false),
+          let pose = pointGroup.childNode(withName: "trajectory", recursively: false),
+          let handle = pose.childNode(withName: "handle", recursively: false),
+          let contact = pose.childNode(withName: "scalpContact", recursively: false),
+          let scalpRAS = point.pick.scalpRAS else { throw PlanningError("Missing point trajectory or contact") }
+    let tail = simd_normalize(handle.simdWorldPosition - pose.simdWorldPosition)
+    state.setGridEditing(true, id: point.id)
+    state.editGrid(point.id, angle: 45)
+    sync()
+    try expect(state.running.isEmpty && state.selectedTarget?.isEditing == true, "Point drag queued a request")
+    // A native action may also deliver the editing-ended callback.
+    angle.doubleValue = angle.minValue + (angle.maxValue - angle.minValue) * 0.25
+    try expect(angle.sendAction(angle.action, to: angle.target) && state.selectedTarget?.grid.angle == 90,
+               "Native point angle slider action")
+    sync()
+    let rotatedTail = simd_normalize(handle.simdWorldPosition - pose.simdWorldPosition)
+    try expect(abs(simd_dot(tail, rotatedTail)) < 1e-4 &&
+               simd_distance(rotatedTail, -state.selectedTarget!.axes[1].vectorF) < 1e-4, "Point handle did not follow -Y")
+    try expect(simd_distance(contact.simdWorldPosition, scalpRAS.vectorF) < 1e-4, "Point rotation moved the measured contact")
+    state.setGridEditing(false, id: point.id)
+    try await settle(state, "point handle")
+    state.setSurface(.skin)
+    sync()
+    try expect(!targets.isHidden && !pose.isHidden && !contact.isHidden &&
+               simd_distance(contact.simdWorldPosition, scalpRAS.vectorF) < 1e-4, "Skin-only scalp contact")
+    try save(view.snapshot(), name: "point-skin")
+    state.setSurface(.both)
     state.selectTarget(nil)
     sync()
     view.pick(at: CGPoint(x: p.x + 6, y: p.y))
@@ -328,9 +454,43 @@ func checkScene(_ state: AppState) async throws {
     }
     let primitives = group.childNodes
     try expect(primitives.filter { !$0.isHidden && $0.geometry is SCNSphere }.count == 25, "Visible grid markers")
+    let gridSliders = editorSliders(host)
+    try expect(gridSliders.map(\.numberOfTickMarks).sorted() == [16, 73], "Spacing and coil angle sliders")
+    try await captureEditor(host, slider: gridSliders.first { $0.numberOfTickMarks == 73 }!, name: "grid-controls")
+    try expect(primitives.filter { !$0.isHidden && $0.name == "gridEdge" }.count == 40 &&
+               primitives.filter { !$0.isHidden && $0.name == "gridNormal" }.count == 24, "Live curved grid topology")
+    // On this lateral demo view, every edge should clear the visible pial
+    // surface. Check inside each span as well as at the lifted endpoints.
+    let eye = view.projection.origin
+    for edge in primitives where edge.name == "gridEdge" {
+        for sample in 0...8 {
+            let local = SIMD3<Float>(0, Float(sample) / 8 - 0.5, 0)
+            let sampleRAS = SIMD3<Double>(edge.simdConvertPosition(local, to: nil))
+            let ray = SurfaceRay(origin: eye, direction: sampleRAS - eye, maximum: simd_distance(eye, sampleRAS))
+            try expect(meshes.intersect(ray, hemispheres: state.hemisphere, skinOnly: false) == nil,
+                       "Curved grid edge clipped by the demo cortex at \(sampleRAS)")
+        }
+    }
+    let shapes = primitives.map(\.geometry)
+    state.showHatch.toggle()
+    sync()
+    try expect(group.childNodes.elementsEqual(primitives, by: { $0 === $1 }) &&
+               zip(primitives, shapes).allSatisfy { $0.geometry === $1 }, "Unrelated overlay update rebuilt TMS geometry")
+    state.showHatch.toggle()
+    sync()
     try save(view.snapshot(), name: "grid")
+    state.setSurface(.both)
+    sync()
+    try save(view.snapshot(), name: "grid-both")
+    state.setSurface(.cortex)
+    sync()
     state.setGridEditing(true, id: target.id)
-    for n in 0...72 { state.editGrid(target.id, spacing: 7, angle: Double(n * 5)) }
+    let dragStart = clock.now
+    for n in 0...72 {
+        state.editGrid(target.id, spacing: 7, angle: Double(n * 5))
+        sync()
+    }
+    print(String(format: "Curved 5×5 drag including SceneKit sync %.2f ms/update", elapsedMS(dragStart.duration(to: clock.now)) / 73))
     state.editGrid(target.id, angle: 45)
     try await Task.sleep(for: .milliseconds(60))
     try expect(group.childNodes.elementsEqual(primitives, by: { $0 === $1 }), "Grid drag replaced scene nodes")

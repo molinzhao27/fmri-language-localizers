@@ -2,7 +2,7 @@
 """Prepare research drafts from native-space fMRIPrep and firstlevel outputs.
 
 The input grid convention and the legacy writer are deliberately narrow. No MNI,
-FreeSurfer surface RAS, raw scanner data, coil poses or device commands here.
+FreeSurfer surface RAS, raw scanner data or device commands here.
 """
 
 from collections import OrderedDict
@@ -27,6 +27,10 @@ from scipy import ndimage as ndi
 
 import brainsight_sources as src
 from brainsight_v17 import GRID_ATOL
+from brainsight_trajectory import (
+    CorticalEnvelope, _compute_depth_mm, axes_from_normal as trajectory_axes,
+    brain_normal, curved_grid_nodes, optimize_trajectory, transport_frame,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DERIV = Path(os.environ.get("BRAINSIGHT_DERIVATIVES", ROOT.parent / "fmri/derivatives")).expanduser()
@@ -147,11 +151,12 @@ def as_ras(ras):
     return np.asarray(ras, dtype=float)
 
 
-def validate_grid(size, spacing, angle):
+def validate_grid(size, spacing, angle, curved=False, trajectory=False):
+    require(type(curved) is bool and type(trajectory) is bool, "curved and trajectory must be boolean")
     require(type(size) is int and size in (1, 3, 5) and finite_number(spacing) and 0 < spacing <= 30,
             "Use 1, 3 or 5 rows and spacing in (0, 30] mm")
     require(finite_number(angle), "Invalid grid angle")
-    require(size > 1 or angle == 0, "A single marker has no orientation. Use angle 0 or add a grid.")
+    require(size > 1 or trajectory or angle == 0, "A single marker has no orientation. Use angle 0 or add a grid.")
 
 
 def validate_threshold(key, threshold):
@@ -160,8 +165,11 @@ def validate_threshold(key, threshold):
         require(threshold <= 1.0, "Rest FC threshold must be in (0, 1]")
 
 
-def axes_from_normal(normal, angle=0.0):
-    """Rows x, y, n. Zero is projected posterior. Positive angles turn toward superior."""
+def axes_from_normal(normal, angle=0.0, *, coil_angle=None):
+    """Legacy grid angle turns superiorly. Explicit coil_angle turns about outward Z."""
+    if coil_angle is not None:
+        require(angle == 0., "Specify only one angle")
+        return trajectory_axes(normal, coil_angle)
     n = np.asarray(normal, dtype=float)
     require(n.shape == (3,) and np.isfinite(n).all() and np.linalg.norm(n) > 0, "Invalid normal")
     n = n / np.linalg.norm(n)
@@ -180,28 +188,74 @@ def axes_from_normal(normal, angle=0.0):
 def plane(mask, point, coil_angle=0.0):
     """Local tangent of a blurred brain mask, for a flat review grid only."""
     require(np.isfinite(coil_angle), "Invalid grid angle")
-    p = np.array(point)
-    w = 27
-    start = np.maximum(p - w, 0)
-    block = mask[tuple(slice(a, b + w + 1) for a, b in zip(start, p))]
-    # Separable Gaussian first moments avoid building a list of all voxels per drag.
-    offsets = [np.arange(d) + a - b for d, a, b in zip(block.shape, start, p)]
-    weights = [np.exp(-x**2 / (2 * 9**2)) for x in offsets]
-    def moment(dim):
-        v = [x * w if axis == dim else w for axis, (x, w) in enumerate(zip(offsets, weights))]
-        return np.einsum("i,j,k,ijk->", *v, block, optimize=True)
-    mass = moment(None)
-    require(mass > 0, "No clear boundary for a draft grid here")
-    normal = -np.array([moment(k) for k in range(3)]) / mass
-    require(np.linalg.norm(normal) > 0.5, "No clear boundary for a draft grid here")
-    return axes_from_normal(normal, coil_angle)
+    return axes_from_normal(brain_normal(mask, point), coil_angle)
 
 
 def grid_frame(study, ijk, angle=0.0):
     return plane(study.brain, ijk, angle), "brain_mask_gradient_sigma9mm"
 
 
+def plan_geometry(study, ras, size, spacing, angle, curved=False, trajectory=False, *, preview=False):
+    """Recompute geometry from anatomy for both the interactive pick and the draft."""
+    validate_grid(size, spacing, angle, curved, trajectory)
+    curved = curved and size > 1
+    pose = dict(curved=curved, trajectory=trajectory, trajectory_method="unoriented_marker",
+                scalp_ras=None, depth_mm=None)
+    if trajectory:
+        try:
+            pose.update(optimize_trajectory(study, ras, angle))
+        except ValueError:
+            if size > 1 or not preview:
+                raise
+            pose.update(trajectory=False, axes=np.eye(3).tolist(), axes_method="unoriented_marker",
+                        trajectory_method="unoriented_marker",
+                        geometry_fallback="No clear boundary for an automatic trajectory here; using point marker.")
+            angle = 0.0
+        else:
+            pose["axes_method"] = pose["trajectory_method"]
+    elif size > 1 or preview:
+        ijk = study.voxel(ras)
+        try:
+            axes, method = grid_frame(study, ijk, angle)
+        except ValueError:
+            if size > 1:
+                raise
+            axes, method = np.eye(3), "unoriented_marker"
+        else:
+            if preview and not curved:
+                pose["depth_mm"] = _compute_depth_mm(study, ijk, axes[2])
+        pose.update(axes=axes.tolist(), axes_method=method)
+    if size > 1 or pose["trajectory"]:
+        pose["coil_angle"] = float(angle)
+    if size > 1 and (curved or pose["trajectory"]):
+        pose["nodes"] = curved_grid_nodes(study, ras, pose["axes"], size, spacing,
+                                          curved=curved, trajectory=pose["trajectory"], center=pose)
+    return pose
+
+
+def geometry_warnings(pose):
+    warnings = []
+    if pose.get("geometry_fallback"):
+        warnings.append(pose["geometry_fallback"])
+    nodes = pose.get("nodes", [pose])
+    if pose["trajectory"]:
+        missing = sum(node.get("scalp_ras") is None for node in nodes)
+        if missing:
+            warnings.append(f"Scalp contact unavailable at {missing} location(s). Review the brain-normal fallback.")
+        steep = sum((node.get("angle_from_brain_deg") or 0.) > 30. for node in nodes)
+        if steep:
+            warnings.append(f"Steep scalp angle (>30°) at {steep} location(s) (possibly near ear/face). Verify coil access.")
+    off_surface = sum(abs(node.get("envelope_residual_mm") or 0.) > 1.5 for node in nodes)
+    if off_surface:
+        warnings.append(f"Curved grid deviates >1.5 mm from cortical envelope at {off_surface} node(s).")
+    return warnings
+
+
 def grid_points(grid):
+    if "nodes" in grid:
+        for node in grid["nodes"]:
+            yield node["i"], node["j"], np.asarray(node["ras"])
+        return
     r = grid["size"] // 2
     x, y, _ = np.array(grid["axes"])
     for j in range(-r, r + 1):
@@ -286,6 +340,7 @@ class Study:
         self.head_inputs_hash = self.hashes(self.inputs)
         self.inputs_hash = self.head_inputs_hash
         self._head = None
+        self._geometry_cache = {}
         self.has_atlas = False
         self.anatomy_only = True
         if not anatomy_only:
@@ -356,6 +411,13 @@ class Study:
             self._head = Head(self)
         return self._head
 
+    @property
+    def cortical_envelope(self):
+        # for_map makes shallow copies, sharing this anatomy-only cache.
+        if "cortex" not in self._geometry_cache:
+            self._geometry_cache["cortex"] = CorticalEnvelope(self)
+        return self._geometry_cache["cortex"]
+
     def volume(self, key):
         require(self.has_atlas, "Cortical targeting requires the native aparcaseg atlas")
         return cached(self.volumes, key, 3, lambda: self._read_volume(key))
@@ -402,6 +464,7 @@ class Study:
 
     def for_map(self, key):
         view = copy(self)
+        view._head = self.head
         view.select(key)
         return view
 
@@ -453,8 +516,8 @@ class Study:
         return tuple(int(v) for v in np.rint(p))
 
     def draft(self, region, threshold, point=None, spacing=10.0, size=3, coil_angle=0.0,
-              allow_below_threshold=False, name=None, site=None):
-        validate_grid(size, spacing, coil_angle)
+              allow_below_threshold=False, name=None, site=None, *, curved=False, trajectory=False):
+        validate_grid(size, spacing, coil_angle, curved, trajectory)
         validate_threshold(self.key, threshold)
         require(type(allow_below_threshold) is bool, "allow_below_threshold must be a boolean")
         auto = point is None
@@ -505,9 +568,10 @@ class Study:
                 item[field] = site[field]
         if allow_below_threshold:
             item["allow_below_threshold"] = True
+        item.update(plan_geometry(self, item["ras"], size, spacing, coil_angle, curved, trajectory))
+        if warnings := geometry_warnings(item):
+            item["warnings"] = [*item.get("warnings", []), *warnings]
         if size > 1:
-            axes, method = grid_frame(self, ijk, coil_angle)
-            item.update(axes=axes.tolist(), axes_method=method, coil_angle=float(coil_angle))
             for i, j, pt in grid_points(item):
                 try:
                     self.voxel(pt)
@@ -535,10 +599,17 @@ def grid_samples(study, item):
         mesh = hemisphere(study, h)
         values = overlay(study, study.key)[0 if h == "L" else 1]
     threshold = item["threshold"]
-    for i, j, point in grid_points(item):
+    for k, (i, j, point) in enumerate(grid_points(item)):
         entry = {"i": i, "j": j, "ras": point.tolist(), "region": "-", "z": 0., "value": 0.,
                  "unit": study.map_info["unit"], "in_roi": False, "in_volume": False,
                  "volume_value": None, "volume_in_roi": False}
+        if "nodes" in item:
+            entry.update(item["nodes"][k])
+        else:
+            centre = (i, j) == (0, 0)
+            entry.update(axes=item["axes"], scalp_ras=item.get("scalp_ras") if centre else None,
+                         depth_mm=item.get("depth_mm") if centre else None,
+                         trajectory_method=item.get("trajectory_method", "unoriented_marker"))
         try:
             v = study.voxel(point)
         except ValueError:
@@ -672,11 +743,20 @@ def _write(study, items, landmarks, out):
     anatomy = sub + "_T1w.nii"
     save_nii(out / anatomy, study.t1, study.ref)
     landmark_warnings = [f"{l['name']}: {w}" for l in landmarks for w in l.get("warnings", ())]
+    extended = any(item.get("trajectory") or item.get("curved") for item in items)
+    if extended:
+        review = ("Auto-oriented scalp-normal trajectories and curved grids are research drafts.\n"
+                  "A brain_normal fallback has no measured scalp contact. Verify each coil pose,\n"
+                  "twist and accessibility in Brainsight 2.3.12 before stimulation.\n"
+                  "No stimulation parameters are supplied.")
+    else:
+        review = "No coil position, orientation, stimulation parameters, or causal conclusion is supplied."
     plan = {
         "subject": study.subject, "anat_session": study.anat_session, "anatomy": anatomy,
         "overlays": [], "targets": [], "grids": [], "landmarks": landmarks,
         "warnings": landmark_warnings,
-        "status": "RESEARCH DRAFT. Requires independent review. No coil poses or registration.",
+        "status": ("RESEARCH DRAFT. Requires independent review. No registration. " + review if extended
+                   else "RESEARCH DRAFT. Requires independent review. No coil poses or registration."),
         "frame": "native NIfTI scanner RAS+ mm", "affine": study.ref.affine.tolist(),
         "source_affine": study.source_affine.tolist(), "source_shape": study.source_shape,
         "resampled": study.resampled, "t1_sha256": study.refhash, "maps": [], "selection": items,
@@ -702,6 +782,8 @@ def _write(study, items, landmarks, out):
     overlay("aparc", atlas, "atlas", 0, len(study.parcels))
     nodes = ["grid\tcolumn\trow\tR_mm\tA_mm\tS_mm\taparc\tz\tin_functional_ROI\tbrainsight_node"
              "\tunit\tvalue\tvolume_value\tvolume_in_ROI"]
+    if extended:
+        nodes[0] += "\tscalp_R_mm\tscalp_A_mm\tscalp_S_mm\tdepth_mm\ttraj_Zx\ttraj_Zy\ttraj_Zz\tenvelope_residual_mm"
     done = set()
     custom_rois = {}
 
@@ -723,7 +805,16 @@ def _write(study, items, landmarks, out):
         require(np.allclose(study.ras(p), item["ras"], rtol=0, atol=1e-5) and region_ok
                 and np.isclose(view.z[p], item["volume_value"]), "Stale selection")
         validate_threshold(key, threshold)
-        validate_grid(item["size"], item["spacing"], item.get("coil_angle", 0.))
+        curved, trajectory = item.get("curved", False), item.get("trajectory", False)
+        expected_pose = plan_geometry(study, item["ras"], item["size"], item["spacing"],
+                                      item.get("coil_angle", 0.), curved, trajectory)
+        if "axes" in expected_pose:
+            require(np.allclose(item["axes"], expected_pose["axes"], rtol=0, atol=1e-6)
+                    and item["axes_method"] == expected_pose["axes_method"], "Stale grid axes")
+        require(item.get("nodes") == expected_pose.get("nodes"), "Stale grid nodes")
+        if trajectory:
+            require(all(item[k] == expected_pose[k] for k in ("scalp_ras", "depth_mm", "trajectory_method")),
+                    "Stale trajectory")
         require(item.get("allow_below_threshold") is True or
                 (study.cortex[p] and float(view.z[p]) >= threshold and item["value"] >= threshold),
                 "Click within the highlighted functional ROI")
@@ -761,25 +852,35 @@ def _write(study, items, landmarks, out):
                 plan["warnings"].append(f"Target {n} ({ident}): empty ROI at {item['unit']} ≥ {threshold:g}.")
             overlay(roi_name, roi.astype(np.uint8), "roi", 0, 1)
         plan["warnings"].extend(f"Target {n} ({ident}): {w}" for w in item.get("warnings", []))
-        plan["targets"].append({"name": "DRAFT_" + ident, "ras": item["ras"], "roi": roi_name})
+        annotation = "trajectory" if trajectory else "marker"
+        target = dict(name="DRAFT_" + ident, ras=item["ras"], roi=roi_name, annotation_type=annotation)
+        if trajectory:
+            target.update({k: item[k] for k in ("axes", "scalp_ras", "depth_mm", "trajectory_method")})
+        plan["targets"].append(target)
         if item["size"] > 1:
-            expected_axes, method = grid_frame(study, p, item["coil_angle"])
-            require(np.allclose(item["axes"], expected_axes, rtol=0, atol=1e-6)
-                    and item["axes_method"] == method, "Stale grid axes")
             grid = {k: item[k] for k in ("size", "spacing", "axes", "ras", "axes_method")}
-            grid["name"] = "GRID_" + ident
+            grid.update(name="GRID_" + ident, annotation_type=annotation, curved=curved)
+            if "nodes" in item:
+                grid["nodes"] = item["nodes"]
             plan["grids"].append(grid)
             radius = grid["size"] // 2
             samples = list(grid_samples(view, item))
             for sample in samples:
                 i, j = sample["i"], sample["j"]
                 require(sample["in_volume"], f"Grid node ({i},{j}) RAS {sample['ras']} outside T1")
-                nodes.append("\t".join([
+                row = [
                     grid["name"], str(i), str(j), *(f"{x:.4f}" for x in sample["ras"]), sample["region"],
                     "" if rest else f"{sample['value']:.6g}", str(int(sample["in_roi"])),
                     f"{grid['name']} ({i + radius + 1},{j + radius + 1})", sample["unit"],
                     f"{sample['value']:.9g}", f"{sample['volume_value']:.9g}", str(int(sample["volume_in_roi"])),
-                ]))
+                ]
+                if extended:
+                    contact = sample["scalp_ras"] or [None] * 3
+                    direction = sample["axes"][2] if trajectory else [None] * 3
+                    row.extend("" if x is None else f"{x:.10g}"
+                               for x in (*contact, sample["depth_mm"], *direction,
+                                         sample.get("envelope_residual_mm")))
+                nodes.append("\t".join(row))
             grid_png(view, item, out / f"grid_{ident}.png", samples)
 
     for n, item in enumerate(items, 1):
@@ -802,12 +903,12 @@ On the navigator run Relink.command before opening LOCAL-DRAFT.bsproj. If Swift 
 unavailable, open a copy of DRAFT.bsproj and locate the images manually.
 Relink images by exact filename if prompted. Check plan.json image hashes.
 Compare left/right and anatomical features at multiple slices with the source MRI.
-Check each marker against the NIfTI scanner RAS coordinates and atlas label in plan.json.
+Check each target against the NIfTI scanner RAS coordinates and atlas label in plan.json.
 Atlas labels are in atlas.tsv. ROI masks use the positive display threshold, uncorrected.
-grid.tsv describes flat draft locations. Some lie outside cortex or the ROI. Inspect each.
+grid.tsv describes draft locations. Some lie outside cortex or the ROI. Inspect each.
 Image landmarks entered: {len(landmarks)}. Confirm all four on the individual MRI and
 perform and independently verify subject registration at the navigator every visit.
-No coil position, orientation, stimulation parameters, or causal conclusion is supplied.
+{review}
 Stop if any file, alignment, landmark, grid or coordinate is ambiguous.{warning_block}
 """)
 

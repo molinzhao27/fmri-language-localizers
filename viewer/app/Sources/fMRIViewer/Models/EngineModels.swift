@@ -173,10 +173,15 @@ struct GridPoint: Decodable, Equatable, Sendable {
     let region: String?
     let z: Double?
     let inROI: Bool?
+    var axes: [[Double]]? = nil
+    var scalpRAS: [Double]? = nil
+    var depthMM: Double? = nil
 
     enum CodingKeys: String, CodingKey {
-        case i, j, ras, region, z
+        case i, j, ras, region, z, axes
         case inROI = "in_roi"
+        case scalpRAS = "scalp_ras"
+        case depthMM = "depth_mm"
     }
 }
 
@@ -197,6 +202,10 @@ struct PickResponse: Decodable, Equatable, Sendable {
     let restR: Double?
     let runZ: [String: Double?]?
     let inROI: Bool
+    let curved: Bool?
+    let trajectory: Bool?
+    let trajectoryMethod: String?
+    let scalpRAS: [Double]?
     let depthMM: Double?
     let axes: [[Double]]
     let gridPoints: [GridPoint]
@@ -219,7 +228,9 @@ struct PickResponse: Decodable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case ras, ijk, region, z, unit, value, axes, warnings, error, mismatch
-        case key, threshold, hemisphere, vertex
+        case key, threshold, hemisphere, vertex, curved, trajectory
+        case trajectoryMethod = "trajectory_method"
+        case scalpRAS = "scalp_ras"
         case volumeInROI = "volume_in_roi"
         case requiresOverrideFlag = "requires_override"
         case mapKind = "map_kind"
@@ -247,6 +258,11 @@ struct PickResponse: Decodable, Equatable, Sendable {
         unit == "r" ? (value ?? restR ?? z) : (value ?? zVolume ?? volumeValue ?? z)
     }
     var formattedValue: String { formatStatistic(statistic, unit: unit ?? "z") }
+    var isOriented: Bool { axesMethod != "unoriented_marker" }
+    var validDepthMM: Double? {
+        guard isOriented, let depthMM, depthMM.isFinite, depthMM > 0 else { return nil }
+        return depthMM
+    }
 
     func requiresOverride(at threshold: Double) -> Bool {
         requiresOverrideFlag == true || volumeInROI == false || !inROI || (statistic ?? -.infinity) < threshold
@@ -283,9 +299,12 @@ struct PickResponse: Decodable, Equatable, Sendable {
         guard (unit ?? "z") == (rest ? "r" : "z"), mapKind == nil || mapKind == (rest ? "rest" : "task") else {
             throw PlanningError("This engine cannot evaluate \(key) in the requested units. Reload with an updated engine.")
         }
-        guard ras.isPoint, ijk.count == 3, statistic?.isFinite == true,
-              axes.count == 3, axes.allSatisfy({ $0.isPoint }),
-              gridPoints.count == size * size, gridPoints.allSatisfy({ $0.ras.isPoint }) else {
+        let range = -(size / 2)...(size / 2)
+        guard ras.isPoint, ijk.count == 3, statistic?.isFinite == true, axes.isFrame,
+              scalpRAS?.isPoint != false, gridPoints.count == size * size,
+              Set(gridPoints.map { SIMD2($0.i, $0.j) }).count == gridPoints.count,
+              gridPoints.allSatisfy({ range.contains($0.i) && range.contains($0.j) && $0.ras.isPoint &&
+                  $0.axes?.isFrame != false && $0.scalpRAS?.isPoint != false }) else {
             throw PlanningError("The engine returned an incomplete point or grid.")
         }
         guard gridInVolume != false, nodesOutside?.isEmpty != false else {
@@ -422,6 +441,8 @@ struct ExportTargetPayload: Encodable, Sendable {
     let size: Int
     let spacing: Double
     let angle: Double
+    let curved: Bool
+    let trajectory: Bool
     let allow_below_threshold: Bool
     let map_hash: String?
     let hemisphere: String?

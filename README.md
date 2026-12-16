@@ -118,3 +118,8 @@ docker exec ... fmri python3 /workspace/fMRI/code/make_report.py NNC004  # again
 ```
 
 `--foreground` keeps the run attached and writes progress to the terminal, for a job queue.
+
+## Syncing derivatives to a review Mac
+
+`code/sync_from_pc.sh [SUBJECT ...]` mirrors native BrainsightTMS inputs (T1w, brain mask, aparc+aseg, pial/midthickness surfaces, FreeSurfer sulc/curv/aparc.annot, task z-maps, rest FC maps) plus all HTML reports, check figures, MRIQC pages, and offline 3D viewers from `molinpc:/mnt/bigd/fMRI/derivatives/` into gitignored `derivatives/` (excluding rawdata, 4D BOLD, `*_space-*` volumes, `estimates/`, and `runs.npz`).
+Run without arguments to sync all subjects, pass one or more subject labels (e.g. `code/sync_from_pc.sh NNC006`) to sync specific subjects plus cohort reports, or set `PC_HOST` to override the default LAN (`10.0.0.193`) / `molinpc` auto-detection.

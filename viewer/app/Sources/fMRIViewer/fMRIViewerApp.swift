@@ -1,6 +1,9 @@
+// App entry point, menu shortcuts, and window close/keyboard hooks.
+
 import AppKit
 import SwiftUI
 
+// Keeps the app active when launched directly and confirms before quitting with unsaved targets.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var state: AppState?
@@ -89,6 +92,7 @@ private struct WindowGuard: NSViewRepresentable {
             guard let window, window.delegate !== guardDelegate else { return }
             guardDelegate.original = window.delegate
             window.delegate = guardDelegate
+            // Delete/Forward-delete removes the selected target; keys 1-4 arm the four fiducial landmarks.
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self, let state = guardDelegate.state, let window = self.window,
                       event.window === window, window.attachedSheet == nil, window.isKeyWindow,
@@ -121,6 +125,7 @@ private struct WindowGuard: NSViewRepresentable {
     }
 }
 
+// Forwards all other NSWindowDelegate calls back to SwiftUI's original delegate.
 private class WindowForwarder: NSObject {
     weak var original: (any NSWindowDelegate)?
 

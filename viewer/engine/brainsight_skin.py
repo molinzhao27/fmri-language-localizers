@@ -12,11 +12,13 @@ from brainsight_plan import require
 B6 = ndi.generate_binary_structure(3, 1)
 
 
+# Solid 3D spherical structuring element of the given voxel radius.
 def ball(radius):
     a = np.arange(-radius, radius + 1)**2
     return a[:, None, None] + a[None, :, None] + a[None, None, :] <= radius**2
 
 
+# Tight bounding-box slices around a binary mask, expanded by margin.
 def bounds(mask, margin):
     lo, hi = [], []
     for axis in range(3):
@@ -27,6 +29,7 @@ def bounds(mask, margin):
     return tuple(slice(a, b) for a, b in zip(lo, hi))
 
 
+# Downsample a binary mask by 2x using max-pooling (logical OR per 2x2x2 block).
 def _down2(mask):
     pad = tuple((0, d % 2) for d in mask.shape)
     m = np.pad(mask, pad) if any(d % 2 for d in mask.shape) else mask
@@ -77,6 +80,7 @@ def padding_planes(t1, threshold):
     return tuple(cuts)
 
 
+# Segment a closed full-head mask from T1 and brain mask, rejecting brain-only scans and ghosts.
 def head_mask(t1, brain):
     med = float(np.median(t1[brain]))
     if med <= 0:
@@ -89,6 +93,7 @@ def head_mask(t1, brain):
         hist, bins = np.histogram(low, bins=100, range=(0., .1 * med))
         k = int(np.argmax(ndi.gaussian_filter1d(hist.astype(float), 1.5)))
         sigma = float(.5 * (bins[k] + bins[k + 1]))
+    # Threshold at the stricter of 5*sigma background noise or 15% median brain intensity.
     threshold = max(5 * sigma, .15 * med)
     signal = np.ascontiguousarray(t1 > threshold)
     if sigma > .05 * med:
@@ -113,6 +118,7 @@ def head_mask(t1, brain):
         significant = sizes >= max(500., .02 * sizes.max())
         tissue = significant[lab] | b
     del lab
+    # Close gaps at half resolution to build a solid inner core, then seal at full resolution.
     t2, b2 = _down2(tissue), _down2(b)
     env = _fill(ndi.binary_closing(t2, ball(4)))
     core = ndi.binary_erosion(env, ball(2)) | ndi.binary_dilation(b2, ball(3))
@@ -152,6 +158,7 @@ class Skin:
         return h
 
 
+# Row-normalized vertex adjacency matrix for Laplacian mesh smoothing.
 def adjacency(faces, n):
     i, j = faces.ravel(), faces[:, [1, 2, 0]].ravel()
     # Closed, consistently wound triangles already supply both edge directions.
@@ -208,6 +215,7 @@ def surface_nets(envelope, affine):
         pt = p.astype(np.float32)
         pt[:, axis] += frac
         points.append(pt)
+        # Connect the 4 dual cells sharing each crossing edge, orienting quads outward.
         base = p @ stride
         cells = np.stack((base - stride[b] - stride[c], base - stride[c], base, base - stride[b]), axis=1)
         reverse = ~inside[tuple(p.T)]
@@ -221,10 +229,12 @@ def surface_nets(envelope, affine):
     verts = np.column_stack(xyz).astype(np.float32)
     q = inverse.astype(np.int32).reshape(-1, 4)
     faces = np.concatenate((q[:, [0, 1, 2]], q[:, [0, 2, 3]]))
+    # Taubin smoothing (alternating shrink/inflate) reduces voxel staircasing without shrinking the head.
     w = adjacency(faces, len(verts))
     for coefficient in (.5, -.53) * 6:
         verts += coefficient * (w @ verts - verts)
     verts = ((verts + origin) @ affine[:3, :3].T + affine[:3, 3]).astype(np.float32)
+    # Compute area-weighted vertex normals from triangle cross products.
     a, b, c = (verts[ix] for ix in faces.T)
     fn = np.cross(b - a, c - a)
     vn = np.column_stack([sum(np.bincount(ix, weights=v, minlength=len(verts)) for ix in faces.T)

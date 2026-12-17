@@ -1,3 +1,5 @@
+// Binary surface mesh loader, vertex overlay packing, and ray-mesh bundle queries.
+
 import CryptoKit
 import Foundation
 import simd
@@ -30,6 +32,7 @@ struct BinaryMesh: Sendable {
     let bvh: MeshBVH
     let radius: Float
 
+    // Layout: [nVerts:u32][nFaces:u32][verts:n*12][normals:n*12][faces:f*12][sulc:n*4][labels:n*4] (skin omits sulc+labels).
     static func load(_ descriptor: MeshDescriptor, center: SIMD3<Float>, skin: Bool = false) throws -> BinaryMesh {
         let url = URL(fileURLWithPath: descriptor.path)
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
@@ -115,6 +118,7 @@ struct BinaryMesh: Sendable {
         return labels.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: vertex * 4, as: Int32.self)) }
     }
 
+    // Bit 1 of the per-vertex flags byte marks the medial wall.
     func isMedial(_ vertex: Int) -> Bool {
         flags.indices.contains(vertex) && flags[vertex] & 2 != 0
     }
@@ -125,6 +129,7 @@ struct BinaryMesh: Sendable {
               raw.loadUnaligned(fromByteOffset: offset + 8, as: Float.self))
     }
 
+    // Picks the closest corner vertex of a hit triangle.
     func nearestVertex(face: Int, position: SIMD3<Float>) -> Int? {
         guard (0..<faceCount).contains(face) else { return nil }
         return indices.withUnsafeBytes { raw in
@@ -169,6 +174,7 @@ struct BinaryMesh: Sendable {
     }
 }
 
+// Loaded left/right cortical meshes and optional skin mesh for one study.
 struct MeshBundle: Sendable, Equatable {
     let id = UUID()
     let cortex: [String: BinaryMesh]
@@ -207,6 +213,7 @@ struct MeshBundle: Sendable, Equatable {
     }
 }
 
+// Packed per-vertex (value, coverage) float2 buffers ready for Metal upload.
 struct OverlayBuffers: Sendable, Equatable {
     let id = UUID()
     let info: OverlayResponse
@@ -241,6 +248,7 @@ struct SurfaceIntersection: Sendable {
 }
 
 extension MeshBundle {
+    // Tests a ray against skin or visible hemispheres, pruning later meshes by closest t.
     func intersect(_ ray: SurfaceRay, hemispheres: Hemispheres, skinOnly: Bool) -> SurfaceIntersection? {
         if skinOnly {
             return skin?.bvh.intersect(ray).map { SurfaceIntersection(hemisphere: nil, hit: $0) }

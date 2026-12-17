@@ -17,6 +17,7 @@ AR = (-0.35, 0.2, 0.4, 0.65, 0.85, 0.95)
 GAUSS = (1.2, 3, 7)
 
 
+# Candidate lag-covariance basis: white noise, AR(1) decays, and Gaussian kernels.
 def components(n):
     lag = abs(np.subtract.outer(np.arange(n), np.arange(n)))
     return np.stack([np.eye(n)] + [a**lag for a in AR] + [np.exp(-0.5 * (lag / s) ** 2) for s in GAUSS])
@@ -26,6 +27,7 @@ def whitening(x, training, groups=()):
     """Learn a positive definite covariance mixture in units of TR."""
     if np.linalg.matrix_rank(x) != x.shape[1] or len(x) <= x.shape[1] + 2:
         raise ValueError("Insufficient design rank or residual degrees of freedom")
+    # Project onto the residual subspace so fitted task effects do not bias noise estimation.
     P = null_space(x.T)
     u = P.T @ training
     k = len(u)
@@ -65,6 +67,7 @@ def whitening(x, training, groups=()):
         raise ValueError(r.message)
     w = r.x / r.x.sum()
     v = np.einsum("i,ijk->jk", w, basis)
+    # Lower-triangular inverse Cholesky factor gives the whitening matrix W.
     return solve_triangular(cholesky(v, lower=True), np.eye(len(v)), lower=True), w
 
 
@@ -77,12 +80,14 @@ def operators(x, b, c, W):
     a = np.atleast_2d(c) @ pinv
     wb = W @ b
     residual = wb - xw @ (pinv @ wb)
+    # Orthonormal basis for block-to-block variation left after removing the mean design.
     basis = orth(residual, rcond=1e-6)
     if basis.shape[1] < 2 or np.linalg.norm(basis.T @ xw) > 1e-6 * np.linalg.norm(xw):
         raise ValueError("Insufficient independent residual block directions")
     return a @ W, basis.T @ W, (a * a).sum(1)[:, None]
 
 
+# Compute whitened contrast effects and block-scale variance per site.
 def fit(op, y):
     effect, residual, scale = op
     var = scale * np.mean((residual @ y) ** 2, axis=0)
@@ -98,6 +103,7 @@ def combine(results):
     var = sum(v for b, v, d in results) / n**2
     df = var**2 / (sum(v**2 / d for b, v, d in results) / n**4)
     t = effect / np.sqrt(var)
+    # Map Welch t-statistics to equivalent normal z-scores preserving sign.
     z = -np.sign(t) * special.ndtri(special.stdtr(df, -abs(t)))
     if np.any(var <= 0) or not np.isfinite(z).all() or not np.isfinite(df).all():
         raise ValueError("Invalid combined statistics")

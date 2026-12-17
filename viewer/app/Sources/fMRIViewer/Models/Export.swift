@@ -1,6 +1,9 @@
+// Pre-export validation and Brainsight project export flow on AppState.
+
 import AppKit
 
 extension AppState {
+    // Blocks export until all pending target edits, grid checks, and landmark checks settle.
     var canExport: Bool {
         tmsMode && !targets.isEmpty && !isBusy && landmarkIssue == nil && landmarkCursor == nil &&
         !running.contains(.landmarks) && !running.contains(.check) && preview?.addingSize == nil &&
@@ -18,6 +21,7 @@ extension AppState {
         return "\(mode)\n\(targets.count) targets · \(status)\(overridden)"
     }
 
+    // Re-validates every target, grid bound, and landmark set before handing off to the engine.
     func makePayload() throws -> ExportRequestPayload {
         guard let loaded, let space, !targets.isEmpty else { throw PlanningError("Choose a target before exporting.") }
         let marks = landmarks.compactMap(\.payload)
@@ -47,6 +51,7 @@ extension AppState {
         return ExportRequestPayload(t1_sha256: loaded.t1Sha256, targets: targets.map(\.payload), landmarks: marks)
     }
 
+    // Finds a free output folder name that avoids clobbering an existing folder or .zip.
     nonisolated static func availableDirectory(parent: URL, base: String) -> URL {
         var number = 1
         while true {
@@ -58,6 +63,7 @@ extension AppState {
         }
     }
 
+    // Prompts for a destination folder and runs the export in a one-shot engine process.
     func exportProject() {
         guard tmsMode, let study, let loaded, !isBusy else { return }
         do {

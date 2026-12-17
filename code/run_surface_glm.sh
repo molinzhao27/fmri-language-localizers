@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: run_surface_glm.sh [NNC001 ...]   (runs inside the fMRIPrep image, which ships nilearn)
+# Usage: run_surface_glm.sh [SUB01 ...]   (runs inside the fMRIPrep image, which ships nilearn)
 set -euo pipefail
 source "$(dirname "$0")/config.sh"
 

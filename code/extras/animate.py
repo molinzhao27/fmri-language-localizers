@@ -35,6 +35,7 @@ def zmap_path(sub, task, contrast):
     return fl.OUT / f"sub-{sub}" / f"sub-{sub}_task-{task}_contrast-{contrast}_stat-z.nii.gz"
 
 
+# Locate native FreeSurfer inflated, pial, white, and sulcal files for one hemisphere.
 def surfaces(sub, hemi):
     anat = next(fl.FMRIPREP.glob(f"sub-{sub}/**/anat"))
     get = lambda kind: str(next(anat.glob(f"sub-{sub}*_hemi-{hemi}_{kind}")))
@@ -62,6 +63,7 @@ def spin_frame(args):
     plt.close(fig)
 
 
+# Render 360-degree rotating inflated-hemisphere frames in parallel.
 def spin(sub, zmap, out, title):
     from nilearn import surface
 
@@ -90,6 +92,7 @@ def sweep_frame(args):
     plt.close("all")
 
 
+# Render sagittal slice frames sweeping left-to-right across the brain mask.
 def sweep(sub, zmap, out, title):
     t1w = str(fl.anat_file(sub, "desc-preproc_T1w.nii.gz"))
     brain = nib.load(fl.anat_file(sub, "desc-brain_mask.nii.gz"))
@@ -106,6 +109,7 @@ def roi_peak(z, dseg, labels):
     return np.unravel_index(np.argmax(masked), z.shape)
 
 
+# Plot confound-cleaned BOLD time courses and model fit at left/right IFG peak voxels.
 def timecourse(sub, task, zmap, out, title):
     from nilearn.glm.first_level import make_first_level_design_matrix
     from nilearn.image import resample_to_img, smooth_img

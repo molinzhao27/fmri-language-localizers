@@ -9,11 +9,13 @@ if [[ -e LOCAL-DRAFT.bsproj || -L LOCAL-DRAFT.bsproj ]]; then
     echo "LOCAL-DRAFT.bsproj already exists. It will not be changed."
     exit 1
 fi
+# Verify every transferred file against SHA256SUMS before touching the database.
 shasum -a 256 -c SHA256SUMS
 if ! xcode-select -p >/dev/null 2>&1; then
     echo "No Swift tools here. Use Brainsight 2.3.12 and locate the matching .nii files manually."
     exit 1
 fi
+# Stage a temporary SQLite copy and rewrite only ZFILEREFERENCE.ZBOOKMARK via Foundation.
 tmp=$(mktemp -d .relink.XXXXXXXX)
 trap 'rm -f "$tmp/local.sqlite" "$tmp/relink.swift" "$tmp/refs" "$tmp/update.sql"; rmdir "$tmp"' EXIT
 cp DRAFT.bsproj "$tmp/local.sqlite"
@@ -53,6 +55,7 @@ if ! swift "$tmp/relink.swift" < "$tmp/refs" > "$tmp/update.sql"; then
 fi
 sqlite3 -batch -bail "$tmp/local.sqlite" < "$tmp/update.sql"
 [[ "$(sqlite3 -batch -bail "$tmp/local.sqlite" 'PRAGMA integrity_check')" == ok ]]
+# Publish atomically via hard link, falling back to noclobber copy if links are unsupported.
 if ! ln "$tmp/local.sqlite" LOCAL-DRAFT.bsproj 2>/dev/null; then
     if [[ -e LOCAL-DRAFT.bsproj || -L LOCAL-DRAFT.bsproj ]]; then
         echo "LOCAL-DRAFT.bsproj already exists. It will not be changed." >&2

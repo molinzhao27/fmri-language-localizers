@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Build the pinned fMRIPrep and MRIQC Apptainer images into $CONTAINERS if missing.
 set -euo pipefail
 source "$(dirname "$0")/config.sh"
 

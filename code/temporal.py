@@ -29,6 +29,7 @@ DRAWS = 500
 NOMINAL = norm.sf(fl.Z_THRESHOLD)
 
 
+# Build each run's design matrix, contrasts, and individual-block regressors.
 def designs(sub, task):
     spec = fl.TASKS[task]
     runs = [val.Run(b) for b in fl.runs_for(sub, task)]
@@ -69,6 +70,7 @@ def designs(sub, task):
     return runs, cond
 
 
+# Yield synthetic null regressors by shuffling block labels within each run.
 def stress_designs(task, runs, cond, seed, n):
     spec = fl.TASKS[task]
     nuisance = {k: v for k, v in spec["conditions"].items() if k not in spec["labels"]}
@@ -126,6 +128,7 @@ def stress(runs, draws, folds):
     return pd.DataFrame(rows)
 
 
+# Load surface BOLD, mask low-signal vertices, smooth along cortex, and convert to % signal change.
 def surface_series(r, h, cortex, kernel):
     y = np.column_stack([d.data for d in nib.load(sg.surface_run(r.bold, h)).darrays]).astype(float)
     mean = y.mean(1)
@@ -140,6 +143,7 @@ def load_runs(sub, task, domain, runs, kernels):
         mask = val.joint_mask(runs)
         idx = np.load(val.OUT / f"sub-{sub}" / f"sub-{sub}_task-{task}_volume_mask_indices.npy")
         xyz = np.column_stack(np.where(np.asarray(mask.dataobj) > 0))
+        # Split volume into left/right folds at the median x-coordinate.
         coord = nib.affines.apply_affine(mask.affine, xyz)[:, 0]
         split = coord < np.median(coord)
         for r in runs:
@@ -154,6 +158,7 @@ def load_runs(sub, task, domain, runs, kernels):
     for r in runs:
         r.samples = []
         r.parts = []
+    # Surface folds use the left and right hemispheres.
     for h in "LR":
         cortex = nib.load(sf.anat(sub, f"hemi-{h}_desc-cortex_mask.label.gii")).darrays[0].data > 0
         if h not in kernels:
@@ -181,6 +186,7 @@ def load_runs(sub, task, domain, runs, kernels):
     return (left, right), [np.arange(left.sum()), np.arange(left.sum(), left.sum() + right.sum())]
 
 
+# Save a masked 1D data vector back to a NIfTI volume or L/R GIFTI pair.
 def write_map(root, name, data, mask, domain):
     if domain == "volume":
         nib.save(unmask(data.astype("f4"), mask), root / f"{name}.nii.gz")
@@ -196,6 +202,7 @@ def write_map(root, name, data, mask, domain):
             )
 
 
+# Fit cross-fitted block GLS per run, combine across runs, and run shuffled-block stress tests.
 def analyze(sub, task, domain, kernels):
     runs, cond = designs(sub, task)
     if not runs:
@@ -212,6 +219,7 @@ def analyze(sub, task, domain, kernels):
         e = np.empty((len(r.c), r.y.shape[1]))
         v = np.empty_like(e)
         for j, sites in enumerate(folds):
+            # Fit covariance weights on the opposite spatial fold to avoid overfitting.
             W, w = tm.whitening(r.x, r.samples[1 - j], r.groups.values())
             r.W.append(W)
             op = tm.operators(r.x, r.b, r.c, W)
@@ -273,6 +281,7 @@ def analyze(sub, task, domain, kernels):
                 "median_df": np.median(df),
             }
         )
+        # Within-visit pairwise differences check whether error bars match run-to-run variation.
         for i, j in itertools.combinations(range(len(runs)), 2):
             if runs[i].visit != runs[j].visit:
                 continue

@@ -93,6 +93,7 @@ def sha(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+# Load a 3D NIfTI volume and verify native qform/sform agreement, mm units, and finite values.
 def read_image(path, functional=False, allow_missing=False):
     img = nib.load(path)
     require(
@@ -120,6 +121,7 @@ def same_grid(a, b):
     return a.shape == b.shape and np.allclose(a.affine, b.affine, atol=1e-4, rtol=0)
 
 
+# Write a NIfTI-1 file with matching sform/qform and read it back to confirm exact storage.
 def save_nii(path, data, ref):
     out = nib.Nifti1Image(data, ref.affine)
     out.header.set_xyzt_units("mm")
@@ -233,6 +235,7 @@ def plan_geometry(study, ras, size, spacing, angle, curved=False, trajectory=Fal
     return pose
 
 
+# Flag missing scalp contacts, steep coil angles, or off-envelope curved grid nodes.
 def geometry_warnings(pose):
     warnings = []
     if pose.get("geometry_fallback"):
@@ -287,6 +290,7 @@ def cached(cache, key, limit, make):
 class Study:
     """Native scanner coordinates with a shared, 1 mm RAS+ analysis and export grid."""
 
+    # Resolve native T1w and brain mask, resampling oblique or non-1 mm scans onto a 1 mm RAS+ grid.
     def __init__(self, subject, deriv=DEFAULT_DERIV, anat_session=None, *, anatomy_only=False):
         self.subject = subject.removeprefix("sub-")
         require(re.fullmatch("[A-Za-z0-9]+", self.subject), "Invalid participant label")
@@ -422,6 +426,7 @@ class Study:
         require(self.has_atlas, "Cortical targeting requires the native aparcaseg atlas")
         return cached(self.volumes, key, 3, lambda: self._read_volume(key))
 
+    # Resample a pooled task z-map onto the T1 grid and keep per-run transforms for evidence lookups.
     def _read_volume(self, key):
         if key.startswith("rest/"):
             from brainsight_cortex import rest_volume
@@ -468,6 +473,7 @@ class Study:
         view.select(key)
         return view
 
+    # Find connected suprathreshold clusters inside one aparc parcel, largest first.
     def components(self, region, threshold):
         require(region in self.parcels, "Unknown cortical parcel")
         validate_threshold(self.key, threshold)
@@ -515,6 +521,7 @@ class Study:
             require(self.source_margin_mm(point) >= -GRID_ATOL, "Point is outside the source T1")
         return tuple(int(v) for v in np.rint(p))
 
+    # Validate a candidate site and assemble its geometry, metadata, and run evidence.
     def draft(self, region, threshold, point=None, spacing=10.0, size=3, coil_angle=0.0,
               allow_below_threshold=False, name=None, site=None, *, curved=False, trajectory=False):
         validate_grid(size, spacing, coil_angle, curved, trajectory)
@@ -647,6 +654,7 @@ def check_landmarks(study, landmarks):
             " ".join(report["errors"] + [f"missing={report['missing']} unexpected={report['unexpected']}"]))
 
 
+# Bundle Relink.command for native drafts and write SHA256SUMS for every bundle file.
 def write_checksums(folder):
     if (folder / "DRAFT.bsproj").is_file():
         shutil.copy2(Path(__file__).with_name("Relink.command"), folder / "Relink.command")
@@ -701,6 +709,7 @@ def package(folder):
     return dest
 
 
+# Validate inputs, write the draft bundle and optional .bsproj, checksum, and zip atomically.
 def export(study, items, landmarks, out, native=True):
     require(items, "Choose a cortical region and add a candidate first")
     if landmarks:
@@ -737,6 +746,7 @@ def export(study, items, landmarks, out, native=True):
     return out
 
 
+# Write NIfTI volumes, QC images, grid.tsv, plan.json, and READ-ME.txt into the new draft folder.
 def _write(study, items, landmarks, out):
     from brainsight_picker import grid_png, review_png, landmark_png
     sub = "sub-" + study.subject
@@ -913,6 +923,7 @@ Stop if any file, alignment, landmark, grid or coordinate is ambiguous.{warning_
 """)
 
 
+# Reuse verified landmarks from a prior plan.json only when subject and T1 hash match.
 def restore(study, path):
     saved = json.loads(Path(path).read_text())
     require(

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Usage: run_mriqc.sh [NNC003 ...]   (no arguments: every subject). The group report is refreshed after.
+# Run MRIQC on task runs, resting-state runs individually, and refresh the group report.
+# Usage: run_mriqc.sh [SUB01 ...]   (no arguments: every subject). The group report is refreshed after.
 set -euo pipefail
 source "$(dirname "$0")/config.sh"
 
@@ -38,6 +39,7 @@ for sub in "${subs[@]}"; do
     else
         run participant --participant-label "$sub" -m T1w T2w "${common[@]}"
     fi
+    # Process each hcprest run alone with Nipype's Linear plugin to stay within RAM
     for file in "${rest[@]}"; do
         dest="$WORK/mriqc/$(basename "$file" _bold.nii.gz)"
         mkdir -p "$dest"

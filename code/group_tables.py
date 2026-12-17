@@ -7,6 +7,7 @@ from pathlib import Path
 ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parents[1])
 
 
+# Merge per-subject summary, task-overlap, and validation TSVs into cohort-level tables atomically.
 def refresh(root=ROOT):
     for folder, filename, suffix in [
         ("firstlevel", "summary.tsv", "summary"),
@@ -23,6 +24,7 @@ def refresh(root=ROOT):
                 fields.update(dict.fromkeys(reader.fieldnames or []))
                 rows.extend(reader)
         if fields:
+            # Write via a temp file and atomic replace so partial tables are never left on disk.
             temp = dest.with_suffix(f".{os.getpid()}.tmp")
             with temp.open("w", newline="") as f:
                 writer = csv.DictWriter(f, list(fields), delimiter="\t", lineterminator="\n")

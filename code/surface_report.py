@@ -92,6 +92,7 @@ def load_hemi(sub, hemi):
     return {"verts": verts, "faces": faces, "gray": gray, "normals": vertex_normals(verts, faces)}
 
 
+# Area-weighted vertex normals summed from incident triangle cross products.
 def vertex_normals(verts, faces):
     a, b, c = (verts[faces[:, i]] for i in range(3))
     n = np.cross(b - a, c - a)
@@ -119,11 +120,12 @@ def cortex_mask(sub, hemi, n):
 
 
 def signal_ratios(sub, hemis):
-    """Mean normalized BOLD reference intensity per vertex (all runs) relative to ONE shared
+    """Mean normalized BOLD reference intensity per vertex (task runs) relative to ONE shared
     cortical median across both hemispheres (excluding the medial wall)."""
     from nilearn.image import mean_img, resample_to_img
 
-    refs = sorted(fl.FMRIPREP.glob(f"sub-{sub}/**/func/sub-{sub}_*space-T1w_boldref.nii.gz"))
+    refs = sorted(p for p in fl.FMRIPREP.glob(f"sub-{sub}/**/func/sub-{sub}_*space-T1w_boldref.nii.gz")
+                  if "_task-hcprest_" not in p.name)
     if not refs:
         return None
     imgs = []
@@ -140,7 +142,7 @@ def signal_ratios(sub, hemis):
         imgs.append(nib.Nifti1Image((data / scale).astype(np.float32), ref0.affine))
     mean_ref = mean_img(imgs, copy_header=True)
     sampled = {h: np.asarray(sf.sample(sub, mean_ref, h), dtype=np.float64) for h in "LR"}
-    med = float(np.median(np.concatenate([sampled[h][hemis[h]["cortex"]] for h in "LR"])))
+    med = float(np.nanmedian(np.concatenate([sampled[h][hemis[h]["cortex"]] for h in "LR"])))
     return {h: sampled[h] / med for h in "LR"}
 
 
@@ -196,6 +198,7 @@ class View:
         img = np.full((self.height * self.width, 3), BACKGROUND)
         img[self.pixel] = pix
         img = img.reshape(self.height, self.width, 3)
+        # 2x2 box-filter downsample from the 2x render buffer for smooth edges.
         h, w = self.height // 2 * 2, self.width // 2 * 2
         return img[:h, :w].reshape(h // 2, 2, w // 2, 2, 3).mean((1, 3))
 
@@ -346,11 +349,15 @@ def myelin(sub):
     trend = np.c_[xyz(ok), np.ones(ok.sum())] @ coef
     ratio[ok] = ratio[ok] / (trend / ratio[wm].mean())
     img = nib.Nifti1Image(ratio.astype(np.float32), ref.affine)
+    mask_img = nib.Nifti1Image(ok.astype(np.float32), ref.affine)
     out = {}
     for h in "LR":
         pial, white = sf.anat(sub, f"hemi-{h}_pial.surf.gii"), sf.anat(sub, f"hemi-{h}_white.surf.gii")
-        v = np.asarray(surface.vol_to_surf(img, str(pial), inner_mesh=str(white), kind="depth",
-                                           depth=MYELIN_DEPTHS), dtype=np.float64)
+        # Remove dilution from interpolated zeros outside the valid ratio mask.
+        sampling = dict(inner_mesh=str(white), kind="depth", depth=MYELIN_DEPTHS)
+        sampled = surface.vol_to_surf(img, str(pial), **sampling)
+        coverage = surface.vol_to_surf(mask_img, str(pial), **sampling)
+        v = np.divide(sampled, coverage, out=np.full(len(sampled), np.nan), where=coverage >= 0.5)
         cortex = sf.anat(sub, f"hemi-{h}_desc-cortex_mask.label.gii")
         keep = np.asarray(nib.load(cortex).darrays[0].data) > 0 if cortex else np.ones(len(v), bool)
         v[~keep | (v <= 0)] = np.nan
@@ -397,6 +404,7 @@ def viewer_tasks(sub):
     return tasks
 
 
+# Append a 4-byte-aligned typed array to the viewer binary payload and return its manifest entry.
 def chunk(parts, name, array):
     data = np.ascontiguousarray(array).tobytes()
     offset = sum(len(p) for p in parts)
@@ -423,6 +431,7 @@ def rest_maps_for(sub, hemis):
     return out
 
 
+# Pack meshes, z-maps, rest maps, and myelin into a standalone gzip+base64 HTML viewer.
 def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, rest=None):
     parts = []
     meta = {"subject": sub, "threshold": fl.Z_THRESHOLD, "vmax": VMAX, "noData": NO_DATA,
@@ -488,6 +497,7 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, re
     path.write_text(page)
 
 
+# Sample maps onto native pial surfaces, render 6-view PNG panels, and write the 3D viewer.
 def subject(sub):
     maps = maps_for(sub)
     if not maps:
@@ -808,12 +818,13 @@ function start(buffer) {
   const isRest = () => taskSel.value === "rest";
   const task = () => META.tasks[taskSel.value];
   const restSeed = () => META.rest.seeds.find(s => s.key === selA.value) || META.rest.seeds[0];
-  let lastScale = "z";
+  const scaleMode = () => isRest() ? "rest" : (isMyelin() ? "myelin" : "task");
+  let lastScale;
 
   function setScaleMode(mode) {
     if (mode === lastScale) return;
     lastScale = mode;
-    if (mode === "r") {
+    if (mode === "rest") {
       $("statSym").textContent = "r";
       $("thr").min = "0"; $("thr").max = "0.9"; $("thr").step = "0.05"; $("thr").value = META.rest.threshold;
       $("vmax").min = "0.3"; $("vmax").max = "1.0"; $("vmax").step = "0.05"; $("vmax").value = META.rest.vmax;
@@ -837,8 +848,8 @@ function start(buffer) {
 
   function fillTask() {
     const my = isMyelin(), rs = isRest();
+    setScaleMode(scaleMode());
     if (rs) {
-      setScaleMode("r");
       selA.disabled = false; selB.disabled = true; $("swap").disabled = true;
       selA.length = 0;
       for (const s of META.rest.seeds) selA.add(new Option(s.name, s.key));
@@ -847,7 +858,6 @@ function start(buffer) {
     } else if (my) {
       for (const el of [selA, selB, $("swap")]) el.disabled = true;
     } else {
-      setScaleMode("z");
       for (const el of [selA, selB, $("swap")]) el.disabled = false;
       const t = task();
       for (const s of [selA, selB]) {
@@ -879,8 +889,6 @@ function start(buffer) {
     before = {a:selA.value, b:selB.value};
     recolor();
   }
-  $("thr").value = META.threshold;
-  $("vmax").value = META.vmax;
   const lut = META.lut;
   let picked = null;
 
@@ -1017,8 +1025,9 @@ function start(buffer) {
         if (task().counts) lines.push("Surface runs with data " + arr(task().counts[h])[i] + " / " + task().runs);
         for (const v of Object.keys(names)) {
           const z = zvalues(v, h);
+          const reason = ["block", "runT", "surface"].includes(v) ? "missing run coverage" : "outside the analysis mask";
           if (z) lines.push(`${names[v]}: ` +
-            (z[i] === META.noData ? "<b>no data</b> (outside the analysis mask)" : `z = <b>${(z[i] * pair().sign / 100).toFixed(2)}</b>`));
+            (z[i] === META.noData ? `<b>no data</b> (${reason})` : `z = <b>${(z[i] * pair().sign / 100).toFixed(2)}</b>`));
         }
       }
       if (META.myelin) {
@@ -1190,7 +1199,10 @@ function start(buffer) {
       }
     }
     for (const r of document.querySelectorAll("input[name=version]")) r.checked = r.value === s.version;
-    if ((s.task === "rest") === isRest()) {
+    const sourceMode = ["rest", "myelin"].includes(s.task) ? s.task : "task";
+    const destinationMode = scaleMode();
+    setScaleMode(destinationMode);
+    if (sourceMode === destinationMode && destinationMode !== "myelin") {
       $("thr").value = s.thr;
       $("vmax").value = s.vmax;
     }

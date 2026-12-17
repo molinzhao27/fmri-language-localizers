@@ -20,6 +20,7 @@ TARGET = {
 }
 
 
+# Check matrix size, 2 mm isotropic voxels, and scanner export fields against HCP Lifespan
 def differences(meta, shape, zooms):
     if tuple(shape) != (104, 104, 72, 488):
         yield f"matrix/frames {shape}, expected (104, 104, 72, 488)"
@@ -32,6 +33,7 @@ def differences(meta, shape, zooms):
             yield f"{field} {value}, expected {target:g}"
 
 
+# Validate an AP/PA resting-state pair and confirm phase-encoding polarity is P then A
 def check_pair(paths):
     directions = []
     for path in paths:

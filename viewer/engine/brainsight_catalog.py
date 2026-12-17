@@ -4,6 +4,7 @@ The packaged engine has no pipeline, pandas, nilearn or HCP atlas dependency.
 """
 from itertools import combinations
 
+# Default display thresholds (z-score for task, r for rest) and weak-signal hatch spacing.
 THRESHOLD, VMAX = 3.1, 10.
 REST_THRESHOLD, REST_VMAX = .25, .8
 HATCH_MM = 4.
@@ -53,6 +54,7 @@ SEEDS = {
 }
 
 
+# Build ordered task contrast pairs and condition level labels from discovered map versions.
 def task_menu(versions):
     grouped = {}
     for key in versions:
@@ -88,6 +90,7 @@ def task_menu(versions):
     return result
 
 
+# Assemble viewer display defaults, task menu, rest seed list, and myelin range.
 def metadata(study, myelin_range):
     seeds = [dict(key=k, name=SEEDS.get(k, k.replace("_", " ")), map_key="rest/" + k)
              for k in [*SEEDS, *sorted(study.rest_seeds.keys() - SEEDS.keys())] if k in study.rest_seeds]

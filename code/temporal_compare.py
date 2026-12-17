@@ -11,6 +11,7 @@ import validate as val
 from scipy.stats import norm
 
 
+# Compare across-visit overlap (Dice, r) and within-visit run agreement on shared surface vertices.
 def comparison(sub):
     first = fl.OUT / f"sub-{sub}"
     output = val.OUT / f"sub-{sub}" / "temporal"
@@ -29,6 +30,7 @@ def comparison(sub):
             e, v, d = archive["effect"], archive["variance"], archive["df"]
             for name in spec["contrasts"]:
                 k = list(archive["names"]).index(name)
+                # Load legacy AR(1) estimates restricted to the same common surface mask.
                 old = []
                 for stem in stems:
                     lr = []
@@ -42,6 +44,7 @@ def comparison(sub):
                         raise ValueError("Inconsistent legacy surface df")
                     old.append((np.hstack([x[0] for x in lr]), np.hstack([x[1] for x in lr]), lr[0][2]))
                 current = [(e[i, k], v[i, k], d[i]) for i in range(len(bolds))]
+                # Pool runs within each visit to measure across-visit repeatability.
                 grouped = {
                     visit: tm.combine([current[i] for i, vst in enumerate(visits) if vst == visit])
                     for visit in sorted(set(visits))
@@ -65,6 +68,7 @@ def comparison(sub):
                             "z_r": np.corrcoef(x[3], y[3])[0, 1],
                         }
                     )
+                # Fraction of vertices where two same-visit runs disagree beyond their 95% interval (~5% expected).
                 for i, j in itertools.combinations(range(len(bolds)), 2):
                     if visits[i] != visits[j]:
                         continue

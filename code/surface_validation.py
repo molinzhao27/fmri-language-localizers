@@ -12,6 +12,7 @@ import validate as val
 import calibration
 
 
+# Compute spatial correlation and thresholded Dice overlap between every pair of visits.
 def compare(sub, task, name, visits, est):
     def data(ses):
         return np.concatenate(
@@ -40,6 +41,7 @@ def compare(sub, task, name, visits, est):
         )
 
 
+# Run surface shuffled-block calibration on sampled bilateral vertices and cross-visit overlap checks.
 def check(sub):
     out = val.OUT / f"sub-{sub}"
     out.mkdir(parents=True, exist_ok=True)
@@ -64,6 +66,7 @@ def check(sub):
                     samples.append(dict(f))
             if not all(np.array_equal(s["indices"], samples[0]["indices"]) for s in samples):
                 raise ValueError("Changed surface vertex sample")
+            # Keep only vertices valid across every run of the task.
             valid = np.logical_and.reduce([s["valid"] for s in samples])
             if valid.sum() < 50:
                 raise ValueError("Insufficient valid vertices")

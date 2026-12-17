@@ -12,6 +12,7 @@ import stat as stat_mod
 import nibabel as nib
 
 
+# Accept either the derivatives folder itself or a study root containing derivatives/.
 def resolve_derivatives(root):
     root = Path(root).expanduser().resolve()
     if (root / "fmriprep").is_dir() or (root / "firstlevel").is_dir():
@@ -19,6 +20,7 @@ def resolve_derivatives(root):
     return root / "derivatives" if (root / "derivatives").is_dir() else root
 
 
+# Extract ses-<id> from filename or parent folder and error if they disagree.
 def extract_session(path):
     match = re.search(r"_(ses-[A-Za-z0-9]+)_", path.name)
     parent = path.parent.parent.name
@@ -28,6 +30,7 @@ def extract_session(path):
     return match[1] if match else folder
 
 
+# Find native-space (no _space- tag) fMRIPrep anatomical files across anat/ and ses-*/anat/.
 def _anatomy_files(deriv, subject, suffix, session=None):
     sub = f"sub-{subject}"
     root = deriv / "fmriprep" / sub
@@ -41,12 +44,14 @@ def _anatomy_files(deriv, subject, suffix, session=None):
     ]
 
 
+# Locate native preprocessed T1w volumes for a subject.
 def find_t1_files(deriv, subject, session=None):
     pattern = re.compile(rf"sub-{re.escape(subject)}(?:_ses-[A-Za-z0-9]+)?_desc-preproc_T1w\.nii\.gz")
     return [p for p in _anatomy_files(deriv, subject, "desc-preproc_T1w.nii.gz", session)
             if pattern.fullmatch(p.name)]
 
 
+# Find one native GIFTI surface or shape file for a hemisphere, rejecting ambiguous sessions.
 def find_surface_file(deriv, subject, hemi, kind, anat_session=None):
     suffix = {"sulc": "sulc.shape.gii", "cortex": "desc-cortex_mask.label.gii"}.get(kind, f"{kind}.surf.gii")
     matches = [p for p in _anatomy_files(deriv, subject, suffix, anat_session)
@@ -56,6 +61,7 @@ def find_surface_file(deriv, subject, hemi, kind, anat_session=None):
     return matches[0] if matches else None
 
 
+# Discover resting-state seed FC maps that have both L and R fsnative GIFTIs.
 def find_rest_seeds(deriv, subject):
     sub = f"sub-{subject}"
     root = deriv / "rest" / sub
@@ -69,11 +75,13 @@ def find_rest_seeds(deriv, subject):
     return seeds
 
 
+# Exclude per-run and run-t maps so only pooled contrast maps are selected.
 def _pooled(contrast):
     return (re.fullmatch(r"[A-Za-z0-9_-]+", contrast)
             and not re.search(r"_run-(?:t|\d+)$", contrast))
 
 
+# Find per-run z-stat volumes matching a pooled contrast file.
 def run_files(path):
     prefix = path.name.removesuffix("_stat-z.nii.gz")
     pattern = re.compile(re.escape(prefix) + r"(?:_ses-[A-Za-z0-9]+)?_run-\d+_stat-z\.nii\.gz")
@@ -186,6 +194,7 @@ def freesurfer_roots(deriv):
             deriv.parent / "sourcedata/freesurfer", deriv / "freesurfer", deriv.parent / "freesurfer")
 
 
+# Search candidate FreeSurfer roots for a subject file, disambiguating sessions by vertex count.
 def find_freesurfer_file(deriv, subject, rel_subpath, anat_session=None, n_verts=None):
     sub = "sub-" + subject
     for root in freesurfer_roots(deriv):

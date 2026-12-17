@@ -1,7 +1,9 @@
+// 3D SceneKit markers for selections, TMS targets, curved grids, coil trajectories, and landmarks.
 import AppKit
 import SceneKit
 import simd
 
+// Manages root nodes and incremental updates for all 3D overlays.
 @MainActor
 final class SceneMarkers {
     let viewer = SCNNode()
@@ -81,6 +83,7 @@ final class SceneMarkers {
     }
 }
 
+// Flat unlit materials and shared unit spheres reused across markers.
 private enum MarkerColor: CaseIterable {
     case selected, target, amber, green, insideROI, outsideROI, unknown, line, normal, field
 
@@ -182,6 +185,7 @@ private final class MarkerNode {
         for (index, node) in nodes.enumerated() { node.isHidden = index >= count }
     }
 
+    // Orient and stretch a unit Y-cylinder between two local points.
     private func segment(_ node: SCNNode, from start: SIMD3<Float>, to end: SIMD3<Float>, radius: Float) {
         let delta = end - start
         let length = simd_length(delta)
@@ -302,6 +306,7 @@ private final class TrajectoryNode {
         for node in [stem, contact, handle, wings, forward, tip] { root.addChildNode(node) }
     }
 
+    // Align the coil indicator to the engine's local frame and connect it to the cortex pin.
     func update(pick: PickResponse, axes: [[Double]], surface: SurfaceMode, anchor: SIMD3<Float>) {
         let normal = axes[2].vectorF
         root.simdOrientation = simd_quatf(simd_float3x3(columns: (axes[0].vectorF, axes[1].vectorF, normal)))

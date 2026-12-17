@@ -46,6 +46,7 @@ def anat(sub, suffix):
     return next((h for h in hits if "_space-" not in h.name or "space-" in suffix), None)
 
 
+# Sample a volume z-map at 6 cortical depths between the subject's white and pial surfaces.
 def sample(sub, zmap, hemi):
     from nilearn import surface
 
@@ -78,6 +79,7 @@ def missing(ax):
     ax.text(0.5, 0.5, "not acquired", transform=ax.transAxes, ha="center", va="center", color="#999999", fontsize=10)
 
 
+# Draw a horizontal cold_hot colorbar with ticks at +/-Z_THRESHOLD and +/-VMAX.
 def colorbar(fig, rect):
     ax = fig.add_axes(rect)
     sm = plt.cm.ScalarMappable(cmap="cold_hot", norm=plt.Normalize(-VMAX, VMAX))
@@ -86,6 +88,7 @@ def colorbar(fig, rect):
     cb.set_label(f"z (shown where |z| > {fl.Z_THRESHOLD}, uncorrected)", fontsize=9)
 
 
+# Render inflated-surface lateral views for each contrast and save per-contrast and overview PNGs.
 def main():
     warnings.filterwarnings("ignore")
     subjects = [s.removeprefix("sub-") for s in sys.argv[1:]] or sorted(

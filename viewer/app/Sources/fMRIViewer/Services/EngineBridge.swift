@@ -1,3 +1,5 @@
+// Typed IPC bridge to the Python engine over a persistent JSON-lines worker with CLI fallback.
+
 import Foundation
 
 // Encode the daemon and CLI forms from the same arguments. In particular an
@@ -41,6 +43,7 @@ enum EngineArgument: Encodable, Sendable {
 
 typealias EngineArguments = [String: EngineArgument]
 
+// One engine command, serializable either as a JSON line for the daemon or CLI flags for one-shot runs.
 struct EngineRequest: Encodable, Sendable {
     let id: Int
     let cmd: String
@@ -87,6 +90,7 @@ actor EngineWorker {
 
     init(installation: EngineInstallation? = nil) { self.installation = installation }
 
+    // Priority FIFO lock: picks and inspections jump ahead of queued slice and landmark jobs.
     private func acquire(id: Int, cmd: String) async throws {
         guard occupied else { occupied = true; return }
         let priority = ["pick", "inspect"].contains(cmd) ? 2 : (["slices", "landmarks", "check_landmarks"].contains(cmd) ? 0 : 1)
@@ -119,6 +123,7 @@ actor EngineWorker {
         for item in waiting { item.continuation.resume(throwing: CancellationError()) }
     }
 
+    // Sends one request line and verifies the reply header ID matches before checking ok/error.
     private func exchange(_ command: EngineRequest, with child: EngineProcess) async throws -> Data {
         let data = try await child.transact(command.line(), timeout: command.cmd == "ping" ? 12 : 180)
         guard let header = try? JSONDecoder().decode(ReplyHeader.self, from: data), header.id == command.id else {
@@ -132,6 +137,7 @@ actor EngineWorker {
         return data
     }
 
+    // Runs a command on the warm daemon (spawning and pinging if needed), falling back to one-shot CLI on transport error.
     func run<T: Decodable & Sendable>(_ type: T.Type, _ cmd: String, _ args: EngineArguments = [:]) async throws -> T {
         try Task.checkCancellation()
         nextTicket += 1
@@ -172,6 +178,7 @@ actor EngineWorker {
         return try await Self.oneShot(type, installation: installation, request: request)
     }
 
+    // Runs a single command in a fresh Python process when the daemon is unavailable or bypassed.
     static func oneShot<T: Decodable & Sendable>(_ type: T.Type, installation: EngineInstallation,
                                                  request: EngineRequest) async throws -> T {
         try Task.checkCancellation()
@@ -209,6 +216,7 @@ extension StudyContext {
     }
 }
 
+// High-level async API for every engine command, validating responses against the requested study.
 struct EngineBridge: Sendable {
     let worker: EngineWorker
     private let installation: EngineInstallation?

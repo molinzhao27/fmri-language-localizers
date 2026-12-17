@@ -29,10 +29,12 @@ IQMS = [("fd_mean", "mean FD (mm)", "{:.2f}"), ("fd_perc", "% vols FD>0.2", "{:.
         ("cnr", "CNR (anat)", "{:.2f}"), ("cjv", "CJV (anat)", "{:.2f}"), ("snr_total", "SNR (anat)", "{:.1f}")]
 
 
+# Return an HTML-escaped path relative to derivatives/reports/.
 def rel(path):
     return html.escape(os.path.relpath(path, DERIV / "reports"))
 
 
+# Render a list of row dicts as an escaped HTML table.
 def table(rows, columns):
     head = "".join(f"<th>{html.escape(c)}</th>" for c in columns)
     body = "".join("<tr>" + "".join(f"<td>{html.escape(str(r.get(c, '')))}</td>" for c in columns) + "</tr>"
@@ -150,16 +152,16 @@ def rest_section(sub, rest_dir=None):
             rrows = list(csv.DictReader(f, delimiter="\t"))
         parts.append("<h2>Resting-state functional connectivity (hcprest)</h2><p>Task-free seed-based functional "
                      "connectivity computed on this participant's own cortical surface (5 mm surface smoothing, "
-                     "24 motion params, 10 combined-mask aCompCor, cortical global signal, 0.01–0.10 Hz bandpass, "
+                     "up to 24 motion terms and 10 combined-mask aCompCor components, cortical global signal, 0.01–0.10 Hz bandpass, "
                      "FD &gt; 0.5 mm frame censoring, Fisher-z averaging). "
-                     "<code>split_half_r</code> is the whole-cortex spatial correlation between runs 1 and 2 "
+                     "<code>split_half_r</code> is the whole-cortex spatial correlation between the first two usable runs "
                      "excluding the seed. Also in the <a href='viewer.html#{sub}'>3D viewer</a> (under "
                      "<i>Resting-state FC (hcprest)</i>).</p>".format(sub=sub))
         if modern:
-            parts.append("<p>Joint cosine bandpass and nuisance projection. FD above 0.5 mm or standardized DVARS above 1.5 censors that frame and one adjacent "
+            parts.append("<p>Joint cosine bandpass and nuisance projection. FD above 0.5 mm or standardized DVARS above 1.5 censors that frame and normally one adjacent "
                          "frame on either side. Seed vertices and a 5 mm mesh margin are excluded from spatial "
                          "comparisons. Hatching uses resting signal in each hemisphere and flags weak signal in "
-                         "either run. Same-visit agreement does not test between-day stability.</p>")
+                         "any run. Same-visit agreement does not test between-day stability.</p>")
             with (rest_dir/f"sub-{sub}_gsr_sensitivity.tsv").open() as f:
                 parts.append("<details><summary>Global signal regression and DVARS sensitivity</summary>" +
                              table(list(csv.DictReader(f,delimiter="\t")), ["run","seed","map_r_with_vs_without_gsr","map_r_with_vs_without_dvars"]) +
@@ -179,8 +181,16 @@ def rest_section(sub, rest_dir=None):
         rest_runs_tsv = rest_dir / f"sub-{sub}_rest_runs.tsv"
         if rest_runs_tsv.exists():
             with rest_runs_tsv.open() as f:
-                parts.append(table(list(csv.DictReader(f, delimiter="\t")),
-                                   ["run"] + (["pe","residual_dim","startup","std_dvars_thr","additional_frames_dvars"] if modern else []) + ["tr_s", "n_trs", "duration_min", "good_trs", "censored_trs", "fd_mean_mm", "fd_thr_mm"]))
+                reader = csv.DictReader(f, delimiter="\t")
+                columns = ["run", "status", "residual_dim", "note", "censor_mode", "motion_terms",
+                           "acompcor_terms", "pe", "startup", "std_dvars_thr", "additional_frames_dvars",
+                           "tr_s", "n_trs", "duration_min", "good_trs", "censored_trs", "fd_mean_mm", "fd_thr_mm"]
+                fields = reader.fieldnames or []
+                if "censor_mode" in fields:
+                    parts.append("<p>Fisher-z averages weight each usable run by its residual dimensions. "
+                                 "Fewer than 40 indicate low degrees of freedom. Startup frames remain "
+                                 "censored in all modes. Skipped runs contribute no data.</p>")
+                parts.append(table(reader, [c for c in columns if c in fields]))
         parts.append("<p>Task matches and spatial correlations below use the original AR(1) surface maps.</p>" + table(rrows, ["seed", "title", "runs", "total_min", "split_half_r",
                                                "contra_homolog_mean_r", "contra_homolog_peak_r",
                                                "pct_cortex_r>0.25", "top_task_match"]))
@@ -203,6 +213,7 @@ def rest_section(sub, rest_dir=None):
     return parts
 
 
+# Assemble the participant HTML report linking QC, validation, task maps, rest FC, and myelin.
 def main(sub):
     out = DERIV / "reports" / f"sub-{sub}.html"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -263,8 +274,14 @@ def main(sub):
             parts.insert(1,"<p class='warning'><b>Research maps only.</b> Quality checks flagged this analysis. "
                          "The z &gt; 3.1 display threshold is uncorrected. Colored areas cannot establish "
                          "word decoding, functional borders or a safe implant location.</p>")
+        failures = [r for r in rows if r["result"].startswith("FAIL") and r["result"] != "FAIL (known cause)"]
+        if failures:
+            items = "".join(f"<li><b>{html.escape(r['check'])}</b> {html.escape(r['detail'])}</li>"
+                            for r in failures)
+            parts.insert(1, "<div class='warning fail'><strong>FAIL — Review before interpreting maps</strong>"
+                            f"<ul>{items}</ul></div>")
         parts.append("<h2>AR model diagnostics and controls</h2><p>Check positive controls and recorded response hand by visit. "
-                     "Each synthetic design adds a shuffled block contrast to the real model. A WARN means "
+                     "Each synthetic design adds a shuffled block contrast to the real model. A null-test WARN means "
                      "that the mean fraction above threshold exceeds twice the expected fraction. These are "
                      "calibration diagnostics. They do not provide corrected significance for individual locations. "
                      "Timing scores are exploratory and depend on the hemodynamic response.</p>"
@@ -383,6 +400,7 @@ def main(sub):
                      f"<a href='{rel(myelin_png)}'><img src='{rel(myelin_png)}' style='max-width:800px'></a>")
 
     style = (".warning{border-left:4px solid #b27325;background:#fff6e8;padding:12px}body{font-family:sans-serif;margin:2em;max-width:1600px} img{width:100%;margin:4px 0} "
+             ".warning.fail{border-color:#b91c1c;background:#fee2e2;color:#881717}"
              "table{border-collapse:collapse;font-size:13px} td,th{border:1px solid #ccc;padding:3px 6px} "
              ".pair{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px} "
              ".restgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}")

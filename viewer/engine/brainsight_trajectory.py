@@ -4,6 +4,7 @@ import numpy as np
 from scipy import ndimage as ndi
 
 
+# Normalize a 3D vector, rejecting zero or non-finite normals.
 def _unit(v):
     v = np.asarray(v, dtype=float)
     length = np.linalg.norm(v)
@@ -19,6 +20,7 @@ def transport_frame(base_axes, new_z):
     v = np.cross(z, n)
     s = np.linalg.norm(v)
     if s > 1e-12:
+        # Rodrigues rotation moves X by the minimal rotation mapping old Z to new Z.
         axis = v / s
         c = np.clip(z @ n, -1., 1.)
         x = c * x + s * np.cross(axis, x) + (1 - c) * (axis @ x) * axis
@@ -52,6 +54,7 @@ def brain_normal(mask, point):
     offsets = [np.arange(a, b) - c for a, b, c in zip(start, stop, p)]
     weights = [np.exp(-x**2 / (2 * 9**2)) for x in offsets]
 
+    # First Gaussian moment points inward toward brain mass; negate for outward normal.
     def moment(dim):
         v = [x * w if axis == dim else w for axis, (x, w) in enumerate(zip(offsets, weights))]
         return np.einsum("i,j,k,ijk->", *v, block, optimize=True)
@@ -119,6 +122,7 @@ def _contact(study, point, n0):
     d = d_all[eligible]
     ray_align = u[eligible] @ n0
     surf_align = alignment[eligible] / np.maximum(d, 1e-6)
+    # Rank candidate skin vertices by ray alignment with n0, normal alignment, and closeness.
     score = .75 * ray_align + .15 * surf_align + .10 * (1. - d / scale)
     best = np.flatnonzero(eligible)[score.argmax()]
     contact = vertices[best].astype(float)
@@ -158,6 +162,7 @@ def optimize_trajectory(study, p_target, coil_angle=0., base_axes=None, *, norma
         contact, skin_normal = hit
         delta = contact - p
         depth = float(np.linalg.norm(delta))
+        # Blend target-to-scalp ray and smoothed scalp normal, weighting the ray more for deeper targets.
         w = .0025 * depth**2 / (1. + .0025 * depth**2)
         z = _unit(w * delta / depth + (1. - w) * skin_normal)
         scalp, method = contact.tolist(), "scalp_normal"
@@ -187,12 +192,14 @@ class CorticalEnvelope:
         self.origin = study.ref.affine[:3, 3] + [s.start - pad for s in region]
         self.upper = np.array(field.shape) - 1
 
+    # Trilinear signed distance inside the grid, extended linearly outside the bounding box.
     def distance(self, ras):
         xyz = np.atleast_2d(ras) - self.origin
         clipped = np.clip(xyz, 0., self.upper)
         values = ndi.map_coordinates(self.field, clipped.T, order=1, output=float, mode="nearest")
         return values + np.linalg.norm(xyz - clipped, axis=1)
 
+    # Central-difference gradient of the signed distance field over a +/-2 mm step.
     def normals(self, ras):
         delta = np.eye(3) * 2.
         points = np.asarray(ras)[:, None, :] + np.concatenate([delta, -delta])

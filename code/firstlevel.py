@@ -158,6 +158,7 @@ PLANNING_ROIS = {
 }
 PRECENTRAL = 24  # its ventral half (below the gyrus's median height) holds the face/larynx motor areas
 
+# 6 motion parameters, their first derivatives, and top 5 aCompCor components
 CONFOUNDS = [f"{p}{a}" for p in ("trans_", "rot_") for a in "xyz"]
 CONFOUNDS += [c + "_derivative1" for c in CONFOUNDS]
 CONFOUNDS += [f"a_comp_cor_{i:02d}" for i in range(5)]
@@ -227,6 +228,7 @@ def acompcor_columns(tsv, conf, n=5):
     return [f"a_comp_cor_{i:02d}" for i in range(n) if f"a_comp_cor_{i:02d}" in conf]
 
 
+# Build nuisance regressors: motion, aCompCor, non-steady-state, and FD spike sticks
 def confounds_for(tsv):
     tsv = Path(tsv)
     conf = pd.read_csv(tsv, sep="\t")
@@ -284,6 +286,7 @@ def contrast_conditions(spec):
     return {c for c in spec["conditions"] if any(re.search(rf"\b{c}\b", e) for e in all_contrasts(spec).values())}
 
 
+# Load onset-shifted events and attach exact button-press times from raw sourcedata
 def events_for(bold):
     name = bold.name.split("_space-")[0] + "_events.tsv"
     rel = bold.parent.relative_to(FMRIPREP)
@@ -321,6 +324,7 @@ def se_inflation(dm, expr):
     return round(se(list(dm.columns)) / se(no_drift), 2)
 
 
+# Dry-run design matrix rank and high-pass variance inflation from rawdata alone
 def check_design(subjects):
     from nilearn.glm.first_level import make_first_level_design_matrix
 
@@ -432,6 +436,7 @@ def sagittal_figure(zmap_img, t1w, precentral_img, cuts, path, title):
     plt.close(fig)
 
 
+# Fit smoothed and unsmoothed T1w-space GLMs for every task a subject completed
 def fit_subject(sub):
     from nilearn.glm.first_level import FirstLevelModel
     from nilearn.image import resample_to_img
@@ -468,6 +473,7 @@ def fit_subject(sub):
         trs = {round(t, 3) for t, _ in timings}
         if len(trs) > 1:
             raise ValueError(f"sub-{sub} {task}: runs differ in TR {sorted(trs)}; fit them as separate tasks")
+        # Intersect brain masks across runs on the first run's grid
         masks_raw = [nib.load(str(b).replace("desc-preproc_bold", "desc-brain_mask")) for b in bolds]
         ref_mask = masks_raw[0]
         masks_aligned = [m if m.shape == ref_mask.shape and np.allclose(m.affine, ref_mask.affine, atol=1e-3)
@@ -490,6 +496,7 @@ def fit_subject(sub):
                            spikes=n, start_time_s=round(np.prod(timing(bold)),4),
                            aCompCor=",".join(c for c in conf if c.startswith("a_comp_cor"))))
 
+        # Build explicit per-run design matrices when runs have different slice-timing references
         t_r, slice_ref = timings[0]
         mixed_slice_ref = (max(sr for _, sr in timings) - min(sr for _, sr in timings)) > 0.01
 
@@ -543,6 +550,7 @@ def fit_subject(sub):
                    "highpass_se_inflation": max(se_inflation(dm, expr) for dm in glm.design_matrices_)}
             if masks is not None:
                 row.update(laterality(zdata, masks, brain))
+            # Save per-run effect sizes and variances for downstream GLS and visit checks
             for label, m in zip(run_labels(bolds), per_run or [glm]):
                 for kind in ("effect_size", "effect_variance"):
                     m.compute_contrast(expr, output_type=kind).to_filename(

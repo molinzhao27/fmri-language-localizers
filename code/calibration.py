@@ -8,6 +8,7 @@ import firstlevel as fl
 import validate as val
 
 
+# Task contrast pairs (positive, negative or None for vs baseline) used for shuffled-block tests.
 SPECS = {
     "readinglocalizer": ("sentence", "nonword"),
     "auditorylocalizer": ("intact", "degraded"),
@@ -20,6 +21,7 @@ SPECS = {
 }
 
 
+# Fit draw -1 (real contrast) and N_PERMUTATIONS shuffled-block contrasts on sampled series.
 def diagnostic(task, runs, series, noise, domain="volume"):
     spec = fl.TASKS[task]
     pos, neg = SPECS[task]
@@ -36,6 +38,7 @@ def diagnostic(task, runs, series, noise, domain="volume"):
     for j in range(-1, val.N_PERMUTATIONS):
         total = None
         for run, y in zip(runs, series):
+            # Draw -1 fits the real task contrast; draws 0..N-1 fit shuffled-block null contrasts.
             if j < 0:
                 ev = fl.task_events(run.bold, spec["conditions"], model_presses=mp)
                 expr = pos if neg is None else f"{pos} - {neg}"

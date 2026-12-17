@@ -48,10 +48,7 @@ SENSORIMOTOR = [22, 24]          # postcentral, precentral (dorsal half = hand a
 HESCHL = [34]                    # transverse temporal
 CEREBELLUM = {"L": 8, "R": 47}   # aseg cerebellar cortex
 # Session problems that explain a failed check: {subject: {check: reason}}.
-KNOWN_ISSUES = {
-    "NNC003": {"positive: sound": "earbuds not inserted properly (operator's recollection): the sound "
-                                  "response is weak on both sides and stronger on the left"},
-}
+KNOWN_ISSUES = {}
 
 
 
@@ -62,6 +59,7 @@ def smoothed_image(path):
     return smooth_img(path, fl.SMOOTHING_FWHM)
 
 
+# Bundles a preprocessed BOLD run with its timing, confounds, and raw/shifted events.
 class Run:
     def __init__(self, bold):
         self.bold = bold
@@ -93,6 +91,7 @@ class Run:
         return fl.instruction_screens(ev) if "instruction" in self.spec["conditions"] else ev
 
 
+# Intersect brain masks across runs on the first run's voxel grid.
 def joint_mask(runs):
     import nibabel as nib
     from nilearn.image import resample_to_img
@@ -106,6 +105,7 @@ def joint_mask(runs):
     return intersect_masks(aligned, threshold=1)
 
 
+# Fit a multi-run volume GLM; build custom design matrices if slice timing differs across runs.
 def fit(runs, events, noise_model=fl.NOISE_MODEL, hrf_model=fl.HRF_MODEL):
     from nilearn.glm.first_level import FirstLevelModel
     from nilearn.glm.first_level import make_first_level_design_matrix
@@ -131,6 +131,7 @@ def roi(dseg, labels):
     return np.isin(dseg, labels)
 
 
+# Select the dorsal (superior) half of each labeled gyrus as a proxy for hand sensorimotor cortex.
 def dorsal(dseg, affine, labels):
     height = fl.apply_affine(affine, np.indices(dseg.shape).reshape(3, -1).T)[:, 2].reshape(dseg.shape)
     out = np.zeros(dseg.shape, bool)
@@ -151,31 +152,46 @@ def session_of(bold):
     return m.group(1) if m else None
 
 
-def expected_hand(sub, ses=None):
-    """Recorded response_hand ('left' or 'right') from sub-<sub_sessions.tsv> (if ses given)
-    or rawdata/participants.tsv, or None if absent/n/a."""
+def hand_record(sub, ses=None):
+    """Return the recorded hand and its source. An explicit unknown visit overrides the default."""
+    raw = fl.ROOT / "rawdata"
+    sources = []
     if ses is not None:
-        stsv = fl.ROOT / "rawdata" / f"sub-{sub}" / f"sub-{sub}_sessions.tsv"
-        if stsv.exists():
-            sdf = pd.read_csv(stsv, sep="\t")
-            if "session_id" in sdf and "response_hand" in sdf:
-                hit = sdf.loc[sdf["session_id"].astype(str) == ses, "response_hand"]
-                if not hit.empty:
-                    val = str(hit.iloc[0]).strip().lower()
-                    return val if val in ("left", "right") else None
-    tsv = fl.ROOT / "rawdata" / "participants.tsv"
-    if not tsv.exists():
-        return None
-    df = pd.read_csv(tsv, sep="\t")
-    if "response_hand" not in df or "participant_id" not in df:
-        return None
-    hit = df.loc[df["participant_id"].astype(str) == f"sub-{sub}", "response_hand"]
-    if hit.empty:
-        return None
-    val = str(hit.iloc[0]).strip().lower()
-    return val if val in ("left", "right") else None
+        sources.append((raw / f"sub-{sub}" / f"sub-{sub}_sessions.tsv", "session_id", ses, "sessions.tsv"))
+    sources.append((raw / "participants.tsv", "participant_id", f"sub-{sub}", "participants.tsv"))
+    for path, key, value, source in sources:
+        if not path.exists():
+            continue
+        df = pd.read_csv(path, sep="\t")
+        if key in df and "response_hand" in df:
+            hit = df.loc[df[key].astype(str) == value, "response_hand"]
+            if not hit.empty:
+                hand = str(hit.iloc[0]).strip().lower()
+                return (hand, source) if hand in ("left", "right") else (None, None)
+    return None, None
 
 
+def expected_hand(sub, ses=None):
+    return hand_record(sub, ses)[0]
+
+
+# Infer response hand from contralateral sensorimotor voxels and compare against recorded hand.
+def hand_check(left, right, recorded, source):
+    stronger, weaker = max(left, right), min(left, right)
+    if stronger < 20 or stronger - weaker < 20 or stronger < 1.5 * weaker:
+        if recorded is None:
+            return "WARN", "response hand indeterminate"
+        return "FAIL", f"response hand indeterminate (expected {recorded} from {source})"
+    inferred = "right" if left > right else "left"
+    note = f"inferred {inferred} hand"
+    if recorded is None:
+        return "PASS", note
+    if inferred != recorded:
+        return "FAIL", f"{note}; MISMATCH with {source} (expected {recorded})"
+    return "PASS", f"{note}; matches {source} ({recorded})"
+
+
+# Combine language blocks with button-press events for the motor positive control.
 def press_events(run):
     ev = fl.blocks(run.events, {"language": ["language_match", "language_mismatch"]})
     return pd.concat([ev, fl.press_events(run.events)], ignore_index=True)
@@ -227,6 +243,7 @@ def shuffled(run, conditions, keep, contrast_pair, rng, nuisance=None, model_pre
     return pd.concat(parts, ignore_index=True)
 
 
+# Run positive controls, shuffled-block null diagnostics, and onset timing checks for one subject.
 def validate(sub):
     from nilearn import plotting
     from nilearn.image import resample_to_img
@@ -300,16 +317,11 @@ def validate(sub):
             cereb = {h: count(zd, dseg == label) for h, label in CEREBELLUM.items()}
             side = "L" if hand["L"][0] > hand["R"][0] else "R"
             other = "R" if side == "L" else "L"
-            inferred = "right" if side == "L" else "left"
-            recorded = expected_hand(sub, ses)
+            result, note = hand_check(hand["L"][0], hand["R"][0], *hand_record(sub, ses))
             crossed = cereb[other][0] > cereb[side][0]
-            hand_ok = hand[side][0] >= 20 and hand[side][0] > hand[other][0] and (recorded is None or inferred == recorded)
-            src_name = "sessions.tsv" if (ses and (fl.ROOT / "rawdata" / f"sub-{sub}" / f"sub-{sub}_sessions.tsv").exists()) else "participants.tsv"
-            note = "" if recorded is None else (f"; matches {src_name} ({recorded})" if inferred == recorded
-                                                else f"; MISMATCH with {src_name} (expected {recorded})")
-            rows.append({"check": check_name, "result": "PASS" if hand_ok else "FAIL",
+            rows.append({"check": check_name, "result": result,
                          "detail": f"hand area z>3.1 voxels L={hand['L'][0]} R={hand['R'][0]} (peak {hand[side][1]}); "
-                                   f"inferred {inferred} hand{note}; "
+                                   f"{note}; "
                                    f"cerebellum (info) L={cereb['L'][0]} R={cereb['R'][0]} "
                                    f"({'crossed' if crossed else 'not crossed'})"})
     # Conditions keep their own regressors, so their difference stays out of the residuals.

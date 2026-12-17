@@ -35,6 +35,7 @@ def match(expected, observed):
     return errors
 
 
+# Compare rendered marker dots and opening crosshair in one screenshot panel against the phantom volume.
 def measure(view, bounds, body, section, expected_count):
     # Fit the view from the body alone. Filling the interior removes dependence
     # on marker colours, labels and crosshairs. Both display axes are reversed.
@@ -134,6 +135,7 @@ def check_transfer(folder):
             "Bundle helper differs from the local version")
     with tempfile.TemporaryDirectory(prefix="Moved project ") as temp:
         moved = Path(temp).resolve()
+        # Unpack the transfer ZIP into a fresh path, run Relink.command, and verify LOCAL-DRAFT.bsproj.
         with zipfile.ZipFile(archive) as z:
             require(sorted(z.namelist()) == sorted(folder.name + "/" + k for k in files),
                     "Unexpected transfer archive contents")

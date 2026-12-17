@@ -1,3 +1,5 @@
+// Linear BVH (Morton-sorted triangle hierarchy) for fast double-precision ray picking.
+
 import Foundation
 import simd
 
@@ -34,6 +36,7 @@ struct MeshBVH: Sendable {
             high = simd_max(high, point)
         }
 
+        // Slab test returning the ray entry distance t, or .infinity on a miss.
         @inline(__always)
         func entry(origin: SIMD3<Double>, inverse: SIMD3<Double>, minimum: Double, limit: Double) -> Double {
             guard low.x <= high.x else { return .infinity }
@@ -99,6 +102,7 @@ struct MeshBVH: Sendable {
         let face: UInt32
     }
 
+    // Computes 30-bit Morton codes for face centroids, radix-sorts them, and builds the bottom-up tree.
     private static func build(verts: UnsafeRawBufferPointer, faces: UnsafeRawBufferPointer,
                               count: Int, base: Int, bounds: Bounds) throws -> ([UInt32], [Bounds]) {
         let scale = 1023 / simd_max(bounds.high - bounds.low, SIMD3(repeating: 1e-12))
@@ -155,6 +159,7 @@ struct MeshBVH: Sendable {
         return (order, nodes)
     }
 
+    // Clamps t to [minimum, limit] and guards zero ray components before walking the tree.
     func intersect(_ ray: SurfaceRay, until limit: Double = .infinity) -> MeshIntersection? {
         let maxT = min(ray.maximum, limit)
         guard maxT > ray.minimum else { return nil }
@@ -170,6 +175,7 @@ struct MeshBVH: Sendable {
         }
     }
 
+    // Iterative front-to-back BVH traversal with Möller–Trumbore ray-triangle tests.
     private func trace(_ ray: SurfaceRay, inv: SIMD3<Double>, near: Double, limit: Double,
                        verts: UnsafeRawBufferPointer, faces: UnsafeRawBufferPointer) -> MeshIntersection? {
         var best = limit
@@ -187,6 +193,7 @@ struct MeshBVH: Sendable {
                     let a = boxes[left].entry(origin: ray.origin, inverse: inv, minimum: ray.minimum, limit: best)
                     let b = boxes[left + 1].entry(origin: ray.origin, inverse: inv, minimum: ray.minimum, limit: best)
                     if a.isFinite && b.isFinite {
+                        // Push the farther child first so the nearer child is popped and tested first.
                         stack[top] = a < b ? (left + 1, b) : (left, a)
                         top += 1
                         stack[top] = a < b ? (left, a) : (left + 1, b)
@@ -226,6 +233,7 @@ struct MeshBVH: Sendable {
             }
         }
         guard face >= 0 else { return nil }
+        // Snap the hit point to the nearest corner vertex of the winning triangle.
         let point = ray.origin + best * ray.direction
         var vertex = 0, distance = Double.infinity
         for k in (3 * face)..<(3 * face + 3) {

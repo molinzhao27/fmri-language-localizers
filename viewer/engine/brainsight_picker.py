@@ -16,6 +16,7 @@ VIEWS = (
 )
 
 
+# Fit a slice into the canvas, centred on the crosshair when zoomed.
 def view_box(shape, point, view, width, height, zoom=1):
     _, x, y, *_ = view
     w, h = shape[x], shape[y]
@@ -25,6 +26,7 @@ def view_box(shape, point, view, width, height, zoom=1):
     return left, top, round(scale * w), round(scale * h)
 
 
+# Map a canvas click back to 3D voxel indices, flipping image y to volume coordinates.
 def from_pixel(shape, point, view, box, u, v):
     left, top, w, h = box
     if not (left <= u < left + w and top <= v < top + h):
@@ -36,6 +38,7 @@ def from_pixel(shape, point, view, box, u, v):
     return p
 
 
+# Draw one neurological-orientation MRI slice with thresholded overlay, parcel outline, and crosshair.
 def render(study, point, view, width, height, region=None, threshold=3.1, zoom=1):
     name, x, y, z, l, r, t, b = view
     bg = "#08101a"
@@ -77,6 +80,7 @@ def render(study, point, view, width, height, region=None, threshold=3.1, zoom=1
     return image, box
 
 
+# Save a three-plane QC strip for a single drafted target.
 def review_png(study, item, out):
     point = study.voxel(item["ras"])
     panel = Image.new("RGB", (1200, 472), "#08101a")
@@ -99,6 +103,7 @@ def review_png(study, item, out):
     panel.save(out)
 
 
+# Launch the Tk three-plane slice picker for interactive target and landmark drafting.
 def run(study, args, marks):
     import tkinter as tk
     from tkinter import messagebox, ttk

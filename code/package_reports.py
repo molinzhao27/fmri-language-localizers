@@ -22,6 +22,7 @@ LINK = re.compile(r"""(?:src|href)\s*=\s*["']([^"'#?]+)""", re.I)
 SKIP = (".nii", ".nii.gz", ".gii", ".mgz", ".h5")
 
 
+# Yield resolved local file paths from src/href attributes, ignoring external URI schemes.
 def links(page):
     text = page.read_text(errors="ignore")
     for target in LINK.findall(text):
@@ -30,6 +31,7 @@ def links(page):
         yield (page.parent / html.unescape(target)).resolve()
 
 
+# Crawl all report HTML pages and local assets, fail if any link is broken, then write the zip.
 def main():
     out = Path(sys.argv[1])
     reports = sorted((DERIV / "reports").glob("sub-*.html"))
@@ -57,7 +59,7 @@ def main():
              + "</ul><p><a href='derivatives/reports/viewer.html'>3D viewer</a>: every participant's maps on a "
                "model that turns and zooms (drag to turn, scroll to zoom), with a menu to switch participant.</p>"
                "<p><a href='derivatives/reports/guide.html'>How to read the reports</a>: every table, "
-               "figure and viewer control explained, using NNC003 as the example.</p><p>Each report page has the "
+               "figure and viewer control explained.</p><p>Each report page has the "
                "surface maps and the myelin map. Unzip first, then open in Chrome, Firefox or Safari.</p></body>")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         z.writestr("index.html", index)

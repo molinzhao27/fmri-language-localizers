@@ -28,6 +28,7 @@ SEED = 379421
 INJECTION = 0.5
 
 
+# Generate synthetic time series for a given autocorrelation or block-variability scenario.
 def simulate(r, scenario, rng, n):
     lag = np.abs(np.subtract.outer(np.arange(r.n), np.arange(r.n)))
     u = rng.standard_normal((r.n, n))
@@ -57,6 +58,7 @@ def simulate(r, scenario, rng, n):
     return y
 
 
+# Benchmark AR(1), block GLS, and run-t tail rates and signal recovery across scenarios.
 def run(sub, task, n=N_TEST):
     runs, _ = temporal.designs(sub, task)
     if not runs:

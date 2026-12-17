@@ -1,7 +1,10 @@
+// Locates the Python engine, manages child processes, and handles line-framed pipe IPC.
+
 import Darwin
 import Foundation
 import os
 
+// Resolves the bundled or checkout Python interpreter, engine script, and default data paths.
 struct EngineInstallation: Sendable {
     let python: URL
     let script: URL
@@ -78,6 +81,7 @@ struct TransportError: Error, Sendable {
     let detail: String
 }
 
+// Extracts the last useful error line from engine stderr/stdout for user-facing alerts.
 func engineMessage(stderr: Data, stdout: Data = Data(), fallback: String) -> String {
     let lines = [stderr, stdout].flatMap { String(decoding: $0, as: UTF8.self).split(whereSeparator: \.isNewline) }
         .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -95,6 +99,7 @@ private func blockingIO<T: Sendable>(_ work: @escaping @Sendable () throws -> T)
     }
 }
 
+// Wraps one Python subprocess with a background stderr ring buffer and blocking pipe I/O.
 final class EngineProcess: Sendable {
     private let process = Process()
     private let input = Pipe()
@@ -115,6 +120,7 @@ final class EngineProcess: Sendable {
         // delivering SIGPIPE to the macOS app.
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         try process.run()
+        // Drain stderr continuously into an 8 KB ring buffer so the child never blocks on a full pipe.
         errorsFinished.enter()
         DispatchQueue.global(qos: .utility).async { [stderrTail, errorsFinished] in
             defer { errorsFinished.leave() }
@@ -133,6 +139,7 @@ final class EngineProcess: Sendable {
         if process.isRunning { process.terminate() }
     }
 
+    // Runs a one-shot CLI command to completion and returns stdout bytes.
     func collect() async throws -> Data {
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -165,6 +172,7 @@ final class EngineProcess: Sendable {
                 var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
                 var buffer = Data()
                 var chunk = [UInt8](repeating: 0, count: 16384)
+                // Poll stdout with a deadline, skipping empty lines and the daemon's initial {"ready":true} banner.
                 while buffer.count < 32 * 1024 * 1024 {
                     let remaining = deadline - ProcessInfo.processInfo.systemUptime
                     guard remaining > 0 else { throw TransportError(detail: "Engine timed out.") }

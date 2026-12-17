@@ -30,6 +30,7 @@ def _compute_vertex_normals(verts: np.ndarray, faces: np.ndarray) -> tuple[np.nd
     lengths = np.linalg.norm(normals, axis=1, keepdims=True)
     lengths = np.where(lengths > 1e-12, lengths, 1.0)
     normals /= lengths
+    # Flip normals and triangle winding if they point toward the mesh centroid.
     center = v.mean(axis=0)
     if float(np.mean(np.sum((v - center) * normals, axis=1))) < 0.0:
         normals = -normals
@@ -54,6 +55,7 @@ def _compute_curvature_sulc(verts: np.ndarray, faces: np.ndarray, normals: np.nd
     dst = edges[:, 1]
     deg = np.bincount(src, minlength=n).astype(np.float64)
     deg = np.where(deg > 0, deg, 1.0)
+    # Four Laplacian smoothing passes approximate a local reference surface.
     smooth = verts.astype(np.float64).copy()
     for _ in range(4):
         acc = np.zeros_like(smooth)
@@ -67,6 +69,7 @@ def _compute_curvature_sulc(verts: np.ndarray, faces: np.ndarray, normals: np.nd
     return shading.astype(np.float32)
 
 
+# Load FreeSurfer/GIFTI sulcal depth for shading, falling back to mesh curvature.
 def _load_sulcal_shading(study, hemi, verts, faces, normals):
     path = src.find_surface_file(study.deriv, study.subject, hemi, "sulc", study.anat_session)
     fs_hemi = hemi.lower() + "h"
@@ -91,6 +94,7 @@ def _load_sulcal_shading(study, hemi, verts, faces, normals):
 TASK_WEAK, MEDIAL_WALL, REST_WEAK = 1, 2, 4
 
 
+# Build per-vertex bitmask for medial wall and low BOLD/rest signal (<40% coverage).
 def vertex_flags(study, h):
     mesh = hemisphere(study, h)
     if mesh.flags is not None:
@@ -117,6 +121,7 @@ def vertex_flags(study, h):
     return flags
 
 
+# Assign Desikan-Killiany parcel IDs from FreeSurfer .annot, or sample the volume atlas inward along normals.
 def _load_aparc_labels(
     study: Study,
     hemi: str,
@@ -148,6 +153,7 @@ def _load_aparc_labels(
     inv_aff = np.linalg.inv(study.ref.affine)
     shape = np.array(study.labels.shape, dtype=int)
     valid_min, valid_max = (1001, 1035) if hemi == "L" else (2001, 2035)
+    # Exclude corpus callosum (1004/2004) from cortical labels.
     cc_id = 1004 if hemi == "L" else 2004
 
     def _sample_pts(pts: np.ndarray) -> np.ndarray:
@@ -173,6 +179,7 @@ def _load_aparc_labels(
     return out, None
 
 
+# Read vertices, triangles, and any non-identity coordinate transform from a GIFTI surface.
 def _read_gifti_surface(path):
     gii = nib.load(str(path))
     coords = None
@@ -199,6 +206,7 @@ def _read_gifti_surface(path):
     return coords, faces, transform
 
 
+# Subdivide a unit icosahedron to build a spherical mesh for the fallback surface.
 def _icosphere(subdivisions: int = 4) -> tuple[np.ndarray, np.ndarray]:
     phi = (1.0 + np.sqrt(5.0)) / 2.0
     verts = np.array(
@@ -302,6 +310,7 @@ class Hemisphere:
         return self.sulc
 
 
+# Load and cache a hemisphere mesh, verifying its alignment with the ipsilateral cortical atlas.
 def hemisphere(study, h):
     require(h in ("L", "R"), "Use hemisphere L or R")
     if h in study.hemispheres:
@@ -357,6 +366,7 @@ def hemisphere(study, h):
                 return float(ndi.map_coordinates(near.view(np.uint8), vox.T, order=0).mean())
             alignment = fraction(mid)
             if transform is not None:
+                # Apply the GIFTI transform only if raw coordinates miss cortex and transformed ones align.
                 candidate = apply_affine(transform, mid)
                 score = fraction(candidate)
                 if score > alignment and alignment < 0.8:
@@ -387,6 +397,7 @@ def _read_shape_gii(path):
     return np.asarray(gii.darrays[0].data, dtype=np.float32).ravel()
 
 
+# Load bilateral surface metric GIFTIs and verify vertex counts (and [-1, 1] bounds for rest r).
 def _surface_overlay(study, key, pair, *, rest=False):
     study.hashes(pair)
     arrays = []
@@ -406,6 +417,7 @@ def _surface_overlay(study, key, pair, *, rest=False):
     return tuple(arrays)
 
 
+# Fetch surface overlay directly or trilinearly sample a volume map onto midthickness.
 def _make_overlay(study, key):
     if key.startswith("rest/"):
         seed = key.split("/", 1)[1]
@@ -490,6 +502,7 @@ def _sample_volume(mesh, image, data, mask):
     if mesh.white is None:
         points = mesh.mid[:, None, :]
     else:
+        # Sample 6 evenly spaced depths from pial to white matter and average valid hits.
         steps = np.linspace(0., 1., 6)[None, :, None]
         points = mesh.verts[:, None, :] + steps * (mesh.white - mesh.verts)[:, None, :]
     vox = apply_affine(np.linalg.inv(image.affine), points)
@@ -504,6 +517,7 @@ def _sample_volume(mesh, image, data, mask):
         return np.divide(np.where(keep, values, 0.).sum(axis=1), n,
                          out=np.full(len(n), np.nan), where=n > 0)
 
+    # Normalize by mask coverage and drop vertices with less than 50% in-mask support.
     coverage = sample(mask.astype(np.float32))
     raw = sample(data)
     values = np.divide(raw, coverage, out=np.full(len(raw), np.nan, np.float32), where=coverage >= .5)
@@ -517,6 +531,7 @@ def _volume_overlay(study, key, version, path):
     return tuple(_sample_volume(hemisphere(study, h), image, data, mask) for h in "LR")
 
 
+# Pick the requested map version or the highest-priority model available for this key.
 def viewer_version(study, key, version=None):
     if key == "myelin" or key.startswith("rest/"):
         require(version is None, "--version only applies to task maps")
@@ -554,6 +569,7 @@ def seed_mask_path(study):
     return study.deriv / "rest" / sub / f"{sub}_seed_masks.npz"
 
 
+# Check whether a cortical vertex lies inside the resting-state seed mask.
 def seed_membership(study, seed, h, vertex):
     path = seed_mask_path(study)
     if not path.is_file():
@@ -631,6 +647,7 @@ def _same_bank(mesh, vertex, candidates):
     return np.array([v in found for v in nearest])
 
 
+# Snap a coordinate to the nearest eligible cortical voxel within max_dist_mm on the same sulcal bank.
 def snap_to_cortex(study, ras, max_dist_mm=3., h=None, mesh=None, vertex=None, parcel=None):
     p = study.voxel(ras)
     # Measure from voxel centre when snapping a slice/RAS coordinate without a vertex

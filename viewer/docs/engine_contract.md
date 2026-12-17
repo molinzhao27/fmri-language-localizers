@@ -4,9 +4,10 @@ Use `engine/brainsight_surface.py` for every Swift request. All positions are ab
 
 ## Transport
 
-Run from the project root with the environment created by `scripts/setup_venv.sh` (Python 3.12+, tested with 3.13). The worker accepts UTF-8 newline-delimited JSON on stdin. It processes requests in order, flushes one response per line and sends diagnostics to stderr. No startup message is emitted. A caller must drain stderr independently and discard stale replies by ID.
+Run from `viewer/` with the environment created by `scripts/setup_venv.sh` (Python 3.12+, tested with 3.13). The worker accepts UTF-8 newline-delimited JSON on stdin. It processes requests in order, flushes one response per line and sends diagnostics to stderr. No startup message is emitted. A caller must drain stderr independently and discard stale replies by ID.
 
 ```sh
+cd viewer
 .venv/bin/python -B engine/brainsight_surface.py serve
 ```
 
@@ -22,6 +23,7 @@ IDs are strings or integers. A malformed request without a usable ID returns `id
 One-shot calls use the same commands, result objects and defaults. stdout contains the bare result with no envelope. An error prints `Error: …` to stderr and exits 1. Use hyphens in option names, three separate numbers for `--ras` and presence of `--images-only` for true. The command name `check_landmarks` keeps its underscore.
 
 ```bash
+cd viewer
 study_dir="$(mktemp -d)"
 engine=(.venv/bin/python -B engine/brainsight_surface.py)
 "${engine[@]}" demo --out "$study_dir"
@@ -267,7 +269,7 @@ demo = {subject:"DEMO", derivatives_root:str, maps:[str], surfaces:{L:str,R:str}
         landmark_truth:{name:V}, canal_truth:{L:V,R:V}}
 ```
 
-Run these scripts from the project root using `.venv/bin/python`.
+Run these scripts from `viewer/` using `.venv/bin/python`.
 
 * `engine/brainsight_pack.py ID --derivatives PATH --out NEW.tmsdata [--anat-session ses-XX]` copies the selected inputs into a private directory outside Git. It follows file symlinks under their logical names, verifies hashes and publishes by rename. The result has `subject`, `out`, `manifest`, `file_count` and `total_bytes`. `MANIFEST.json` records the copied relative paths, byte counts, hashes and selected models.
 * `engine/brainsight_plan.py ID [--derivatives PATH] [--anat-session ses-XX] [--list] [--map KEY] [--region PARCEL …] [--threshold T] [--size N] [--spacing MM] [--reuse-landmarks PLAN] [--out DIR] [--images-only]` is the batch or Tk planner. Repeat `--region` to batch peaks and provide `--out`. Without regions it opens Tk. `--list` prints candidate keys and parcels. The default key is `production/sprod_gt_evsem`. The default root is `BRAINSIGHT_DERIVATIVES` or the sibling `fmri/derivatives`. `engine/Brainsight.command` launches this planner.
@@ -275,7 +277,10 @@ Run these scripts from the project root using `.venv/bin/python`.
 
 ## Verification
 
+Run from `viewer/`:
+
 ```sh
+cd viewer
 PYTHONPATH=engine .venv/bin/python -m unittest discover -s tests -v
 PYTHONPATH=engine .venv/bin/python tests/benchmark_worker.py --dense --samples 30
 ```

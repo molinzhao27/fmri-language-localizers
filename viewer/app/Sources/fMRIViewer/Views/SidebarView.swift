@@ -1,3 +1,4 @@
+// Left sidebar controls for subjects, overlays, hemispheres, TMS targets, and landmarks.
 import AppKit
 import SwiftUI
 
@@ -120,6 +121,7 @@ private struct Popup: NSViewRepresentable {
     }
 }
 
+// Task, condition, model/seed selectors, sliders, and colorbar.
 private struct OverlayControls: View {
     @Environment(AppState.self) private var state
     let catalog: OverlayCatalog
@@ -155,6 +157,7 @@ private struct OverlayControls: View {
     }
 }
 
+// Condition A > B pickers with a swap button for two-condition contrasts.
 private struct Conditions: View {
     @Environment(AppState.self) private var state
     let task: ViewerTask
@@ -212,6 +215,7 @@ private struct DisplaySlider: View {
     }
 }
 
+// Renders the 256-entry palette LUT as a crisp 1px-tall CGImage strip.
 private struct Colorbar: View {
     let settings: OverlaySettings
 
@@ -283,6 +287,7 @@ private struct HemisphereControls: View {
     }
 }
 
+// Shows RAS coordinates, atlas region, and statistics for the last clicked vertex.
 private struct ClickReadout: View {
     let reading: Inspection
 
@@ -294,6 +299,9 @@ private struct ClickReadout: View {
             if reading.medialWall {
                 Text("Medial wall").foregroundStyle(ViewerStyle.muted)
             } else {
+                if let count = reading.surfaceRuns, let total = reading.runs {
+                    Text("Surface runs with data \(count) / \(total)")
+                }
                 ForEach(reading.values, id: \.version) { row in
                     statistic(row.label, value: row.noData ? nil : row.value, prefix: row.label == "z" ? "" : "z = ")
                 }
@@ -344,6 +352,7 @@ private struct SurfaceControls: View {
     }
 }
 
+// List and inline editor for planned TMS targets and grids.
 private struct TargetList: View {
     @Environment(AppState.self) private var state
     var body: some View {
@@ -386,6 +395,7 @@ private struct TargetList: View {
     }
 }
 
+// Rename, resize, curve, rotate, or snap the selected target to its local peak.
 private struct TargetEditor: View {
     @Environment(AppState.self) private var state
     let target: TargetPlan
@@ -474,6 +484,7 @@ private struct GridSlider: View {
     }
 }
 
+// Collapsible list of the 4 fiducial landmarks with auto-detect and verification controls.
 private struct LandmarkList: View {
     @Environment(AppState.self) private var state
     @State private var expanded = true
@@ -550,6 +561,7 @@ private struct LandmarkRow: View {
     }
 }
 
+// Pinned bottom button to export the Brainsight project bundle.
 private struct ExportControls: View {
     @Environment(AppState.self) private var state
 

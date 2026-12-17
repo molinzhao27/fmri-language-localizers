@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: run_fmriprep.sh [--fast] NNC003 [NNC001 ...]
+# Usage: run_fmriprep.sh [--fast] SUB01 [SUB02 ...]
 #   --fast  skip FreeSurfer surface reconstruction (about 1 h per subject instead of 3-5 h).
 #           Volumetric outputs are still produced; there are no cortical surfaces.
 # Subjects given together run in parallel, sharing the machine's threads and memory.
@@ -14,8 +14,9 @@ if [[ "${1:-}" == --fast ]]; then
     extra+=(--fast)
     shift
 fi
-(($#)) || { echo "give at least one subject label, e.g. NNC003" >&2; exit 1; }
+(($#)) || { echo "give at least one subject label, e.g. SUB01" >&2; exit 1; }
 
+# Split available CPU threads and RAM evenly across parallel subjects
 n=$#
 threads=$((TOTAL_THREADS / n)); ((threads >= 1)) || threads=1
 mem=$((TOTAL_MEM_MB / n))

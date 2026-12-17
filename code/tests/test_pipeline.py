@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import nibabel as nib
 import numpy as np
 import pandas as pd
 from scipy.io import savemat
@@ -16,10 +17,13 @@ import block_check
 import check_hcp_rest as hcp
 import calibration
 import firstlevel as fl
+import make_report
 import motor_events
+import native_regions
 import preprocess as prep
 import resting_state as rest
 import surface_glm as sg
+import surface_report as report
 import validate
 
 
@@ -80,6 +84,80 @@ class PipelineChecks(unittest.TestCase):
         (self.sub / "sub-X_sessions.tsv").write_text("session_id\tresponse_hand\nses-02\tleft\n")
         with patch.object(fl, "ROOT", self.base):
             self.assertEqual(validate.expected_hand("X", "ses-02"), "left")
+            self.assertEqual(validate.hand_record("X", "ses-02"), ("left", "sessions.tsv"))
+            self.assertEqual(validate.hand_record("X", "ses-01"), ("right", "participants.tsv"))
+            self.assertIn("participants.tsv", validate.hand_check(60, 40, *validate.hand_record("X", "ses-01"))[1])
+
+    def test_hand_lateralization(self):
+        for left, right in [(34, 234), (205, 11), (99, 176), (140, 12), (327, 54),
+                            (62, 320), (123, 319), (20, 0), (60, 40)]:
+            result, note = validate.hand_check(left, right, None, None)
+            self.assertEqual(result, "PASS")
+            self.assertIn("right hand" if left > right else "left hand", note)
+        for left, right in [(23, 14), (19, 0), (20, 1), (61, 41), (80, 80)]:
+            result, note = validate.hand_check(left, right, None, None)
+            self.assertEqual(result, "WARN")
+            self.assertIn("indeterminate", note)
+            self.assertEqual(validate.hand_check(left, right, "right", "participants.tsv")[0], "FAIL")
+        result, note = validate.hand_check(99, 176, "right", "sessions.tsv")
+        self.assertEqual(result, "FAIL")
+        self.assertIn("MISMATCH with sessions.tsv", note)
+
+    def test_subject_directory_boundary(self):
+        fs = self.base / "sourcedata/freesurfer"
+        with patch.object(fl, "FMRIPREP", self.base):
+            for label in ("sub-P10", "sub-P1_ses-02", "sub-P1"):
+                annot = fs / label / "label/lh.aparc.annot"
+                annot.parent.mkdir(parents=True)
+                annot.touch()
+                expected = None if label == "sub-P10" else fs / label
+                self.assertEqual(native_regions.freesurfer_dir("P1"), expected)
+
+    def test_report_prioritizes_unexplained_failures(self):
+        checks = self.base / "validation/sub-X"
+        checks.mkdir(parents=True)
+        (checks / "sub-X_validation.tsv").write_text(
+            "check\tresult\tdetail\nnull\tWARN\tAR(1)\nsound\tFAIL (known cause)\tearbuds\n"
+            "hand\tFAIL\tMISMATCH <test>\n")
+        with patch.object(make_report, "DERIV", self.base):
+            make_report.main("X")
+        page = (self.base / "reports/sub-X.html").read_text()
+        banner = page.split("class='warning fail'")[1].split("class='warning'")[0]
+        self.assertIn("MISMATCH &lt;test&gt;", banner)
+        self.assertNotIn("earbuds", banner)
+        self.assertNotIn("AR(1)", banner)
+
+    def test_task_signal_skips_rest_and_ignores_nan_in_median(self):
+        (self.run / "sub-X_task-hcprest_space-T1w_boldref.nii.gz").touch()
+        task = self.run / "sub-X_task-production_space-T1w_boldref.nii.gz"
+        nib.save(nib.Nifti1Image(np.ones((4, 4, 4)), np.eye(4)), task)
+        hemis = {h: {"cortex": np.ones(3, bool)} for h in "LR"}
+        with patch.object(fl, "FMRIPREP", self.raw), patch.object(
+                report.sf, "sample", side_effect=[[np.nan, .2, 2.], [2., 3., 4.]]):
+            ratios = report.signal_ratios("X", hemis)
+        np.testing.assert_allclose(ratios["L"], [np.nan, .1, 1.])
+
+    def test_myelin_corrects_partial_mask_coverage(self):
+        anat = self.sub / "anat"
+        anat.mkdir()
+        # Constant ratio of two, with a mask boundary between x=0 and x=1.
+        t2 = np.indices((5, 5, 5))[0].astype("f4")
+        for suffix, data in [("T1w", 2*t2), ("desc-preproc_T1w", 2*t2), ("desc-preproc_T2w", t2),
+                             ("desc-aparcaseg_dseg", np.full_like(t2, 2))]:
+            nib.save(nib.Nifti1Image(data, np.eye(4)), anat / f"sub-X_{suffix}.nii.gz")
+        verts = np.array([[.25, 1, 2], [.5, 2, 2], [.75, 1, 2], [1., 2, 2]], "f4")
+        faces = np.array([[0, 1, 2], [1, 2, 3]], "i4")
+        for h in "LR":
+            for kind, dz in (("pial", 1), ("midthickness", 0), ("white", -1)):
+                mesh = nib.gifti.GiftiImage(darrays=[
+                    nib.gifti.GiftiDataArray(verts + np.array([0, 0, dz], "f4"), intent="pointset"),
+                    nib.gifti.GiftiDataArray(faces, intent="triangle")])
+                nib.save(mesh, anat / f"sub-X_hemi-{h}_{kind}.surf.gii")
+        with patch.object(fl, "ROOT", self.base), patch.object(fl, "FMRIPREP", self.raw), patch.object(
+                report, "smooth_on_surface", side_effect=lambda values, *args: values):
+            result = report.myelin("X")
+        for values in result.values():
+            np.testing.assert_allclose(values, [np.nan, 1., 1., 1.])
 
     def test_run_names(self):
         paths = [Path(f"sub-X_ses-{s}_task-production_run-01_space-T1w_bold.nii.gz") for s in ("01", "02")]
@@ -223,7 +301,9 @@ class PipelineChecks(unittest.TestCase):
                         ),
                     )
         with patch.object(prep, "RAW", self.raw):
-            batches = prep.plan("X")["passes"]
+            plan = prep.plan("X")
+            self.assertTrue(any("SliceTiming tag stripped" in w for w in plan["warnings"]))
+            batches = plan["passes"]
             self.assertEqual([b["correction"] for b in batches], ["SyN", "PEPOLAR", "PEPOLAR"])
             for k, batch in enumerate(batches):
                 view = prep.build_view(batch, self.base / str(k))

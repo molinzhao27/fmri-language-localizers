@@ -5,14 +5,16 @@ import html
 import math
 import statistics
 
-P = math.erfc(3.1 / math.sqrt(2)) / 2
+P = math.erfc(3.1 / math.sqrt(2)) / 2  # one-sided nominal tail probability for z > 3.1
 
 
+# Read a TSV file into a list of row dicts.
 def read(path):
     with path.open() as f:
         return list(csv.DictReader(f, delimiter="\t"))
 
 
+# Build the HTML report section comparing AR(1), block GLS, run-t, and calibration checks.
 def section(sub, deriv, rel, table):
     prefix = "sub-" + sub
     base = deriv / "validation" / prefix

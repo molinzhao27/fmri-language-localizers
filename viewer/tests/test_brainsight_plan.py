@@ -60,6 +60,29 @@ class PlanningTests(unittest.TestCase):
         s.select(bp.DEFAULT_MAP)
         return s
 
+    def test_peak_ras_survives_storage_orientation(self):
+        # Use integral origins so every flipped NIfTI sform is exactly representable.
+        images = {}
+        for path in self.root.rglob("*.nii.gz"):
+            source = nib.load(path)
+            affine = source.affine.copy()
+            affine[0, 3] = -30
+            images[path] = nib.Nifti1Image(np.asarray(source.dataobj), affine, source.header)
+        for codes in ("RAS", "LAS", "LPS", "PIR"):
+            with self.subTest(orientation=codes):
+                transform = nib.orientations.ornt_transform(
+                    nib.orientations.axcodes2ornt(tuple("RAS")), nib.orientations.axcodes2ornt(tuple(codes)))
+                for path, original in images.items():
+                    image = original.as_reoriented(transform)
+                    image.set_sform(image.affine, 1)
+                    image.set_qform(image.affine, 1)
+                    self.assertEqual(nib.aff2axcodes(image.affine), tuple(codes))
+                    nib.save(image, path)
+                study = self.study()
+                peak = study.peak("L-precentral", 3.1)
+                self.assertEqual(study.ras(peak), [-18., 0., 1.])
+                self.assertEqual(study.z[tuple(peak)], 7.)
+
     def test_export_roundtrip(self):
         s = self.study()
         item = s.draft("L-precentral", 3.1)

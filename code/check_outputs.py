@@ -79,6 +79,7 @@ def behavior(sub):
         pd.DataFrame(rows).to_csv(out / f"sub-{sub}_behavior.tsv", sep="\t", index=False)
 
 
+# Extract fMRIPrep version from dataset_description.json if present.
 def processing_version(path):
     if not path.is_file():
         return "unknown"
@@ -92,6 +93,7 @@ def processing_version(path):
     )
 
 
+# Check raw/preprocessed consistency and write per-run preprocessing summary and provenance hashes.
 def record(sub, fast):
     recipe = prep.plan(sub)
     prep.verify(sub, recipe, fast)
@@ -195,6 +197,7 @@ def verify_viewer(sub, tasks):
     def data(c):
         return np.frombuffer(raw, dtype=c["dtype"], count=c["length"], offset=c["offset"])
 
+    # Compare float maps against int16 quantized values stored in the compressed viewer payload.
     def compare(values, packed, cortical, factor):
         expected = np.where(
             np.isfinite(values),
@@ -255,6 +258,7 @@ def verify_viewer(sub, tasks):
     print(f"Verified offline viewer against {len(tasks)} task families and both hemispheres")
 
 
+# End-to-end integrity check of inputs, maps, summaries, viewer payload, rest outputs, and report links.
 def verify(sub, fast, skip_qc=False):
     prefix = f"sub-{sub}"
     out = D / "firstlevel" / prefix
@@ -359,6 +363,10 @@ def verify(sub, fast, skip_qc=False):
                 b.name.split("_bold.")[0] for b in raw if prep.entity(b, "task") == "hcprest"
             }:
                 raise ValueError("Resting runs incomplete")
+            if "status" in runs:
+                if not runs.status.isin(["used", "skipped"]).all() or not (runs.status == "used").any():
+                    raise ValueError("Invalid resting run status or no usable runs")
+                runs = runs[runs.status == "used"]
             keys = {seed[0] for seed in rs.seeds_for(sub)}
             pairs = {(run, key) for run in runs.run for key in keys}
             for suffix in ("gsr_sensitivity", "seed_coverage"):

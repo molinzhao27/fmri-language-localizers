@@ -1,6 +1,9 @@
+// Main-actor observable state coordinating study loading, modes, and async engine requests.
+
 import AppKit
 import Observation
 
+// Independent async slots so newer requests cancel only stale work on the same channel.
 enum Channel: Hashable, Sendable {
     case startup, study, overlay, inspect, preview, grid(UUID), slices, landmarks, check, export
 }
@@ -136,6 +139,7 @@ final class AppState {
                 try Task.checkCancellation()
                 result = .success(try await operation())
             } catch { result = .failure(error) }
+            // Drop stale replies if a newer request took over this channel.
             guard let self, !Task.isCancelled, requests[channel]?.id == id else { return }
             requests[channel] = nil
             running.remove(channel)
@@ -150,6 +154,7 @@ final class AppState {
         requests[channel] = (id, task)
     }
 
+    // Cleans up leftover temp folders from dead processes and auto-loads a default dataset if present.
     func warmUp(defaultRoots: [URL] = EngineInstallation.defaultRoots()) {
         guard !started else { return }
         started = true
@@ -163,6 +168,7 @@ final class AppState {
                 guard name.hasPrefix("study-") else { continue }
                 let parts = name.split(separator: "-", maxSplits: 2)
                 if parts.count == 3, let pid = Int32(parts[1]), pid > 0 {
+                    // Keep temp folders owned by live viewer processes; delete leftover ones.
                     if kill(pid, 0) == 0 || errno == EPERM { continue }
                 } else if let mtime = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
                           mtime > cutoff {
@@ -255,6 +261,7 @@ final class AppState {
                                                attributes: [.posixPermissions: 0o700])
     }
 
+    // Loads a study into a fresh private temp folder, swapping state only after meshes and affine succeed.
     func load(_ selection: StudySelection) {
         cancel(.startup)
         sessionChoices = []
@@ -327,6 +334,7 @@ final class AppState {
         }
     }
 
+    // Toggles between plain surface viewing and TMS planning (slices, targets, landmarks).
     func setTMSMode(_ enabled: Bool) {
         guard tmsMode != enabled, loaded != nil, !isBusy else { return }
         tmsMode = enabled
@@ -371,6 +379,7 @@ final class AppState {
         measuring = enabled
     }
 
+    // Records up to two cortical endpoints for the straight-line ruler, skipping the medial wall.
     func measure(_ hit: MeshIntersection, side: String) {
         guard measuring, let mesh = meshes?.cortex[side] else { return }
         if mesh.isMedial(hit.vertex) {

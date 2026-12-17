@@ -11,6 +11,7 @@ from brainsight_plan import grid_points, package, save_nii, sha, write_checksums
 from brainsight_v17 import _load_plan, build, validate
 
 
+# Build an asymmetric ellipsoid phantom with known spheres, cubes, grids, and landmarks in RAS+ mm.
 def phantom(folder, native=True):
     folder.mkdir(mode=0o700, parents=True)
     # Centre the initial slices on the grid plane and cube, even before using Go To.
@@ -52,6 +53,7 @@ def phantom(folder, native=True):
             ("right", [61, 0, 0]),
         ]
     ]
+    # Stamp bright beads at landmarks, atlas shapes, and grid satellites for visual checks.
     for item in marks:
         a, b, c = item["ras"]
         anatomy[(x - a) ** 2 + (y - b) ** 2 + (z - c) ** 2 <= 9] = 400

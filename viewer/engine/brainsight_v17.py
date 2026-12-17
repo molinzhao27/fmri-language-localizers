@@ -33,6 +33,7 @@ TEMPLATE = Path('/Library/Application Support/Rogue Research/Brainsight/'
 DRAFT = 'DRAFT.bsproj'
 GRID_ATOL = 1e-6
 ATOL = 1e-4  # mm for image alignment and coordinate comparisons
+# Inline Swift snippet that builds and verifies macOS Foundation file bookmarks.
 BOOKMARK_SCRIPT = r'''
 import Foundation
 do {
@@ -91,6 +92,7 @@ def _class(name, *parents):
     return {'$classname': name, '$classes': [name, *parents, 'NSObject']}
 
 
+# Wrap objects in an NSKeyedArchiver binary plist, matching Brainsight's Core Data blobs.
 def _archive(*objects):
     return _plist({'$archiver': 'NSKeyedArchiver', '$version': 100000,
                    '$top': {'root': plistlib.UID(1)}, '$objects': ['$null', *objects]})
@@ -103,6 +105,7 @@ def _transform_record(class_index, data_index):
             'angleX': 0.0, 'angleY': 0.0, 'angleZ': 0.0}
 
 
+# Pack a 4x4 float64 matrix into an archived RRTransform.
 def _transform(matrix):
     return _archive(_transform_record(3, 2), struct.pack('<16d', *matrix.flat),
                     _class('RRTransform'))
@@ -122,6 +125,7 @@ def _translation(xyz):
     return matrix
 
 
+# Store row-vector axes as columns alongside the RAS origin.
 def _pose(ras, axes):
     matrix = _translation(ras)
     matrix[:3, :3] = axes.T
@@ -177,6 +181,7 @@ def _roi_grid(mask, world):
         _class('RRStructuredGrid'))
 
 
+# Create or verify macOS file bookmarks via Swift Foundation.
 def _bookmarks(paths, existing=None):
     if sys.platform != 'darwin':
         raise RuntimeError('Writing Brainsight image bookmarks requires macOS Foundation')
@@ -199,6 +204,7 @@ def _text(value, label):
     return value
 
 
+# Verify bundle containment, optional SHA-256, and strict 1 mm axis-aligned RAS+ NIfTI headers.
 def _image(folder, name, hashes):
     _text(name, 'image filename')
     path = folder / name
@@ -308,6 +314,7 @@ def _annotation(entry):
     return kind
 
 
+# Check trajectory method, scalp contact, and depth consistency against the annotation type.
 def _check_contact(entry, name, ras, axes, annotation):
     method = entry.get('trajectory_method')
     scalp, depth = entry.get('scalp_ras'), entry.get('depth_mm')
@@ -328,6 +335,7 @@ def _check_contact(entry, name, ras, axes, annotation):
         _require(method != 'scalp_normal', f'Missing scalp contact for {name}')
 
 
+# Parse per-node poses for curved or trajectory grids and validate the centre node.
 def _grid_nodes(entry, centre, axes, annotation, spacing):
     name, size = entry['name'], entry['size']
     curved = entry.get('curved', False)
@@ -370,6 +378,7 @@ def _points(entries, label):
     return points
 
 
+# Load plan.json, validate all images and coordinates, and compute Brainsight's internal world affine.
 def _load_plan(folder):
     raw = json.loads((folder / 'plan.json').read_text())
     subject = _text(raw['subject'], 'subject')
@@ -436,6 +445,7 @@ def _load_plan(folder):
     return Plan(subject, anatomy, image.shape, world, (low, high), overlays, targets, grids, landmarks, target_axes)
 
 
+# Core Data v17 SQLite writer backed by schema tables cloned from the vendor template.
 class _Store:
     def __init__(self, db, template):
         self.db = db
@@ -465,6 +475,7 @@ class _Store:
         placeholders = ','.join('?' for _ in values)
         self.db.execute(f'INSERT INTO {table} ({columns}) VALUES ({placeholders})', tuple(values.values()))
 
+    # Allocate the next Z_PK in the entity's partition table and bump Z_PRIMARYKEY for its root entity.
     def insert(self, entity, **values):
         table = 'Z' + TABLES.get(entity, entity.upper())
         pk = self.next_pk.get(table, 1)
@@ -500,6 +511,7 @@ class _Store:
                            TRANSFORM=archive)
 
 
+# Populate anatomy, stock display scenes, overlays/ROIs, targets, grids, and landmarks.
 def _write_store(db, template, plan, bookmarks):
     store = _Store(db, template)
     encoded_world = _transform(plan.world)
@@ -583,6 +595,7 @@ def _write_store(db, template, plan, bookmarks):
                 db.execute('INSERT INTO Z_30SCENESWEAK VALUES (?,?)', (landmark, scene))
 
 
+# Store binary ROI masks as PaintSegmentation grids with dedicated isolation scenes.
 def _write_roi(store, overlay, anatomy, encoded_world, plan, layer, scenes, rgb):
     prop = store.next_pk.get('ZACTORPROPERTY', 1)
     identifier = _uuid()
@@ -603,6 +616,7 @@ def _write_roi(store, overlay, anatomy, encoded_world, plan, layer, scenes, rgb)
         store.db.execute('INSERT INTO Z_20SCENESSTRONG VALUES (?,?)', (roi, scene))
 
 
+# Insert a point marker, trajectory, or grid parent and link it to target-bearing scenes.
 def _write_target(store, entity, name, matrix, scenes, *, trajectory=False, **grid_fields):
     prop = store.next_pk.get('ZACTORPROPERTY', 1)
     is_point = entity == 'Trajectory'
@@ -621,6 +635,7 @@ def _write_target(store, entity, name, matrix, scenes, *, trajectory=False, **gr
     return pk
 
 
+# Read back the finished SQLite store and verify schema, affines, masks, poses, and bookmarks.
 def _check_store(project, plan, bookmarks=None):
     def check(condition, message):
         _require(condition, f'Invalid Brainsight draft: {message}')
@@ -805,6 +820,7 @@ def build(folder: Path) -> Path:
     plan = _load_plan(folder)
     files = dict.fromkeys([plan.anatomy, *(o.path for o in plan.overlays if o.kind != 'roi')])
     bookmarks = _bookmarks(list(files))
+    # Build and verify the store in a hidden staging directory before publishing.
     with tempfile.TemporaryDirectory(prefix='.brainsight-', dir=folder) as temporary:
         staging = Path(temporary) / DRAFT
         with closing(_open_readonly(TEMPLATE)) as template, closing(sqlite3.connect(staging)) as db, db:

@@ -14,6 +14,7 @@ SHAPE = (192, 244, 232)
 OFFSET = np.array([-96., -114., -112.])
 
 
+# Write mesh vertices and triangle faces as a GIFTI surface file.
 def _save_gifti_surface(path: Path, verts: np.ndarray, faces: np.ndarray) -> None:
     d_verts = nib.gifti.GiftiDataArray(
         np.asarray(verts, dtype=np.float32),
@@ -130,6 +131,7 @@ def phantom(ear_y=-12.):
     return t1, brain, labels, truth, canals
 
 
+# Write a complete synthetic fMRIPrep, firstlevel, and resting-state derivatives tree for sub-DEMO.
 def cmd_demo(args: argparse.Namespace, *, subdivisions=4) -> dict:
     out_root = Path(args.out).expanduser().resolve()
     deriv = out_root / "derivatives"

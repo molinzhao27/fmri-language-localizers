@@ -1,7 +1,10 @@
+// Voxel/RAS affine transforms, slice pixel-to-voxel mapping, and off-main PNG decoding.
+
 import AppKit
 import ImageIO
 import simd
 
+// Wraps the T1 4x4 voxel-to-RAS affine and its inverse for bounds checks and coordinate conversion.
 struct VoxelSpace: Sendable {
     let shape: [Int]
     private let affine: simd_double4x4
@@ -35,6 +38,7 @@ struct VoxelSpace: Sendable {
         return values.map { Int($0) }
     }
 
+    // Snaps skin clicks slightly outside the T1 volume (up to 2 voxels) back onto the boundary.
     func clampNearBoundary(_ ras: [Double], tolerance: Double = 2.0) -> [Double]? {
         guard ras.isPoint else { return nil }
         let v = inverse * SIMD4(ras[0], ras[1], ras[2], 1)
@@ -72,6 +76,7 @@ struct SliceProjection: Sendable {
         fitRect = CGRect(x: (pane.width - w) / 2, y: (pane.height - h) / 2, width: w, height: h)
     }
 
+    // Converts a SwiftUI pane click to a T1 voxel, accounting for aspect-fit margins, PNG box, and axis flips.
     func voxel(at point: CGPoint, current: [Int]) -> [Int]? {
         guard current.count == 3, fitRect.contains(point) else { return nil }
         let u = (point.x - fitRect.minX) * pixelSize.width / fitRect.width
@@ -87,6 +92,7 @@ struct SliceProjection: Sendable {
         return result
     }
 
+    // Maps a T1 voxel center back to SwiftUI pane coordinates for drawing crosshairs and markers.
     func point(for voxel: [Int]) -> CGPoint? {
         guard voxel.count == 3 else { return nil }
         let nx = shape[plane.xAxis], ny = shape[plane.yAxis]
@@ -105,6 +111,7 @@ struct SliceKey: Equatable, Sendable {
     let voxel: [Int]
 }
 
+// Validates and decodes the three slice PNGs off the main actor.
 struct DecodedSlices: Sendable {
     let info: SlicesResponse
     let images: [CGImage]

@@ -23,13 +23,9 @@ h2{font-size:24px;margin:64px 0 8px;padding-top:12px;border-top:2px solid var(--
 h3{font-size:20px;margin:44px 0 8px;padding-top:8px;border-top:1px solid var(--line)}
 h4{font-size:15px;margin:22px 0 4px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
 p,li{max-width:80ch}
-ul{padding-left:22px}
+ul,ol{padding-left:22px}
 li{margin:4px 0}
 code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:.88em}
-figure{margin:16px 0;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px}
-figure img,figure object{width:100%;display:block;border-radius:4px;background:#fff}
-figure.half img{max-width:640px}
-figcaption{font-size:13px;color:var(--muted);margin-top:6px}
 .say{background:var(--say);border-left:4px solid var(--accent);padding:10px 14px;margin:14px 0;border-radius:0 6px 6px 0}
 .say b{color:var(--accent)}
 .warn{background:var(--warn);border-left:4px solid var(--warnline);padding:10px 14px;margin:14px 0;border-radius:0 6px 6px 0}
@@ -48,23 +44,24 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <a href="#top"><b>Report reading guide</b></a>
 <a class="part" href="#start">Start here</a>
 <a class="sub" href="#map">How the pages fit together</a>
-<a class="sub" href="#words">Words used everywhere</a>
-<a class="part" href="#report">1. Our report page</a>
-<a class="sub" href="#r-qc">Scan quality table</a>
-<a class="sub" href="#r-checks">Sanity checks table</a>
-<a class="sub" href="#r-checkfigs">The three check figures</a>
+<a class="sub" href="#words">Terms used throughout</a>
+<a class="part" href="#report">1. Per-participant report</a>
+<a class="sub" href="#r-qc">Scan quality (MRIQC) table</a>
+<a class="sub" href="#r-checks">Sanity checks and diagnostics</a>
+<a class="sub" href="#r-checkfigs">Positive-control slice figures</a>
 <a class="sub" href="#r-summary">Activation summary table</a>
 <a class="sub" href="#r-overlap">Cross-task overlap</a>
-<a class="sub" href="#r-surface">Surface maps: how to read a panel</a>
-<a class="sub" href="#r-maps">Surface maps: each task</a>
-<a class="sub" href="#r-myelin">Myelin map</a>
-<a class="part" href="#viewer">2. The 3D viewer</a>
+<a class="sub" href="#r-surface">Surface maps: reading a panel</a>
+<a class="sub" href="#r-maps">Expected task patterns</a>
+<a class="sub" href="#r-myelin">Myelin map (T1w/T2w)</a>
+<a class="sub" href="#r-rest">Resting-state connectivity</a>
+<a class="part" href="#viewer">2. Interactive 3D viewer</a>
 <a class="part" href="#fmriprep">3. fMRIPrep report</a>
 <a class="sub" href="#f-summary">Summary and anatomy text</a>
 <a class="sub" href="#f-dseg">Brain mask and tissues</a>
 <a class="sub" href="#f-mni">Template alignment</a>
 <a class="sub" href="#f-recon">Surface reconstruction</a>
-<a class="sub" href="#f-fmap">Fieldmap</a>
+<a class="sub" href="#f-fmap">B0 field mapping</a>
 <a class="sub" href="#f-runbox">Run information box</a>
 <a class="sub" href="#f-fmapcoreg">Fieldmap to BOLD</a>
 <a class="sub" href="#f-sdc">Distortion correction</a>
@@ -73,769 +70,347 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <a class="sub" href="#f-compcorvar">CompCor variance</a>
 <a class="sub" href="#f-carpet">BOLD summary (carpet plot)</a>
 <a class="sub" href="#f-confcorr">Confound correlations</a>
-<a class="sub" href="#f-runs">All six runs compared</a>
 <a class="sub" href="#f-about">About, Methods, Errors</a>
-<a class="sub" href="#f-used">What we actually use</a>
+<a class="sub" href="#f-used">What the pipeline uses</a>
 <a class="part" href="#mriqc">4. MRIQC reports</a>
-<a class="sub" href="#m-mosaic">How mosaics are laid out</a>
+<a class="sub" href="#m-mosaic">Mosaic layout</a>
 <a class="sub" href="#m-anat">Anatomical reports</a>
 <a class="sub" href="#m-bold">Functional reports</a>
 <a class="sub" href="#m-about">About section</a>
-<a class="sub" href="#m-iqms">Every quality metric</a>
+<a class="sub" href="#m-iqms">Quality metrics (IQMs)</a>
 <a class="sub" href="#m-group">Group reports</a>
-<a class="part" href="#issues">5. Problems found while writing this</a>
 </nav>
 <main id="top">
 
 <h1>How to read the fMRI reports</h1>
-<p class="lede">A walk through every table, figure and control in the per-participant reports, so you can explain each one. Every example uses NNC003. It's the only pilot scanned the way future sessions will be: a proper pair of fieldmaps (one scanned front-to-back, one back-to-front) and full-length runs.</p>
-<p>For each figure the guide gives the same five things: a one-breath summary you can say out loud, what's literally on the screen, how it was made, how to read it (what good and bad look like), what NNC003 shows, and the questions your advisor is likely to ask, with short answers. Click any figure to open it full size.</p>
+<p class="lede">Reference guide for the tables, figures, and interactive controls generated for each participant by <code>code/make_report.py</code>, fMRIPrep, and MRIQC.</p>
 
 <h2 id="start">Start here</h2>
 
 <h3 id="map">How the pages fit together</h3>
-<p>The shared zip opens on <code>index.html</code>, a list with one link per participant. Each link goes to <b>our report page</b> (<code>derivatives/reports/sub-NNC003.html</code>), made by <code>code/make_report.py</code>. That page is the hub. From top to bottom it has:</p>
+<p>A packaged report bundle opens on <code>index.html</code>, which lists each participant and links to the shared 3D viewer and this guide. Each participant link opens <code>derivatives/reports/sub-&lt;label&gt;.html</code>, generated by <code>code/make_report.py</code>:</p>
 <ol>
-<li><b>Preprocessing</b>: one link to the <b>fMRIPrep report</b>, the preprocessing software's own quality report (Part 3 of this guide).</li>
-<li><b>Scan quality (MRIQC)</b>: a table with one row per scan. Each scan name links to that scan's <b>MRIQC report</b>, made by a separate quality-control program (Part 4).</li>
-<li><b>Sanity checks</b>: a table from <code>code/validate.py</code>, plus three figures.</li>
-<li><b>Activation summary</b>: a table from <code>code/firstlevel.py</code> with one row per contrast, then the cross-task overlap table.</li>
-<li><b>Maps on the cortical surface</b>: two pictures per main contrast (smoothed and unsmoothed), from <code>code/surface_report.py</code>.</li>
-<li><b>Myelin map</b>: one picture.</li>
-<li><b>3D viewer</b>: a link at the top of the page. The interactive viewer is on its own page, shared by all participants (Part 2).</li>
+<li><b>3D viewer link</b>: opens <code>derivatives/reports/viewer.html</code> focused on this participant (Part 2).</li>
+<li><b>Temporal uncertainty (Block GLS)</b>: GLS summary tables, repeat-run agreement, rest challenge, and simulation diagnostics.</li>
+<li><b>Preprocessing</b>: links to the <b>fMRIPrep report</b> for each pass (Part 3).</li>
+<li><b>Scan quality (MRIQC)</b>: summary table with one row per scan, linking to each scan's <b>MRIQC report</b> (Part 4).</li>
+<li><b>AR model diagnostics and controls</b>: positive controls, timing checks, shuffle diagnostics, production block checks, and regional alignment/coverage tables from <code>code/validate.py</code>, <code>code/surface_validation.py</code>, <code>code/block_check.py</code>, and <code>code/regional_qc.py</code>.</li>
+<li><b>Original AR(1) activation summary and overlap</b>: voxel counts, peaks, laterality indices, and cross-task Dice overlap from <code>code/firstlevel.py</code>.</li>
+<li><b>Maps on the cortical surface</b>: six-view pial surface panels (5 mm smoothed and unsmoothed) from <code>code/surface_report.py</code>.</li>
+<li><b>Myelin map (T1w/T2w)</b>: cortical T1w/T2w ratio proxy on the native pial surface.</li>
+<li><b>Resting-state functional connectivity (hcprest)</b>: run quality, GSR/DVARS sensitivity, seed coverage, summary metrics, task corroboration, and seed panels from <code>code/resting_state.py</code>.</li>
 </ol>
-<p>A sensible reading order for a new participant: look at the MRIQC and fMRIPrep reports first to make sure the data are usable, then the sanity checks to make sure the analysis works in this session, and only then the activation table and maps.</p>
+<p>Recommended review order: check MRIQC and fMRIPrep first to verify raw data quality, distortion correction, and registration; review positive controls, timing, and calibration diagnostics next; inspect activation tables, surface maps, and resting connectivity last.</p>
 
-<h3 id="words">Words used everywhere</h3>
+<h3 id="words">Terms used throughout</h3>
 <dl>
-<dt>BOLD</dt><dd>The blood-oxygen signal that fMRI measures. When neurons work harder, local blood flow rises a few seconds later and changes this signal by a few percent. It's an indirect, delayed measure of activity.</dd>
-<dt>Run, volume, TR</dt><dd>A run is one continuous functional scan (one task, several minutes). It's made of volumes, each a full 3D picture of the head. One volume takes 2.26 s here; that time is called the TR (repetition time).</dd>
-<dt>Voxel, vertex</dt><dd>A voxel is a 3D pixel. Our functional voxels are 2.6 mm on a side, about 18 cubic millimetres each. A vertex is a point on a surface mesh (the 3D model of the cortex is about 133,000 vertices per hemisphere).</dd>
-<dt>T1w, T2w</dt><dd>Two anatomical scans with different tissue contrast. T1-weighted (T1w) shows white matter bright and gray matter darker; it's the main anatomical reference. T2-weighted (T2w) shows fluid bright; it helps find the outer edge of the cortex.</dd>
-<dt>Native T1w space</dt><dd>The coordinate system of this person's own T1w scan. Everything in our analysis is done here, on the person's own brain, not stretched onto a standard template brain.</dd>
-<dt>GLM, regressor, contrast</dt><dd>The GLM (general linear model) fits each voxel's time course as a sum of predicted time courses called regressors: one per task condition, plus nuisance regressors for head motion and noise. A contrast compares the fitted strengths, for example "sentences minus nonwords".</dd>
-<dt>z-score (z)</dt><dd>How strong the evidence is for a contrast at one voxel, on a standard scale. z = 3.1 corresponds to p = 0.001 (one-sided) if the statistics are well behaved. A bigger z means stronger evidence, not necessarily a bigger brain response. Positive z means the first condition was higher; negative means the second was.</dd>
-<dt>Threshold, "uncorrected"</dt><dd>We show and count voxels with z above 3.1. "Uncorrected" means no adjustment for testing about 80,000 voxels at once, so some colored spots are expected by chance. Our shuffle test (below) shows that in this data there are more chance spots than the 0.1% the threshold suggests.</dd>
-<dt>Smoothing, FWHM</dt><dd>Smoothing blurs each volume slightly before the model is fit, which makes weak effects easier to detect but spreads them out. FWHM (full width at half maximum) is the width of the blur; we use 5 mm. We also fit every map without smoothing, so you can see how much the blur matters.</dd>
-<dt>SPM HRF</dt><dd>The assumed shape of the BOLD response to a burst of activity (rises over about 5 s, peaks, dips, recovers), taken from the SPM software. The model uses it to turn task timing into predicted time courses.</dd>
-<dt>FreeSurfer labels</dt><dd>FreeSurfer is the program that builds the cortical surfaces and divides the cortex into named regions (the Desikan-Killiany atlas: precentral gyrus, pars opercularis, superior temporal gyrus and so on). Our regions of interest (ROIs) are built from these labels.</dd>
-<dt>Pial and white surfaces</dt><dd>The cortex is a folded sheet 2 to 4 mm thick. The pial surface is its outer edge (against the fluid around the brain); the white surface is its inner edge (against white matter).</dd>
+<dt>BOLD</dt><dd>Blood-oxygen-level-dependent signal measured by fMRI. Local hemodynamic changes follow neural activity by several seconds and modulate MR signal by a few percent.</dd>
+<dt>Run, volume, TR</dt><dd>A run is one continuous functional acquisition. Each volume is a full 3D brain image acquired once per TR (repetition time).</dd>
+<dt>Voxel, vertex</dt><dd>A voxel is a 3D volume element. A vertex is a point on a cortical surface mesh (typically around 120,000–160,000 vertices per native hemisphere).</dd>
+<dt>T1w, T2w</dt><dd>Structural MRI contrasts. T1-weighted images show white matter bright and gray matter darker and serve as the primary anatomical reference. T2-weighted images show cerebrospinal fluid bright and assist FreeSurfer pial surface placement and T1w/T2w myelin ratio estimation.</dd>
+<dt>Native T1w space</dt><dd>The coordinate system of the participant's own preprocessed T1w volume. Primary task, resting, and surface analyses stay in native space rather than warping to a group template.</dd>
+<dt>GLM, regressor, contrast</dt><dd>A general linear model expresses each voxel or vertex time series as a weighted sum of predicted task regressors and nuisance regressors (motion, physiological noise, drift). A contrast compares fitted condition weights, such as sentences minus nonwords.</dd>
+<dt>z-score (z)</dt><dd>Standardized test statistic for a contrast at one location. Under calibrated Gaussian noise, one-sided z = 3.1 corresponds to p = 0.001. Positive z indicates higher signal for the first condition; negative z indicates higher signal for the second.</dd>
+<dt>Threshold, "uncorrected"</dt><dd>Maps display |z| &gt; 3.1 without whole-brain multiple-comparison correction. Treat the display threshold as exploratory; always inspect the calibration diagnostics before interpreting isolated clusters.</dd>
+<dt>Smoothing, FWHM</dt><dd>Spatial blurring prior to model fitting (5 mm FWHM Gaussian in volume space; 5 mm mesh-edge geodesic kernel on the surface). Unsmoothed volume maps are also fitted to check whether a cluster reflects spatial spread across a sulcus or midline.</dd>
+<dt>SPM HRF + derivative</dt><dd>The canonical hemodynamic response function from SPM paired with its temporal derivative to absorb small (~1–2 s) regional latency shifts.</dd>
+<dt>FreeSurfer labels</dt><dd>Individual Desikan–Killiany cortical parcellation labels produced by FreeSurfer <code>recon-all</code> (for example, precentral gyrus, pars opercularis, superior temporal gyrus), used to define anatomical ROIs.</dd>
+<dt>Pial and white surfaces</dt><dd>The outer cortical boundary against CSF (pial) and the inner boundary against white matter (white). The cortical ribbon lies between them.</dd>
 </dl>
 
-<h2 id="report">1. Our report page</h2>
-<p>File: <code>derivatives/reports/sub-NNC003.html</code>. Made by <code>code/make_report.py</code>, which only collects outputs; the numbers come from the scripts named in each section.</p>
+<h2 id="report">1. Per-participant report</h2>
+<p>File: <code>derivatives/reports/sub-&lt;label&gt;.html</code>. Assembled by <code>code/make_report.py</code> from outputs produced by the upstream scripts named in each section.</p>
 
 <h3 id="r-qc">Scan quality (MRIQC) table</h3>
-<div class="say"><b>In one breath:</b> One row per scan, with seven numbers from MRIQC that summarize head motion, signal quality and anatomical image quality. NNC003 moved very little (mean 0.05 to 0.12 mm between volumes) and the two ALM runs, which came first in the session, are the noisiest.</div>
-<h4>What you're looking at</h4>
-<ul>
-<li>Eight rows: the T1w and T2w anatomical scans, then the six functional runs. Each scan name is a link to its full MRIQC report.</li>
-<li>The first four number columns only apply to functional runs, so they're blank for T1w and T2w. The last three only apply to anatomical scans, so they're blank for the runs.</li>
-</ul>
+<div class="say"><b>Summary:</b> One row per raw scan with seven MRIQC metrics covering head motion, temporal signal stability, and structural contrast. Each scan name links to its full MRIQC report.</div>
+<p>The first four numeric columns apply to functional runs; the last three apply to anatomical scans (T1w and T2w). Compare T1w metrics only against other T1w scans and T2w only against other T2w scans.</p>
 <table>
-<tr><th>Column</th><th>What it means</th><th>Better is</th></tr>
-<tr><td>mean FD (mm)</td><td>Framewise displacement: how far the head moved between one volume and the next, averaged over the run. It adds up the three shifts and the three rotations (each rotation turned into millimetres of movement at the surface of a 50 mm sphere, about the size of a head).</td><td>lower</td></tr>
-<tr><td>% vols FD&gt;0.2</td><td>The percentage of volumes where the head moved more than 0.2 mm since the previous volume.</td><td>lower</td></tr>
-<tr><td>tSNR</td><td>Temporal signal-to-noise ratio: for each voxel, the average signal over time divided by how much it fluctuates; the report shows the median over the brain. It tells you how steady the signal is, which is what limits detecting small task effects.</td><td>higher</td></tr>
-<tr><td>outlier fraction</td><td>The average fraction of brain voxels flagged as outliers (unusually far from their own typical value) per volume. Spikes from motion or scanner problems push this up.</td><td>lower</td></tr>
-<tr><td>CNR (anat)</td><td>Contrast-to-noise ratio of the anatomical scan: how clearly gray and white matter differ compared with the image noise.</td><td>higher</td></tr>
-<tr><td>CJV (anat)</td><td>Coefficient of joint variation: how much the gray-matter and white-matter intensity ranges overlap. Motion blur and uneven brightness push it up.</td><td>lower</td></tr>
-<tr><td>SNR (anat)</td><td>Signal-to-noise ratio of the anatomical scan, combined over tissues.</td><td>higher</td></tr>
+<tr><th>Column</th><th>What it measures</th><th>Better is</th></tr>
+<tr><td>mean FD (mm)</td><td>Mean framewise displacement between consecutive volumes, summing three translations and three rotations converted to displacement on a 50 mm radius sphere.</td><td>lower</td></tr>
+<tr><td>% vols FD&gt;0.2</td><td>Percentage of functional volumes with FD above 0.2 mm.</td><td>lower</td></tr>
+<tr><td>tSNR</td><td>Median temporal signal-to-noise ratio across the brain mask (voxel mean divided by temporal standard deviation).</td><td>higher</td></tr>
+<tr><td>outlier fraction</td><td>Mean fraction of brain voxels flagged as temporal outliers per volume (AFNI <code>3dToutcount</code>).</td><td>lower</td></tr>
+<tr><td>CNR (anat)</td><td>Gray-to-white contrast-to-noise ratio in the structural scan.</td><td>higher</td></tr>
+<tr><td>CJV (anat)</td><td>Coefficient of joint variation measuring gray/white intensity overlap; increases with motion blur and inhomogeneity.</td><td>lower</td></tr>
+<tr><td>SNR (anat)</td><td>Combined tissue signal-to-noise ratio of the structural scan.</td><td>higher</td></tr>
 </table>
-<h4>What NNC003 shows</h4>
-<ul>
-<li><b>Motion:</b> mean FD 0.05 to 0.12 mm in every run, which is low. The two ALM runs, scanned first, moved most: rhyme had 18% of volumes above 0.2 mm, semantic 12%. The other four runs had 0 to 2%.</li>
-<li><b>Production's 0.5%</b> is a single volume (of 201) crossing 0.2 mm, near the end of the run. (Earlier versions of the report rounded this column to whole percent and showed 0.)</li>
-<li><b>tSNR:</b> 70 to 72 for production, reading and sentence completion; 50 for rhyme, 46 for auditory, 37 for semantic. Semantic and rhyme are lower because of their movements; auditory is lower without much motion (its carpet plot shows slow fluctuations instead).</li>
-<li><b>Outlier fraction:</b> semantic 0.023 (2.3% of voxels per volume on average) and rhyme 0.014 are the two highest of all 24 pilot runs. The others are 0.003 to 0.005.</li>
-<li><b>Anatomy:</b> T1w CNR 1.90, CJV 0.57, SNR 7.9; T2w CNR 0.75, CJV 1.05, SNR 3.0. All within the range of the three pilots. Compare T1w only with T1w and T2w only with T2w.</li>
-<li>These FD numbers come from MRIQC's own motion estimate (AFNI). fMRIPrep's (FSL) differs slightly: semantic's largest movement is 0.91 mm here but 1.03 mm in fMRIPrep. Our model uses fMRIPrep's.</li>
-</ul>
-<h4>If your advisor asks</h4>
-<dl>
-<dt>Is there a cutoff for excluding a run?</dt><dd>Not a universal one. A common rule of thumb flags runs with mean FD above about 0.2 to 0.5 mm. NNC003 is far below that. Our model handles single large movements by giving any volume with FD above 0.9 mm its own regressor, which removes that volume's influence.</dd>
-<dt>Why are T1w and T2w numbers so different?</dt><dd>The two scans have different contrast by design, so CNR, CJV and SNR aren't comparable between them. Compare each against the same scan type in other participants.</dd>
-</dl>
+<p>Note: MRIQC estimates FD with AFNI, whereas fMRIPrep estimates FD with FSL MCFLIRT, so peak FD values can differ slightly between reports. Task GLMs use fMRIPrep's confounds and add a spike regressor for each volume with FD &gt; 0.9 mm.</p>
 
-<h3 id="r-checks">Sanity checks table</h3>
-<div class="say"><b>In one breath:</b> Three kinds of checks. Positive controls ask whether responses we're certain about (moving a finger, hearing sound, seeing text) show up where anatomy says they should. Shuffle tests ask how many voxels pass the threshold when the task labels are scrambled, which tells us how many false positives the maps contain. Timing tests ask whether the task timing lines up with the scans. NNC003 passes button press and visual, fails sound (earbuds weren't in properly), has 3 to 10 times more chance voxels than the threshold implies, and the timing is right.</div>
-<p>The NNC003 example below reflects an older fit. Updated full reports test each task in the volume and on the surface and show response-hand checks by session when available. Synthetic controls are exploratory diagnostics.</p>
+<h3 id="r-checks">Sanity checks and diagnostics</h3>
+<div class="say"><b>Summary:</b> Positive controls verify expected sensory and motor responses; timing checks verify event alignment; Block GLS and AR shuffle diagnostics evaluate temporal false-positive rates and run-to-run consistency.</div>
 
-<h4>Positive control: button press</h4>
+<h4>Positive controls</h4>
 <ul>
-<li><b>The question:</b> do finger presses activate the hand area of motor cortex, and on the expected side?</li>
-<li><b>The data:</b> the presses logged during the ALM semantic and rhyme runs, both fitted together. Each press is a brief event at the moment it happened (stimulus onset plus reaction time). Whether the answer was right doesn't matter. The language blocks are also in the model, so the press effect is separated from the block effect.</li>
-<li><b>The regions:</b> the upper (dorsal) half of the precentral gyrus (motor cortex) and the postcentral gyrus (touch cortex) on each side; "upper half" means at or above the median height of each FreeSurfer label, which is where the hand area sits. Also the cerebellar cortex on each side.</li>
-<li>PASS requires at least 20 suprathreshold hand-area voxels in the stronger hemisphere, more than on the other side, and agreement with the recorded hand where known. Session metadata takes precedence. Cerebellar counts are informational.</li>
-<li><b>NNC003:</b> hand area left 99 voxels, right 176 (peak z 5.9); cerebellum left 291, right 246. Right cortex plus left cerebellum, so <b>PASS, crossed, left hand</b>. This is an inference about the response hand, not a record of it; future sessions should log which hand was used.</li>
-</ul>
-
-<h4>Positive control: sound</h4>
-<ul>
-<li><b>The question:</b> does sound reach both auditory cortices?</li>
-<li><b>The data:</b> the auditory localizer run. The contrast is the average of intact and degraded speech versus fixation, so it should be strong even if the language contrast (intact minus degraded) is weak.</li>
-<li><b>The region:</b> Heschl's gyrus (FreeSurfer "transverse temporal"), which contains primary auditory cortex, on each side.</li>
-<li><b>The rule:</b> PASS only if the peak z is above 4 on <i>both</i> sides. There's no voxel-count requirement.</li>
-<li><b>NNC003:</b> left peak 5.96 (21 voxels above 3.1), right peak 3.38 (1 voxel). The right side misses, so <b>FAIL</b>. The scan operator remembers the earbuds weren't inserted properly, which fits a weak response on both sides that's stronger on the left. The numbers alone can't prove that cause.</li>
-<li>Consequence: the auditory language map (intact &gt; degraded) for NNC003 should not be trusted. A weak or missing map there could just be poor sound.</li>
-</ul>
-
-<h4>Positive control: visual</h4>
-<ul>
-<li><b>The question:</b> does seeing text activate visual cortex?</li>
-<li><b>The data:</b> the reading localizer. The contrast is the average of sentences and nonwords versus fixation (not sentences minus nonwords).</li>
-<li><b>The region:</b> four occipital labels pooled over both hemispheres: cuneus, lateral occipital, lingual and pericalcarine (pericalcarine holds most of primary visual cortex).</li>
-<li><b>The rule:</b> PASS if the highest z anywhere in that pooled region is above 5.</li>
-<li><b>NNC003:</b> peak z 13.44, 569 voxels above 3.1, <b>PASS</b>.</li>
+<li><b>Button press:</b> Fitted from logged key presses in tasks with recorded responses (such as ALM semantic/rhyme), with task blocks included in the same model. Tests dorsal (upper half) precentral and postcentral gyri in each hemisphere, with cerebellar counts reported for reference. To infer a dominant hemisphere, the stronger side must have at least 20 suprathreshold voxels, at least 20 more than the weaker side, and at least 1.5 times its count. An indeterminate result yields WARN when response hand is unrecorded and FAIL when a hand is recorded; a clear mismatch against recorded hand yields FAIL. Session-level hand logs override participant defaults.</li>
+<li><b>Sound:</b> Average of intact and degraded speech versus fixation in the auditory localizer, evaluated in bilateral Heschl's gyrus (FreeSurfer transverse temporal). PASS requires peak z &gt; 4 on both sides. A failed sound check means the auditory language contrast should not be trusted until acoustic delivery is verified.</li>
+<li><b>Visual:</b> Average of sentences and nonwords versus fixation in the reading localizer, evaluated across pooled bilateral occipital labels (cuneus, lateral occipital, lingual, pericalcarine). PASS requires peak z &gt; 5.</li>
 </ul>
 
 <h4>Block GLS and repeatability</h4>
-<p>Updated reports show an experimental generalized least squares (GLS) analysis before the original results. It models noise over time and gives each repeated condition its own component of variability. The model estimates uncertainty from differences among blocks. Only locations with data in every run appear on these maps. The earlier AR(1) surface maps can use fewer runs at some vertices.</p>
-<p>Read the two tails of the synthetic stress test separately. A ratio of 1 means the observed fraction matches the reference rate for that test. A low ratio suggests conservative scores. Mirrored blocks make the production stress test sensitive to early versus late differences, while the main task contrast compares condition averages. Simulations test the actual design under several assumptions. The run t map estimates variability across repeated runs, which may share visit effects. Look for disagreement across runs, visits and models before interpreting any signal. Every displayed threshold is exploratory.</p>
-<h4>Shuffle tests for the original AR models</h4>
-<p>Each of 100 draws adds a shuffled block contrast to the real design, retaining recorded presses and instructions where available. The analysis samples up to 8,192 voxels and up to 4,096 vertices per hemisphere. The same samples are used for real and shuffled labels. Volume diagnostics use AR(1) and AR(3), and surface diagnostics use AR(1). Reports from earlier runs may show fewer tasks or different sampling.</p>
-<p>WARN means the <b>mean</b> fraction above z &gt; 3.1 exceeds twice the nominal one-sided 0.097%. The median and 95th percentile describe variation across draws. This procedure checks calibration. It cannot establish a corrected p value for an individual patch of cortex.</p>
-<p>The production block table estimates one response per block and averages runs within visit. The sign check flips entire visits together across the family of contrasts. With two visits the smallest possible two-sided p is 0.5. Correlated stimulus order, motion, sensory input, and effort can recur across visits.</p>
-<p>For resting maps, the revised analysis removes the seed and a 5 mm mesh buffer from spatial comparisons. It checks signal loss separately in rest and task data. Repeated runs within one visit measure short-term consistency only.</p>
+<p>The report presents the Block GLS temporal uncertainty analysis ahead of the original AR(1) summary. Block GLS estimates a pooled cross-hemisphere temporal covariance shape (white noise, AR terms, Gaussian kernels, and per-condition block components) and scales variance from block-level residuals. Only voxels or vertices with coverage in every run of a task are included in GLS and run-t maps, whereas original AR(1) surface maps pool available runs per vertex.</p>
+<ul>
+<li>Read the positive and negative tails of the GLS synthetic stress test separately. A ratio near 1 means the observed exceedance fraction matches the nominal reference rate; values below 1 indicate conservative statistics.</li>
+<li>Because ProdLoc uses mirrored block ordering, the main task contrast compares condition averages while shuffled block labels primarily stress early-versus-late differences.</li>
+<li>Simulations test each task's actual design and nuisance matrix under independent Gaussian innovations with several serial-dependence and random-effect structures.</li>
+<li>When a task has repeated runs, the run-level t map estimates variability across runs. Runs collected in the same visit can share visit-level shifts, so within-visit agreement does not guarantee between-visit stability.</li>
+</ul>
+
+<h4>AR shuffle tests and production block checks</h4>
+<ul>
+<li><b>AR(1)/AR(3) synthetic draws:</b> For each original task model, 100 draws append a shuffled block contrast to the real design (retaining recorded presses and instructions) across up to 8,192 common voxels (AR(1) and AR(3)) and up to 4,096 vertices per hemisphere (AR(1)). WARN triggers when the mean fraction above z &gt; 3.1 exceeds twice the nominal one-sided rate (0.097%). This checks calibration; it does not yield a corrected p-value for a selected cluster.</li>
+<li><b>Production block table:</b> Estimates unsmoothed, area-weighted responses per block in native anatomical regions and averages runs within visit. A sign check flips whole visits across contrasts; with two visits, the minimum possible two-sided p-value is 0.5.</li>
+<li><b>Regional alignment and dropout:</b> Reports local signal dropout fractions and sensitivity of cortical sampling to small single-axis shifts.</li>
+</ul>
 
 <h4>Timing tests</h4>
-<ul>
-<li><b>The question:</b> are the task event times correctly lined up with the scans? The task program starts on the scanner's trigger, and we assume that trigger marks the first saved volume (shift 0).</li>
-<li><b>How it works:</b> the model is refit with all event times moved earlier or later by half-TR steps: −4.52, −3.39, −2.26, −1.13, 0, +1.13, +2.26, +3.39, +4.52 s. For each, it takes the 500 highest z values in the brain and averages them. The shift with the highest average fits best.</li>
-<li><b>What to expect:</b> 0 s, or slightly negative (−1 to −2 s). Slightly negative is normal because real BOLD responses often rise a bit earlier than the SPM HRF assumes. A best shift near +2.26 s would mean we're off by a whole volume; a best shift at the edge of the range would mean something's badly wrong. The code doesn't assign PASS or FAIL here.</li>
-<li><b>NNC003:</b> reading 0.00 s, rhyme −1.13 s, sentence completion −1.13 s, semantic −2.26 s (but −1.13 s scores 7.98 against 7.99, a tie). All consistent with correct timing. The full scores by shift are in the "detail" column.</li>
-</ul>
-<h4>If your advisor asks</h4>
-<dl>
-<dt>Does passing the positive controls mean the language maps are right?</dt><dd>No. It means the basic chain works in this session: the person did the task, the stimuli reached them, the timing and registration are roughly right. It says nothing about whether a particular language spot is real.</dd>
-<dt>Does "10.4x" mean 10% of the brain is false positive?</dt><dd>No. It means 1.01% of brain voxels passed by chance, which is 10.4 times the 0.1% expected.</dd>
-<dt>Why not just switch to AR(3)?</dt><dd>Because it made the excess worse for all three tasks, so the noise model isn't where the problem is.</dd>
-<dt>What would improve inference?</dt><dd>Use a prespecified statistic and more independent visits. The current shuffled design is a stress test. It cannot supply a valid corrected threshold for a selected location.</dd>
-</dl>
+<p>Refits task models with event onsets shifted in half-TR steps from −2 TR to +2 TR and averages the top 500 z-values in the brain at each shift. The peak normally falls at 0 s or slightly negative (around −1 to −2 s when real BOLD rises slightly faster than the SPM HRF). A peak near +1 TR or at the edge of the tested grid flags a likely trigger or onset alignment problem.</p>
 
-<h3 id="r-checkfigs">The three check figures</h3>
-<figure class="half"><a href="../validation/sub-NNC003/sub-NNC003_check-buttonpress.png"><img src="../validation/sub-NNC003/sub-NNC003_check-buttonpress.png" alt="Button press check"></a><figcaption>sub-NNC003_check-buttonpress.png. The sound and visual figures below use the same layout.</figcaption></figure>
-<figure class="half"><a href="../validation/sub-NNC003/sub-NNC003_check-sound.png"><img src="../validation/sub-NNC003/sub-NNC003_check-sound.png" alt="Sound check"></a><figcaption>sub-NNC003_check-sound.png</figcaption></figure>
-<figure class="half"><a href="../validation/sub-NNC003/sub-NNC003_check-visual.png"><img src="../validation/sub-NNC003/sub-NNC003_check-visual.png" alt="Visual check"></a><figcaption>sub-NNC003_check-visual.png</figcaption></figure>
-<div class="say"><b>In one breath:</b> Each figure is the whole-brain z-map for one positive-control contrast, shown on three slices through the person's T1w scan. They're for a quick look; the PASS/FAIL comes from the numbers in the table, not from these pictures.</div>
-<h4>What you're looking at</h4>
+<h3 id="r-checkfigs">Positive-control slice figures</h3>
+<div class="say"><b>Summary:</b> Three orthogonal T1w slices (coronal, sagittal, axial) showing the whole-brain z-map for each positive-control contrast. PASS/FAIL comes from the ROI table, not from these slices.</div>
 <ul>
-<li>Three slices, left to right: coronal (a front-facing slice, at a fixed front-back position y), sagittal (a side slice, at a fixed left-right position x) and axial (a horizontal slice, at a fixed height z). The numbers under each slice are its position in millimetres in the T1w scan's coordinates.</li>
-<li>L and R mark the person's left and right; in the coronal and axial slices, the person's left is on the left of the screen.</li>
-<li>White crosshair lines show where the other two slices cut through this one.</li>
-<li>Colors: red to yellow for positive z, blue to cyan for negative z, nothing shown between −3.1 and 3.1. The color bar runs to ±12 and anything stronger is drawn at full brightness.</li>
-<li>Titles: "button press &gt; baseline", "any sound &gt; fixation", "written stimuli &gt; fixation".</li>
+<li>Left to right: coronal (y), sagittal (x), and axial (z) slices in native T1w millimetre coordinates, with L/R orientation markers and white crosshairs marking the intersection of the three planes.</li>
+<li>Warm colors (red to yellow) show z &gt; 3.1; cool colors (blue to cyan) show z &lt; −3.1; values saturate at ±12. Only positive z counts toward positive controls.</li>
+<li>Slice coordinates are selected automatically at the center of the largest whole-brain cluster, not forced through the tested ROI, and ROI boundaries are not drawn. Always verify PASS/FAIL from the numerical table.</li>
 </ul>
-<h4>How to read them</h4>
-<ul>
-<li>The slice positions are picked automatically, at the center of the largest blob in the whole map. They are <b>not</b> chosen to pass through the region being tested, and there are no outlines of the test regions. So a figure can look empty in the test region and still pass (the voxels are on other slices), or look convincing and still fail.</li>
-<li>Blue patches are negative z (fixation higher than the task), not outlines. Only positive z counts for the checks.</li>
-<li>NNC003 cuts: button press y = −32, x = +29, z = −40 (low enough to show the cerebellum); sound y = −41, x = +8, z = −18 (these miss Heschl's gyrus, so the sound figure doesn't show the failed region well); visual y = −34, x = +7, z = −34. The visual figure has large blue regions; they don't affect the check.</li>
-</ul>
-<h4>If your advisor asks</h4>
-<dl>
-<dt>Why does the sound figure not show the auditory cortex clearly?</dt><dd>Because the slices are placed automatically at the biggest blob anywhere, not at Heschl's gyrus. This is a weakness of the figure; a better version would cut through the test region and outline it.</dd>
-</dl>
 
 <h3 id="r-summary">Activation summary table</h3>
-<div class="say"><b>In one breath:</b> One row per contrast. For each it gives how many voxels pass z &gt; 3.1, the strongest z, how left- or right-sided the activity is in language regions, and how much passes in the two areas we care about for surgery: the right precentral gyrus and each temporal lobe.</div>
-<h4>What you're looking at, column by column</h4>
-<p>All counts are voxels with z <i>above</i> 3.1 (negative z isn't counted), inside the brain mask, on the 5 mm smoothed map. One voxel is about 2.6 × 2.6 × 2.6 mm, roughly 18 cubic millimetres, so 100 voxels is about 1.8 cubic centimetres. Regions come from the person's own FreeSurfer labels, resampled onto the functional grid.</p>
+<div class="say"><b>Summary:</b> One row per contrast from the 5 mm smoothed native T1w AR(1) model, reporting suprathreshold voxel counts, peak z, laterality indices, and counts in key anatomical ROIs.</div>
+<p>Counts include voxels with z &gt; 3.1 inside the brain mask. Regions are defined from the participant's FreeSurfer Desikan–Killiany parcellation resampled to the functional grid. The full TSV on disk (<code>derivatives/firstlevel/sub-&lt;label&gt;/sub-&lt;label&gt;_summary.tsv</code>) includes additional per-ROI columns, ventral precentral counts, and high-pass filter attenuation diagnostics.</p>
 <table>
-<tr><th>Column</th><th>What it means</th></tr>
-<tr><td>task, contrast</td><td>Which task and which comparison. "gt" means "greater than": <code>sprod_gt_wprod</code> is sentence production minus word production.</td></tr>
-<tr><td>runs</td><td>How many runs were fitted together. Every NNC003 task has 1.</td></tr>
-<tr><td>fd_spikes</td><td>How many volumes moved more than 0.9 mm from the previous volume. Each gets its own regressor, which effectively removes that volume. NNC003 has one, in the ALM semantic run (1.03 mm).</td></tr>
-<tr><td>nvox_z&gt;3.1</td><td>Voxels in the whole brain with z above 3.1.</td></tr>
-<tr><td>peak_z</td><td>The highest z in the whole brain.</td></tr>
-<tr><td>LI_all</td><td>Laterality index over all language regions together (inferior frontal gyrus, middle frontal gyrus, lateral temporal cortex, supramarginal gyrus, precentral gyrus, insula): (left voxels − right voxels) ÷ (left + right). +1 means all on the left, −1 all on the right, 0 balanced. Left blank if fewer than 10 voxels pass on both sides together, because a ratio of tiny counts is meaningless.</td></tr>
-<tr><td>LI_IFG</td><td>The same for the inferior frontal gyrus only (pars opercularis, triangularis and orbitalis: Broca's area and its neighbor).</td></tr>
-<tr><td>LI_temporal</td><td>The same for lateral temporal language cortex: superior and middle temporal gyri, the bank of the superior temporal sulcus, and the temporal pole.</td></tr>
-<tr><td>nvox_R_precentral, peakz_R_precentral</td><td>Voxels above 3.1 in the right precentral gyrus (the whole gyrus, motor cortex), and the highest z there. The peak is reported even when no voxel passes, so 0 voxels with a peak of 2.38 is consistent.</td></tr>
-<tr><td>nvox / peakz _L_temporal_lobe, _R_temporal_lobe</td><td>The same for the whole temporal lobe on each side: all nine FreeSurfer temporal labels, including the lower parts (fusiform, inferior temporal, parahippocampal, entorhinal) and Heschl's gyrus. This is wider than the "temporal" region used for LI.</td></tr>
-<tr><td>run_dice</td><td>When a task has two or more runs, how much the runs' maps overlap (see Dice below). Blank for NNC003, since every task has one run.</td></tr>
+<tr><th>Column</th><th>Definition</th></tr>
+<tr><td>task, contrast</td><td>Task name and comparison (<code>gt</code> means "greater than").</td></tr>
+<tr><td>runs</td><td>Number of runs pooled for the task.</td></tr>
+<tr><td>fd_spikes</td><td>Count of volumes with FD &gt; 0.9 mm given individual spike regressors.</td></tr>
+<tr><td>nvox_z&gt;3.1</td><td>Whole-brain voxel count with z &gt; 3.1.</td></tr>
+<tr><td>peak_z</td><td>Maximum z-value inside the brain mask.</td></tr>
+<tr><td>LI_all</td><td>Laterality index across pooled language ROIs (IFG, MFG, lateral temporal, supramarginal, precentral, insula): (L − R) / (L + R), ranging from +1 (left) to −1 (right). Blank when L + R &lt; 10 voxels.</td></tr>
+<tr><td>LI_IFG</td><td>Laterality index for inferior frontal gyrus (pars opercularis, triangularis, orbitalis).</td></tr>
+<tr><td>LI_temporal</td><td>Laterality index for lateral temporal cortex (superior/middle temporal gyri, banks of STS, temporal pole).</td></tr>
+<tr><td>nvox_R_precentral, peakz_R_precentral</td><td>Suprathreshold count and peak z in right precentral gyrus.</td></tr>
+<tr><td>nvox / peakz _L_temporal_lobe, _R_temporal_lobe</td><td>Suprathreshold count and peak z across all nine FreeSurfer temporal labels per hemisphere.</td></tr>
+<tr><td>run_dice</td><td>Run-to-run Dice overlap at z &gt; 3.1 when two or more runs exist; blank for single-run tasks.</td></tr>
 </table>
-<p>The full table on disk (<code>derivatives/firstlevel/sub-NNC003/sub-NNC003_summary.tsv</code>) has more columns than the page shows: counts, peaks and LI for every language region on both sides, the lower (ventral) half of the precentral gyrus (where face and larynx motor control sits), and a column measuring how much the drift removal weakens each contrast.</p>
-<h4>The contrasts</h4>
+
+<h4>Task contrasts</h4>
 <table>
-<tr><th>Task</th><th>Contrast</th><th>What it compares</th></tr>
-<tr><td>readinglocalizer</td><td>sentence_gt_nonword</td><td>Reading sentences versus reading strings of made-up words (one word at a time). Finds the core language network.</td></tr>
-<tr><td>auditorylocalizer</td><td>intact_gt_degraded</td><td>Listening to normal speech versus acoustically garbled speech. The same network from spoken input. Untrustworthy for NNC003 because of the earbuds.</td></tr>
-<tr><td>almsemanticvisual</td><td>language_gt_control</td><td>Deciding whether two words are related in meaning versus whether two symbol strings are identical (press if yes). Meaning-related language areas.</td></tr>
-<tr><td>almrhymevisual</td><td>language_gt_control</td><td>Deciding whether two made-up words rhyme versus the same symbol task. Sound-structure (phonological) areas.</td></tr>
-<tr><td>almsentencecompletion</td><td>task_gt_control</td><td>Silently thinking of the missing last word of a sentence versus looking at scrambled text.</td></tr>
-<tr><td>production (ProdLoc)</td><td>sprod_gt_fix, wprod_gt_fix, artic_gt_fix</td><td>Each speaking condition versus looking at a fixation cross. sprod: silently describe a pictured event in a sentence. wprod: silently name the pictured objects as a list. artic: silently say nonwords. All speech in this dataset was silent ("covert"): no movement, no sound.</td></tr>
-<tr><td>production</td><td>sprod_gt_wprod</td><td>Sentence versus word production: building sentence structure.</td></tr>
-<tr><td>production</td><td>wprod_gt_artic</td><td>Naming objects versus saying nonwords: finding words, beyond just planning speech sounds.</td></tr>
-<tr><td>production</td><td>sprod_gt_scomp</td><td>Producing versus reading a sentence.</td></tr>
-<tr><td>production</td><td>scomp_gt_wcomp</td><td>Reading a sentence versus reading a word list.</td></tr>
-<tr><td>production</td><td>sprod_gt_evsem</td><td>Covert sentence generation versus picture judgment. Picture sets can differ by visit. Button responses and other task demands also differ.</td></tr>
-<tr><td>production</td><td>artic_gt_wcomp</td><td>Covert nonword articulation versus reading word lists. Item counts, familiarity and effort can differ between conditions.</td></tr>
-<tr><td>production</td><td>speech_gt_comprehension</td><td>The average of the three speaking conditions minus the average of the two reading conditions.</td></tr>
+<tr><th>Task</th><th>Contrast</th><th>Comparison</th></tr>
+<tr><td>readinglocalizer</td><td><code>sentence_gt_nonword</code></td><td>Reading sentences vs nonword strings.</td></tr>
+<tr><td>auditorylocalizer</td><td><code>intact_gt_degraded</code></td><td>Listening to intact vs degraded speech.</td></tr>
+<tr><td>almsemanticvisual</td><td><code>language_gt_control</code></td><td>Semantic relatedness judgment vs symbol matching.</td></tr>
+<tr><td>almrhymevisual</td><td><code>language_gt_control</code></td><td>Nonword rhyme judgment vs symbol matching.</td></tr>
+<tr><td>almsentencecompletion</td><td><code>task_gt_control</code></td><td>Covert sentence completion vs scrambled text.</td></tr>
+<tr><td>almwordgeneration</td><td><code>task_gt_control</code></td><td>Covert word generation vs symbol viewing.</td></tr>
+<tr><td>production (ProdLoc)</td><td><code>sprod_gt_fix</code>, <code>wprod_gt_fix</code>, <code>artic_gt_fix</code></td><td>Covert sentence production, word production, or nonword articulation vs fixation.</td></tr>
+<tr><td>production</td><td><code>sprod_gt_wprod</code></td><td>Covert sentence production vs word list production.</td></tr>
+<tr><td>production</td><td><code>wprod_gt_artic</code></td><td>Covert object naming vs nonword articulation.</td></tr>
+<tr><td>production</td><td><code>sprod_gt_scomp</code></td><td>Covert sentence production vs sentence reading.</td></tr>
+<tr><td>production</td><td><code>scomp_gt_wcomp</code></td><td>Sentence reading vs word-list reading.</td></tr>
+<tr><td>production</td><td><code>sprod_gt_evsem</code></td><td>Covert sentence production vs indoor/outdoor picture judgment (stimulus sets and button responses can differ).</td></tr>
+<tr><td>production</td><td><code>artic_gt_wcomp</code></td><td>Covert nonword articulation vs word-list reading (item counts and effort can differ).</td></tr>
+<tr><td>production</td><td><code>speech_gt_comprehension</code></td><td>Mean of the three production conditions minus mean of the two reading conditions.</td></tr>
+<tr><td>syllableseq</td><td><code>sequence_gt_unit</code>, <code>sequence_gt_rest</code>, <code>unit_gt_rest</code></td><td>Covert whole-sequence vs single-syllable repetition, and each condition vs rest.</td></tr>
 </table>
-<h4>What NNC003 shows</h4>
-<ul>
-<li><b>Language is left-lateralized.</b> LI_all is positive for every language contrast with enough voxels: 0.75 reading, 0.49 auditory, 0.49 semantic, 0.66 rhyme, 0.63 sentence completion, 0.71 sentence vs word production. In the inferior frontal gyrus the LI ranges 0.43 to 0.90.</li>
-<li><b>Right precentral gyrus</b> (a planning target): little task activity. The most is in sentence completion (69 voxels, peak 5.43) and sprod vs evsem (47 voxels, peak 5.54); the speaking conditions versus fixation give only 8 to 30 voxels. Nonword articulation, the most motor-like condition, gives 8 voxels on the right against 149 on the left (in the full table). Remember the speech was silent, so these aren't the responses to real mouth movement.</li>
-<li><b>Temporal lobes</b> (the other planning target): activity on both sides, more on the left for most contrasts. For example sentence production versus fixation gives 505 voxels left and 401 right; ALM semantic 238 left and 46 right.</li>
-<li><b>Blank LI cells:</b> fewer than 10 voxels passed in those regions on both sides combined. For example wprod_gt_artic has 2,897 voxels in the brain but almost none in the language regions; its activity is in the lower temporal lobe (fusiform and inferior temporal gyri: 201 left, 190 right), which fits object recognition from the pictures.</li>
-<li><b>scomp_gt_wcomp</b> has only 83 voxels: reading a sentence versus a word list barely differs in this one run.</li>
-</ul>
-<h4>If your advisor asks</h4>
-<dl>
-<dt>Why count voxels instead of measuring effect size?</dt><dd>It's a simple, standard way to summarize lateralization, used in many clinical fMRI papers. Its weakness is that it depends on the threshold. A threshold-free LI (for example, comparing the average z in the left and right region) would be a good addition.</dd>
-<dt>Is 0.5 strongly lateralized?</dt><dd>Conventionally LI above 0.2 is called left-dominant, below −0.2 right-dominant, and in between bilateral. By that rule NNC003 is left-dominant for language.</dd>
-<dt>Why is the right precentral number so small when speech uses both sides?</dt><dd>Covert speech activates motor cortex much less than real speech. Silent speech mostly shows planning areas, and those are more left-sided. An overt (spoken aloud or mouthed) task or an orofacial movement localizer would test right precentral motor cortex directly.</dd>
-</dl>
 
-<h3 id="r-overlap">Cross-task overlap table</h3>
-<div class="say"><b>In one breath:</b> For each pair of main language contrasts, how much their above-threshold voxels overlap, from 0 (none) to 1 (identical). Tasks that use the same network should overlap; NNC003's semantic and rhyme maps overlap the most (0.42), and the auditory map overlaps almost nothing, as expected if the sound didn't get through.</div>
+<h3 id="r-overlap">Cross-task overlap</h3>
+<div class="say"><b>Summary:</b> Pairwise Dice overlap among main language contrasts at z &gt; 3.1 (positive tail only).</div>
+<p>Dice = 2 × |A ∩ B| / (|A| + |B|), ranging from 0 (no overlap) to 1 (identical). Dice is sensitive to map extent: two maps of very different size can have low Dice even when one falls largely inside the other. Inspect the surface panels alongside Dice to see whether core peaks coincide.</p>
+
+<h3 id="r-surface">Surface maps: reading a panel</h3>
+<div class="say"><b>Summary:</b> Six orthographic views of the participant's native pial surface showing warm (positive z) and cool (negative z) clusters, with diagonal gray hatching over missing, weak-signal, or partially covered cortex.</div>
 <ul>
-<li><b>Dice coefficient:</b> 2 × (voxels above 3.1 in both maps) ÷ (voxels above 3.1 in map A + voxels above 3.1 in map B). Two identical maps give 1; maps with no common voxel give 0. Only positive z counts.</li>
-<li>The pairs are the six main language contrasts: reading, auditory, semantic, rhyme, sentence completion, and sentence vs word production. (Word generation would be a seventh, but NNC003 didn't do it.)</li>
-<li><b>NNC003:</b> semantic–rhyme 0.42, rhyme–sentence completion 0.34, semantic–sentence completion 0.30, the reading pairs 0.19 to 0.23, the ProdLoc pairs 0.10 to 0.19, and every auditory pair 0.01 to 0.05.</li>
-<li>Read Dice carefully: it depends on how big each map is, and two maps of very different size can't overlap much even if one sits entirely inside the other. Perfect overlap isn't expected even between two good language maps, because each task adds its own non-language demands (vision, decisions, button presses) and has its own chance spots. What matters more is whether the strongest blobs coincide, which the surface maps show better than one number.</li>
+<li><b>Pair layout:</b> Each contrast displays the 5 mm smoothed map on the left and the unsmoothed volume map on the right.</li>
+<li><b>Six views (shared mm-per-pixel scale):</b> Left lateral (anterior left), Right lateral (anterior right), Left medial (anterior right), Right medial (anterior left), Dorsal/Top (anterior left, right hemisphere up), and Ventral/Bottom (anterior left, left hemisphere up).</li>
+<li><b>Geometry and shading:</b> Full-resolution native pial surface in native T1w coordinates (not inflated or normalized). Gray shading encodes FreeSurfer sulcal depth (lighter on gyral crowns, darker in sulci) plus directional lighting. The flat gray midline patch is the non-cortical medial wall.</li>
+<li><b>Color scale:</b> Warm colors from z = +3.1 (dark red) to +10 (yellow-white); cool colors from z = −3.1 (dark blue) to −10 (cyan-white); |z| ≤ 3.1 is uncolored.</li>
+<li><b>Hatching:</b> Diagonal gray stripes (4 mm spacing) flag cortex with missing data, weak BOLD signal (below 40% of cortical median), or incomplete run coverage. Stripes remain visible over active vertices so coverage warnings are never obscured.</li>
+<li><b>Sampling:</b> Volume z-maps are sampled at six evenly spaced depths between the white and pial surfaces and averaged per vertex. Native surface GLM and GLS maps are fitted directly on the surface mesh.</li>
+<li><b>Interpretation:</b> Sulcal walls are partially hidden on pial surfaces. Compare smoothed and unsmoothed panels to check whether a cluster is localized or blurred across a sulcus. Cool clusters against fixation often reflect default-mode regions more active at rest rather than task suppression.</li>
 </ul>
 
-<h3 id="r-surface">Surface maps: how to read a panel</h3>
-<figure><a href="../surface/sub-NNC003/sub-NNC003_task-production_contrast-sprod_gt_fix_surface.png"><img src="../surface/sub-NNC003/sub-NNC003_task-production_contrast-sprod_gt_fix_surface.png" alt="Sentence production versus fixation on the surface, 5 mm smoothed"></a><figcaption>sub-NNC003_task-production_contrast-sprod_gt_fix_surface.png, the 5 mm smoothed version. On the report page the unsmoothed version sits to its right.</figcaption></figure>
-<div class="say"><b>In one breath:</b> This is one contrast's z-map drawn on the person's own folded cortex, seen from six directions. Red-yellow means the task was higher, blue means the comparison condition was higher, gray means below threshold, and striped gray means there's no reliable data there, so we can't say anything.</div>
-<h4>What you're looking at</h4>
-<ul>
-<li><b>Title:</b> participant, contrast name, and whether it's the 5 mm smoothed or the unsmoothed map. The report page shows the two side by side: smoothed on the left, unsmoothed on the right.</li>
-<li><b>Six views, in three rows:</b>
-<ul>
-<li>Left lateral: the left hemisphere from the left side. The front of the brain is on the left of the picture.</li>
-<li>Right lateral: the right hemisphere from the right side. The front is on the right.</li>
-<li>Left medial: the inner (midline) face of the left hemisphere, seen with the right hemisphere removed. The front is on the right.</li>
-<li>Right medial: the inner face of the right hemisphere. The front is on the left.</li>
-<li>Top, "right hemisphere up": looking down from above, the front of the brain on the left, the right hemisphere at the top of the picture.</li>
-<li>Bottom, "left hemisphere up": looking up from below, the front on the left, the left hemisphere at the top. This view shows the underside of the temporal and frontal lobes.</li>
-</ul></li>
-<li>All six views use the same scale (millimetres per pixel), so sizes can be compared between views.</li>
-<li><b>The surface</b> is the pial surface (outer edge of the cortex) from this person's FreeSurfer reconstruction, at full resolution, in the T1w scan's coordinates. It's not inflated, smoothed, simplified or fitted to a template, so what you see is the actual shape of this person's brain. The flat gray area in the middle of the medial views is the cut through the midline (corpus callosum and deep structures), where there's no cortex.</li>
-<li><b>Gray shading:</b> lighter on the crowns of gyri (the ridges), darker in sulci (the grooves), based on FreeSurfer's sulcal depth, plus lighting from the viewing direction to show the 3D shape. It's anatomy only.</li>
-<li><b>Colors:</b> the cold-hot scale. Positive z goes dark red at 3.1, through red and orange, to yellow-white at 10. Negative z goes dark blue at −3.1 to cyan-white at −10. Values beyond ±10 are drawn at the end color. Anything between −3.1 and +3.1 isn't colored.</li>
-<li><b>Hatching</b> (dark gray stripes, 4 mm apart): cortex where there's no data or the BOLD signal is weak. "No data" means the point is mostly outside the analysis's brain mask. "Weak signal" means the average BOLD image there is below 40% of the typical level, usually because of signal loss near the air in the sinuses and ear canals. In hatched areas, gray means "unknown", not "no activation". If a hatched point does have z above 3.1, it's colored anyway (color wins over hatching).</li>
-</ul>
-<h4>How it was made</h4>
-<ol>
-<li>The GLM produced a z-map in the volume (voxels), on the T1w grid at 2.6 mm.</li>
-<li>For each vertex of the surface, the z value was sampled at 6 depths evenly spaced between the white surface and the pial surface, interpolating between neighboring voxels, and the 6 values were averaged. This keeps the sampling inside the cortex instead of picking up fluid or white matter.</li>
-<li>The value was drawn on the pial surface with our own renderer (an orthographic camera, meaning no perspective, so nothing looks bigger for being closer).</li>
-</ol>
-<p>The surfaces were checked: 92 to 94% of points halfway through the cortex land in the right hemisphere's cortex according to FreeSurfer's segmentation (about 50% after shifting the surface by 3 mm, so the test is sensitive), sampled z matched the voxel underneath (correlation 0.98), and the orientation is correct.</p>
-<h4>How to read it</h4>
-<ul>
-<li><b>About half the cortex is hidden.</b> The cortex is folded, and the walls of the sulci face each other, so a pial view shows only the crowns and the edges of the grooves. A blob that seems to stop at the lip of a sulcus probably continues down into it. The 3D viewer lets you turn the brain, but it can't unfold it either.</li>
-<li><b>Compare smoothed and unsmoothed.</b> A real effect usually appears in both, smaller and patchier when unsmoothed. A blob that exists only in the smoothed map is either weak or has been spread there from a neighbor (for example from the opposite bank of a sulcus or from the other side of the midline).</li>
-<li><b>Big yellow areas in the back of the brain</b> in task-versus-fixation maps are visual cortex: the task had pictures or text, fixation didn't. That's expected.</li>
-<li><b>Blue isn't "deactivation" in a clinical sense.</b> It means the comparison condition gave more signal. Against fixation, blue often appears in the "default mode" regions that are more active at rest.</li>
-<li><b>Threshold:</b> |z| &gt; 3.1 uncorrected, with more chance spots than that implies (see the shuffle tests). Isolated small spots should be treated as possibly chance.</li>
-</ul>
-<h4>What this example shows</h4>
-<p>Sentence production versus fixation: strong visual cortex at the back of both hemispheres (looking at pictures), left motor and premotor cortex and the supplementary motor area on the top of the medial surface (speech planning), several left frontal and temporal spots, and very little on the right lateral surface apart from visual cortex. In the bottom view, the underside of the frontal lobe and front of the temporal lobes are hatched (signal loss); the lower occipital and back of the temporal lobe are strongly active.</p>
-<h4>If your advisor asks</h4>
+<h3 id="r-maps">Expected task patterns</h3>
 <dl>
-<dt>Why not an inflated or flattened surface?</dt><dd>Inflation shows the hidden sulci, but the shape no longer looks like the real brain, which matters for surgical planning where the surgeon sees the real gyri. We chose the real shape and accept that about half of the cortex is out of sight in each view. The surfaces themselves support inflation if we want to add it.</dd>
-<dt>Is the surface z still a proper z-statistic?</dt><dd>It's an average of nearby voxel z values. It's a faithful display of the volume result, but the statistics were done in the volume, not on the surface.</dd>
-<dt>How accurate is the location?</dt><dd>The data are 2.6 mm voxels, smoothed by 5 mm in one version. After distortion correction and alignment, NNC003's residual shift is about 0.5 mm in precentral cortex and under 1 mm in the lateral temporal lobe (our own test, accurate to about 0.5 to 1 mm). So think in terms of several millimetres, not single millimetres.</dd>
-</dl>
-
-<h3 id="r-maps">Surface maps: each task for NNC003</h3>
-<p>The report shows eight maps for NNC003 (nine for participants who did word generation). For each: what to expect, and what NNC003 shows. Open each pair on the report page next to this text.</p>
-<dl>
-<dt>Reading localizer: sentences &gt; nonwords</dt><dd>Expected: left inferior frontal gyrus and left lateral temporal cortex (the core language network), little on the right. NNC003: exactly that pattern, small but clear: left inferior frontal, left middle and superior temporal, left precentral, and the left supplementary motor area. Almost nothing on the right. LI 0.75. Note this run's shuffle test was weak (real count below the shuffles' 95th percentile), so the strongest blobs are what to trust.</dd>
-<dt>Auditory localizer: intact &gt; degraded speech</dt><dd>Expected: superior temporal cortex on both sides, more on the left. NNC003: one small left superior temporal blob, one left precentral spot, and almost nothing else. Treat as failed because the sound check failed.</dd>
-<dt>ALM semantic: language &gt; control</dt><dd>Expected: left frontal and temporal language areas, plus areas for decisions and attention. NNC003: the strongest map: large left inferior frontal, left temporal (along the superior temporal sulcus), left supplementary motor area, with some right frontal activity. There's also a lot of blue, in the medial frontal cortex, precuneus and right parietal cortex. These are default-mode regions, more active during the easy symbol-matching control. LI 0.49. This run had the one motion spike (1.03 mm), which the model removed.</dd>
-<dt>ALM rhyme: language &gt; control</dt><dd>Expected: left inferior frontal and premotor cortex, supramarginal gyrus (sound-based processing). NNC003: left-lateralized (LI 0.66), with 1,811 voxels and a peak of 11.8.</dd>
-<dt>ALM sentence completion: task &gt; control</dt><dd>Expected: left frontal and temporal language areas, left premotor. NNC003: strong and left-lateralized (LI 0.63, IFG 0.67, temporal 0.92). This map also has the most right-precentral activity of any task (69 voxels).</dd>
-<dt>ProdLoc: sentence production &gt; fixation</dt><dd>See the worked example above.</dd>
-<dt>ProdLoc: nonword articulation &gt; fixation</dt><dd>Expected: speech motor planning: ventral precentral gyrus (face and larynx), supplementary motor area, both sides for real speech. NNC003: a long strip along the left precentral gyrus, the left supplementary motor area, visual cortex, and almost nothing on the right precentral gyrus. With silent speech, this is mostly the left-sided planning component.</dd>
-<dt>ProdLoc: sentence &gt; word production</dt><dd>Expected: left frontal and temporal areas involved in building sentences. Weakest and least trustworthy contrast: ProdLoc's shuffle test was the worst (10.4 times expected). NNC003: 1,674 voxels, LI 0.71. Treat its details as uncertain until a second run confirms them.</dd>
+<dt>Reading (sentences &gt; nonwords)</dt><dd>Typically recruits left inferior frontal gyrus and left lateral temporal cortex, with weaker or absent right-hemisphere activity in left-dominant participants.</dd>
+<dt>Auditory (intact &gt; degraded)</dt><dd>Typically recruits bilateral superior temporal cortex, often stronger on the left. Interpret only if the bilateral sound positive control passes.</dd>
+<dt>ALM semantic and ALM rhyme (language &gt; control)</dt><dd>Recruit left inferior frontal, temporal, and premotor/parietal language areas; cool regions frequently appear in default-mode cortex more active during the symbol-matching baseline.</dd>
+<dt>ALM sentence completion and word generation (task &gt; control)</dt><dd>Recruit left-dominant or bilateral frontal, premotor, and temporal language regions.</dd>
+<dt>ProdLoc (production vs fixation or visual controls)</dt><dd>Fixation contrasts include strong visual cortex activation from pictures/text. Speech production and articulation recruit left (and variably right) premotor/precentral cortex and supplementary motor area; covert speech typically elicits weaker primary motor activity than overt speech. <code>sprod_gt_wprod</code> targets syntactic/sentence-level frontal and temporal regions and is sensitive to noise in single-run data.</dd>
+<dt>Syllable sequencing (sequence &gt; unit, vs rest)</dt><dd>Targets bilateral/left premotor, supplementary motor, inferior frontal, and auditory-motor integration areas involved in sequencing speech units.</dd>
 </dl>
 
 <h3 id="r-myelin">Myelin map (T1w/T2w)</h3>
-<figure><a href="../surface/sub-NNC003/sub-NNC003_desc-myelin_surface.png"><img src="../surface/sub-NNC003/sub-NNC003_desc-myelin_surface.png" alt="T1w/T2w myelin map"></a><figcaption>sub-NNC003_desc-myelin_surface.png</figcaption></figure>
-<div class="say"><b>In one breath:</b> The ratio of the T1w to the T2w image, sampled in the cortex. Cortex with more myelin (the fatty insulation on nerve fibers) has a higher ratio. Primary motor, touch, hearing and vision cortex are the most myelinated, so they light up, and that helps mark where the precentral gyrus's motor strip is, independent of any task.</div>
-<h4>What you're looking at</h4>
+<div class="say"><b>Summary:</b> Surface-sampled T1w/T2w intensity ratio normalized to the participant's cortical median, highlighting heavily myelinated primary motor, somatosensory, auditory, and visual cortex as an anatomical landmark.</div>
 <ul>
-<li>The same six views as the task maps.</li>
-<li>Color: the "inferno" scale, from dark purple (low) through red and orange to pale yellow (high). The numbers are the ratio divided by the person's median over all cortex, so 1.00 is typical cortex, 1.17 is 17% above typical. The ends of the color bar (0.73 and 1.36 for NNC003) are the 2nd and 98th percentiles; values beyond are drawn at the end colors.</li>
-<li>Plain gray: no value, mainly the medial wall (the midline cut where there's no cortex).</li>
-<li>No hatching: this map uses the anatomical scans, which don't suffer from the BOLD signal loss.</li>
+<li><b>Scale:</b> Inferno colormap (dark purple low to pale yellow high), scaled between the 2nd and 98th cortical percentiles after dividing by the cortical median (1.00 = median cortex). No hatching is drawn because structural scans do not share EPI dropout.</li>
+<li><b>Computation:</b> Raw T1w divided by T2w (partially cancelling shared coil bias), followed by a linear white-matter trend correction to remove residual bias, sampling at five cortical depths (20%–80%) with coverage normalization where coverage ≥ 50%, 4 mm surface smoothing, and division by the cortical median.</li>
+<li><b>Reading it:</b> Expect high values along the central sulcus (precentral/postcentral gyri), Heschl's gyrus, calcarine/occipital visual cortex, and paracentral lobule; low values in anterior frontal cortex, insula, and temporal pole. Use it as a within-participant anatomical landmark rather than an absolute cross-participant measurement; residual low-frequency bias can cause subtle hemisphere brightness differences.</li>
 </ul>
-<h4>How it was made</h4>
-<ol>
-<li>Divide the raw T1w image by the T2w image (both unprocessed, so the coil's uneven brightness, which affects both images similarly, mostly cancels out). This is the method of the Human Connectome Project (Glasser and Van Essen, 2011).</li>
-<li>Remove leftover large-scale brightness unevenness: fit a straight-line trend across the head to the ratio in white matter (which should be uniform) and divide it out. This was needed because the T2w image fMRIPrep provides isn't bias-corrected, and a simpler correction left a 20 to 24% gradient over 10 cm.</li>
-<li>Sample the ratio at 5 depths (20%, 35%, 50%, 65% and 80% of the way through the cortex), avoiding the edges where fluid and white matter would contaminate it, and average.</li>
-<li>Smooth along the surface with a 4 mm blur (as HCP does), then divide by the median over cortex.</li>
-</ol>
-<h4>How to read it</h4>
+
+<h3 id="r-rest">Resting-state functional connectivity (hcprest)</h3>
+<div class="say"><b>Summary:</b> Native-surface seed-based Pearson correlation maps with run-level quality diagnostics, nuisance fallback notes, sensitivity checks, and spatial comparison against AR(1) task maps.</div>
 <ul>
-<li>Expected bright areas: a strip along the central sulcus (precentral and postcentral gyri: motor and touch cortex), Heschl's gyrus on the upper surface of the temporal lobe (hearing), the occipital pole and calcarine area (vision), and the back of the medial frontal and parietal cortex (paracentral lobule). Expected dark areas: front of the frontal lobe, insula, temporal pole.</li>
-<li>Use it as a landmark: the bright motor strip shows where the precentral gyrus's motor cortex is in this person, which helps check that a task blob labeled "precentral" really is in motor cortex.</li>
-<li>It is a proxy for myelin, not a measurement. It depends on scanner settings, so compare patterns within a person, not absolute values between people.</li>
+<li><b>Run quality table (<code>sub-*_rest_runs.tsv</code>):</b> Lists each resting run's status, residual degrees of freedom (flagged below 40), censoring mode, motion and aCompCor term counts, phase-encoding direction, startup/DVARS/FD censoring counts, and retained duration. Runs losing &gt; 30% of frames or falling below 20 residual dimensions after fallback are skipped. Usable runs are combined by Fisher-z averaging weighted by residual dimension.</li>
+<li><b>Sensitivity table:</b> Reports spatial correlations between standard maps and variants omitting global signal regression (GSR) or DVARS censoring.</li>
+<li><b>Seed coverage table:</b> Reports total, valid (&gt; 10% hemisphere median), and weak (&lt; 40% hemisphere median or missing) vertex counts per run and seed.</li>
+<li><b>Summary and corroboration tables:</b> Report total retained minutes, split-half spatial correlation across the first two usable runs (excluding the seed and a 5 mm mesh buffer), contralateral homolog correlation, percent cortex with r &gt; 0.25, and spatial correlations against AR(1) surface task maps. Same-visit split-half agreement reflects short-term repeatability only.</li>
+<li><b>Seed panels:</b> Six-view native pial surface panels per seed, with hatching marking weak resting BOLD signal in any usable run relative to that hemisphere's median.</li>
 </ul>
-<h4>What NNC003 shows</h4>
-<ul>
-<li>The expected pattern: precentral 1.09 (left) to 1.17 (right), transverse temporal (Heschl's) 1.19 to 1.31, paracentral 1.11 to 1.19 (ranges across all three pilots, NNC003 included). Frontal, insula and temporal pole lowest. Both hemispheres' medians are close to 1 (NNC003: 0.99 left, 1.02 right).</li>
-<li>The right lateral view looks brighter overall than the left. NNC003's right precentral gyrus is 1.17 against 1.09 on the left. That may be a real difference, or leftover brightness unevenness that the straight-line correction didn't remove; we can't tell yet. Don't read hemisphere differences too literally.</li>
-</ul>
-<h4>If your advisor asks</h4>
+
+<h2 id="viewer">2. Interactive 3D viewer</h2>
+<p>Open <code>derivatives/reports/viewer.html</code> to switch between participants, or open a participant's standalone offline file at <code>derivatives/surface/sub-&lt;label&gt;/sub-&lt;label&gt;_desc-3d_viewer.html</code> in any WebGL-capable browser. Switching participants carries over camera orientation and compatible task, condition, version, and slider settings.</p>
+<div class="say"><b>Summary:</b> Interactive native pial surface viewer supporting map switching, live thresholding, vertex-level value and coordinate readouts, and straight-line distance measurement in native T1w millimetres.</div>
+
+<h4>Control panel</h4>
 <dl>
-<dt>Is this as good as HCP's myelin maps?</dt><dd>It follows their method in simplified form. HCP uses more careful surface-based bias correction and a specific sampling scheme; ours uses a linear white-matter trend correction. The pattern looks right; the fine values are less reliable.</dd>
-<dt>Can it find the border between motor and premotor cortex?</dt><dd>Roughly. Myelin drops from primary motor cortex (front wall of the central sulcus) to premotor cortex, but at 4 mm smoothing the border is blurred. It's a helpful landmark, not a precise boundary.</dd>
+<dt>Task and conditions</dt><dd>Select a task and pair of conditions (Condition 1 minus Condition 2). Warm colors indicate higher response to Condition 1; cool colors indicate higher response to Condition 2. <b>Swap</b> reverses the sign.</dd>
+<dt>Task versions</dt><dd>Choose among <b>Block GLS · surface</b> (default when available), <b>Block GLS · volume</b>, <b>Run t · surface</b>, <b>AR(1) · volume</b>, <b>AR(1) · surface</b>, and <b>AR(1) · unsmoothed</b>. Unavailable options are disabled. Block GLS and Run t require coverage in every run; Run t requires repeated runs.</dd>
+<dt>Resting-state FC (hcprest)</dt><dd>Displays seed-to-cortex Pearson r maps (default threshold |r| &gt; 0.25, color scale ±0.8). Condition 2, Swap, and task model radios are disabled.</dd>
+<dt>Myelin (T1w/T2w)</dt><dd>Displays the T1w/T2w myelin proxy on its own inferno scale. Condition menus, task versions, threshold, scale sliders, and hatching are disabled.</dd>
+<dt>Threshold and Color scale sliders</dt><dd>Threshold controls display masking only (no model refitting or multiplicity correction; default |z| &gt; 3.1). Color scale sets the saturation ceiling (default ±10). Clicking a vertex always prints the exact unclipped value.</dd>
+<dt>Hemispheres and Hatching</dt><dd>Toggle left/right hemispheres independently (hiding one exposes the medial face of the other). Keep <b>Hatch no data / weak signal</b> enabled so dropout and partial-coverage warnings remain visible over colored cortex.</dd>
+<dt>View buttons</dt><dd>Eight preset cameras: Left/Right lateral, Left/Right medial, Top, Bottom, Front, and Back. Note that Top and Bottom place anterior at the top of the screen (whereas static report panels place anterior on the left). View buttons reset camera and hemisphere visibility while preserving map and threshold settings.</dd>
+<dt>Measure and Clear</dt><dd>Activates the straight-line surface ruler (see below) and clears measured endpoints.</dd>
 </dl>
 
-<h2 id="viewer">2. The 3D viewer</h2>
-<p>File: <code>derivatives/surface/sub-NNC003/sub-NNC003_desc-3d_viewer.html</code> (55 MB). The page <code>derivatives/reports/viewer.html</code>, linked at the top of every report, shows it with a "Participant" menu (and arrow buttons) above it: picking another participant loads their viewer in the same window and keeps the task, the two conditions, the threshold and the camera angle, so the same map can be compared across people without scrolling or changing tabs. If the next participant did not do the task on screen, their viewer shows its own first task instead. The file also opens on its own. Everything it needs, the surfaces, maps and drawing code (three.js), is inside the one file, so it works offline. It needs a browser with 3D graphics (WebGL): Chrome, Firefox or Safari.</p>
-<figure><a href="guide_figures/viewer_default.png"><img src="guide_figures/viewer_default.png" alt="3D viewer, default view"></a><figcaption>What opens first: ALM semantic, 5 mm smoothed, threshold 3.1, color scale ±10, right lateral view.</figcaption></figure>
-<div class="say"><b>In one breath:</b> The same surface maps as the report panels, but you can turn and zoom the brain, switch maps, change the threshold, and click any point to read its exact z-values and its coordinates in the person's T1w scan.</div>
+<h4>Mouse, touch, and straight-line ruler</h4>
+<ul>
+<li><b>Navigation:</b> Left-drag rotates; scroll or middle-drag zooms; right-drag (or Shift/Ctrl/Cmd + left-drag) pans. On touchscreens, one finger rotates and two fingers pinch-zoom/pan. Press a preset view button to restore a known orientation.</li>
+<li><b>Vertex readout:</b> Click (&lt; 4 px movement) on a visible hemisphere to place a green marker and display hemisphere, vertex index, native T1w RAS coordinates (mm), z-values across available task versions (or resting r), surface run coverage, myelin ratio, and weak-signal flags.</li>
+<li><b>Straight-line ruler (Measure / Clear):</b> Toggle <b>Measure</b> and click two points on the cortical surface to measure the Euclidean (straight-line) distance between the two surface hits in native T1w space. The line can pass through sulcal folds and remains visible even when endpoints rotate behind the mesh. Distances below 50 mm display in millimetres; 50 mm and above display in centimetres. Tick marks denote 10 mm (long), 5 mm (medium), and 1 mm (short) intervals from the first click as zoom allows. Hiding a measured hemisphere hides the ruler temporarily. Click <b>Measure</b> again to exit measurement mode while keeping the line visible, click a third point while active to start a new line, or click <b>Clear</b> to remove endpoints. Label precision reflects mesh geometry, not anatomical localization accuracy.</li>
+</ul>
 
-<h4>The control panel, top to bottom</h4>
-<dl>
-<dt>Title</dt><dd>"sub-NNC003" and "Own pial surface, native T1w space": the person's own unmodified surface, as in the report panels.</dd>
-<dt>Task menu and the two condition menus</dt><dd>First pick a task (NNC003 has six), or "Myelin (T1w/T2w), not a task map" at the end of the list. Then pick the two conditions to compare, "Condition 1" and "Condition 2", with a "&gt;" sign between them: the map shows condition 1 &gt; condition 2. Both menus list every condition of the task plus its baseline (fixation, rest, or the control blocks), and every pair has its own map, fitted in the same model, so the viewer shows more than the report panels do: ProdLoc alone has 21 pairs. Warm colors mark where condition 1 gives the larger response and cool colors where condition 2 does. The "swap" button exchanges the two sides, which only reverses the colors. Picking in one menu the condition that is already in the other also swaps them. Conditions of different tasks were scanned in different runs, so they can't be compared here.</dd>
-<dt>Block GLS and Run t</dt><dd>New viewers open on the block GLS surface. The volume option projects the volumetric GLS map onto the cortex. Run t appears on the surface for repeated tasks and can be unstable with few runs. Earlier participants may have AR(1) maps only. Check the selected model whenever you switch participants.</dd>
-<dt>5 mm smoothed / unsmoothed</dt><dd>Switches between the two separately fitted maps. It doesn't blur the display; it loads a different result. Disabled in myelin mode (the button that was last selected stays checked, but it doesn't apply to myelin).</dd>
-<dt>Threshold: |z| &gt; …</dt><dd>Slider from 0 to 8 in steps of 0.1, default 3.1. Points whose z is above the value (or below minus the value) get colored. It only changes the display: it doesn't refit anything, doesn't correct for multiple comparisons, and doesn't change the report's counts. Raising it to 5 is a quick way to see where the strongest effects are.</dd>
-<dt>Color scale to ±…</dt><dd>Slider from 4 to 20 in steps of 0.5, default 10. Sets which z gets the brightest color. Values beyond it are drawn at the end color, but clicking still reports the true number. The color bar's end labels are rounded to whole numbers (at ±4.5 they read −5 and +5), so trust the slider label. The two sliders aren't linked; a threshold above the color scale gives a confusing all-saturated picture.</dd>
-<dt>Hemispheres: left, right</dt><dd>Show or hide each hemisphere. Hiding one lets you see the inner face of the other.</dd>
-<dt>Hatch no data / weak signal</dt><dd>Turns the stripes on or off. With hatching off, missing-data areas look like ordinary gray cortex, so leave it on unless you need a clean picture. Disabled in myelin mode.</dd>
-<dt>View buttons</dt><dd>Eight preset camera positions. Left lateral and Right lateral look from the side with both hemispheres on. Left medial and Right medial show one hemisphere and look at its inner face. Top and Bottom look from above and below, with the <b>front of the brain at the top of the screen</b>, which is different from the report panels, where the front is on the left. In Top the person's right is on screen right; in Bottom it's on screen left. Front and Back look at the face and the back of the head. Each button resets the camera and the hemisphere checkboxes but keeps the map, threshold and color settings.</dd>
-<dt>Help text and color bar</dt><dd>A short description of how the maps were made and the current color scale. In myelin mode the help text still describes the z-maps; ignore it there.</dd>
-</dl>
-<h4>Mouse and touch</h4>
+<h4>Native T1w RAS coordinates</h4>
 <ul>
-<li>In viewers with <b>Measure</b>, select it and click or tap two cortical points. The ruler measures the straight line between the exact surface hits in native T1w space. It can pass through folds. Distances below 50 mm appear in millimeters and distances from 50 mm onward in centimeters. The label precision describes the mesh calculation, not anatomical accuracy.</li>
-<li>Long ticks mark 10 mm, medium ticks mark 5 mm and short ticks mark 1 mm from the first click. Finer marks appear as you zoom in. Rotate, zoom or change contrasts to compare the same points. The line overlays the brain even when a point rotates behind it. Hiding a measured hemisphere temporarily hides the ruler. Select <b>Measure</b> again to inspect values while keeping a completed line. In measurement mode a third click starts a new line. <b>Clear</b> removes the points.</li>
-<li>Left-drag turns the brain. Scroll (or middle-drag) zooms. Right-drag, or Shift/Ctrl/Cmd plus left-drag, moves the brain across the screen without turning it.</li>
-<li>On a touchscreen: one finger turns, two fingers pinch to zoom and drag to move.</li>
-<li>There are no keyboard shortcuts for moving the brain. After free turning there's no orientation marker, so press a view button to get back to a known orientation.</li>
+<li>Coordinates are scanner RAS+ in millimetres (x = Right, y = Anterior, z = Superior) matching the participant's fMRIPrep native T1w image (<code>sub-&lt;label&gt;_ses-*_desc-preproc_T1w.nii.gz</code>).</li>
+<li>In viewers that use LPS (many DICOM and navigation systems), negate x and y while keeping z unchanged, and always verify left/right visually. Do not enter these values as voxel indices, MNI coordinates, or FreeSurfer surface RAS.</li>
+<li>Display decimal precision does not imply sub-millimetre localization; practical uncertainty is several millimetres due to EPI voxel size, smoothing, residual distortion, and registration.</li>
 </ul>
-<h4>Clicking a point</h4>
-<figure><a href="guide_figures/viewer_production_unsmoothed_bottom.png"><img src="guide_figures/viewer_production_unsmoothed_bottom.png" alt="Viewer bottom view with a picked point"></a><figcaption>Bottom view, ProdLoc sentence &gt; word production, unsmoothed, with a clicked point (green dot) and its readout. Note the heavy hatching on the underside of the frontal and temporal lobes.</figcaption></figure>
-<ul>
-<li>A click (a press and release that moves less than 4 pixels; anything more counts as a drag) picks the nearest surface vertex on a visible hemisphere and marks it with a green dot. Clicking empty background keeps the previous point.</li>
-<li>The readout gives: which hemisphere and the vertex number (an index into the mesh, not an anatomical label); <b>T1w (mm)</b>, the point's x, y, z position; the z-value of the current contrast in <b>both</b> versions (5 mm smoothed and unsmoothed), whichever is displayed; the myelin value ("× median"); and a warning if the point has weak BOLD signal ("a missing response here may be signal loss").</li>
-<li>"no data (outside the analysis mask)" means the point lies mostly outside the analysis's brain mask. "myelin: medial wall" means there's no myelin value there.</li>
-<li>The z shown is the average over the 6 depths through the cortex at that point, not the value at the exact outer surface.</li>
-</ul>
-<h4>Using the T1w coordinates</h4>
-<ul>
-<li>The coordinates use RAS axes in millimetres: x increases to the person's <b>R</b>ight, y increases toward the front (<b>A</b>nterior), z increases upward (<b>S</b>uperior). They're the world coordinates of the person's fMRIPrep T1w image, <code>sub-NNC003_ses-01_desc-preproc_T1w.nii.gz</code>.</li>
-<li>To find the point on the scan: open that T1w file in a viewer that shows the image's own world coordinates in mm (FSLeyes calls them "world location"; Freeview shows them as the volume's scanner RAS) and type x, y, z. The cursor should land at the outer edge of the cortex in the same hemisphere.</li>
-<li>Software that uses LPS coordinates (DICOM and many navigation systems do) needs the signs of x and y flipped; z stays the same. Always confirm the convention by checking that a point lands on the expected side. Don't enter these numbers as voxel indices, as MNI coordinates, or into FreeSurfer's "surface RAS" field, which uses a different origin.</li>
-<li>These coordinates could be passed to a surgical navigation system only after the T1w is registered to the navigation scan. The decimal place in the readout is display precision; the real uncertainty is several millimetres (voxel size, smoothing, distortion and registration).</li>
-</ul>
-<h4>Myelin mode</h4>
-<figure><a href="guide_figures/viewer_myelin_right.png"><img src="guide_figures/viewer_myelin_right.png" alt="Viewer in myelin mode"></a><figcaption>Myelin mode, right lateral view, scale 0.73 to 1.36. A click reports the ratio (here 1.17 × median).</figcaption></figure>
-<p>The last menu item shows the T1w/T2w map instead of a z-map, with its own color scale (inferno, 2nd to 98th percentile). Threshold, color scale, smoothing and hatching are disabled. Turning between a task map and the myelin map at the same view is a quick way to check whether a precentral blob sits on the bright motor strip.</p>
-<h4>What's stored in the file</h4>
-<ul>
-<li>The two pial surfaces at full resolution (left: 133,110 vertices and 266,216 triangles; right: 132,228 and 264,452), the gray shading, the weak-signal flags, and 16 maps (8 contrasts × 2 versions) for both hemispheres.</li>
-<li>z-values are stored as whole numbers in hundredths (z × 100), so each value is within 0.005 of the original. We checked the viewer's values against the source samples to that precision. A special code (−32768) marks "no data".</li>
-<li>Not included: the T1w scan or any slices, the time series, ROI outlines or region names, the positive-control maps, MNI coordinates, the cerebellum and deep structures.</li>
-</ul>
-<h4>If your advisor asks</h4>
-<dl>
-<dt>Can we hand this to the surgical team?</dt><dd>It's a research visualization. It shows the right brain in the right coordinates, but the statistics aren't calibrated (see the shuffle tests) and nothing here has been validated against stimulation mapping. It's useful for discussion and planning hypotheses, not for decisions on its own.</dd>
-<dt>Why does a blob disappear when I turn the brain?</dt><dd>Folds hide it, the other hemisphere covers it, or the view button hid its hemisphere. The data don't change.</dd>
-</dl>
 
-<h2 id="fmriprep">3. The fMRIPrep report</h2>
-<p>File: <code>derivatives/fmriprep/sub-NNC003.html</code>. fMRIPrep (version 25.2.7) is the standard preprocessing program: it builds the anatomical reference and surfaces, corrects the functional images for motion, slice timing and distortion, aligns them to the anatomy, and computes noise measures. This report is its own quality check; every figure is there so a person can confirm a step worked.</p>
-<p>How the slice figures are laid out: most have 21 small slices in three rows. Top row: 7 axial (horizontal) slices. Middle row: 7 sagittal (side) slices. Bottom row: 7 coronal (front-facing) slices. The labels (z=, x=, y=) are slice positions in millimetres. L and R mark the person's left and right; in the axial and coronal slices the left is on the left of the screen. Many figures are "flickers": hovering the mouse over them switches between two images, to compare them. None of these figures shows task activation.</p>
-
-<h3 id="f-summary">Summary box and anatomical text</h3>
-<div class="say"><b>In one breath:</b> An inventory: who, which scans, which tasks, and which output spaces. It confirms fMRIPrep found what we expected. It isn't a quality verdict.</div>
-<table>
-<tr><th>Field</th><th>NNC003</th><th>Meaning</th></tr>
-<tr><td>Subject ID</td><td>NNC003</td><td>Participant label in the BIDS folder structure (the standard naming scheme for MRI datasets).</td></tr>
-<tr><td>Structural images</td><td>1 T1-weighted (+ 1 T2-weighted)</td><td>One T1w (the main anatomical reference) and one T2w (used to refine the outer cortical surface).</td></tr>
-<tr><td>Functional series</td><td>6</td><td>Six runs, one per task: rhyme, semantic, sentence completion, auditory, production, reading. One run each, so no task can be checked across runs.</td></tr>
-<tr><td>Standard output spaces</td><td>MNI152NLin2009cAsym</td><td>Copies of the data were also made in a standard template brain (at 2 mm). We don't use them for the analysis.</td></tr>
-<tr><td>Non-standard output spaces</td><td>T1w</td><td>Copies in the person's own T1w space. This is what our analysis uses. "Non-standard" just means person-specific.</td></tr>
-<tr><td>FreeSurfer reconstruction</td><td>Run by fMRIPrep</td><td>fMRIPrep ran FreeSurfer itself to build the surfaces.</td></tr>
-</table>
-<p>The anatomical text block below it: <b>Input T1w images: 1</b> (no averaging of several scans); <b>Output orientation: RAS</b> (the image axes were reordered to point right, front, up, which doesn't change anatomy); <b>Output dimensions: 192×256×256</b> and <b>voxel size 1 mm</b> (the anatomical resolution; the functional data stay at about 2.6 mm even when stored on this grid); <b>Discarded images: 0</b>.</p>
-
-<h3 id="f-dseg">Brain mask and brain tissue segmentation</h3>
-<figure><a href="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_dseg.svg"><img src="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_dseg.svg" alt="Brain mask and tissue segmentation"></a><figcaption>sub-NNC003_ses-01_dseg.svg</figcaption></figure>
-<div class="say"><b>In one breath:</b> The T1w scan with the brain outline in red and tissue boundaries in blue and magenta. It checks that the skull was stripped correctly and that gray matter, white matter and fluid were told apart.</div>
-<h4>What you're looking at</h4>
+<h4>Data stored in the viewer file</h4>
 <ul>
-<li>Background: the bias-corrected T1w scan, including scalp and skull.</li>
-<li><b>Red line: the brain mask</b>, the outline of what counts as brain.</li>
-<li><b>Blue line:</b> the edge around white matter and fluid together (drawn at the boundary between label values 1 = gray matter and 2 = white matter, with 3 = fluid on the same side). Mostly it follows the gray/white boundary, but it also runs around the fluid-filled ventricles.</li>
-<li><b>Magenta line:</b> the edge around cerebrospinal fluid (CSF), the clear fluid in the ventricles and around the brain.</li>
-<li>Note the axial slices only cover an 11 mm range (z = −11 to 0), so they're a narrow sample, not a top-to-bottom survey.</li>
+<li>Stores full-resolution pial surfaces, sulcal shading, signal/coverage flags, task condition pairs across available model versions, resting seed maps, and myelin values (z-values quantized to 0.01 precision; −32768 denotes missing data).</li>
+<li>Does not contain the T1w/T2w volumes, 4D BOLD time series, anatomical ROI boundaries, positive-control maps, MNI coordinates, cerebellum, or subcortical nuclei.</li>
 </ul>
-<h4>How it was made</h4>
-<p>The T1w was corrected for uneven brightness (ANTs N4), the skull removed by matching to a template (ANTs brain extraction, OASIS30ANTs), and tissues classified with FSL FAST. The final mask is then refined using the FreeSurfer result.</p>
-<h4>How to read it</h4>
-<ul>
-<li>Good: the red line hugs the outside of the brain, leaving out scalp, skull, eyes and the dura (the tough membrane around the brain). The blue line follows the bright white matter.</li>
-<li>Bad: cortex cut off by the red line (often at the top of the head or the temporal poles), skull or dura inside it, or blue lines cutting across obvious gray matter.</li>
-<li>NNC003: the mask follows the brain and excludes scalp and eyes; the tissue lines look right. No gross errors.</li>
-</ul>
-<h4>If your advisor asks</h4>
-<dl><dt>Is this the cortical surface?</dt><dd>No, it's a voxel-based tissue classification. The surfaces are in the "Surface reconstruction" figure below.</dd></dl>
 
-<h3 id="f-mni">Spatial normalization to the MNI template</h3>
-<figure><a href="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_space-MNI152NLin2009cAsym_T1w.svg"><object type="image/svg+xml" data="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_space-MNI152NLin2009cAsym_T1w.svg"></object></a><figcaption>sub-NNC003_ses-01_space-MNI152NLin2009cAsym_T1w.svg. Hover to switch between the participant (warped) and the template.</figcaption></figure>
-<div class="say"><b>In one breath:</b> The person's brain warped onto the MNI standard brain, flickering against the template. If the outline and the big structures stay put when it flickers, the warp worked. We don't use this for our analysis.</div>
-<ul>
-<li>Two states: "Participant" (the person's T1w after warping) and "MNI152NLin2009cAsym" (the average template). Both skull-stripped, grayscale, no overlays.</li>
-<li>Made with ANTs nonlinear registration, which can stretch and squeeze locally, not just shift and rotate.</li>
-<li>Read it by watching the brain edge, midline, ventricles, corpus callosum, brainstem and cerebellum while it flickers. Individual sulci won't match, because the template is an average of many brains and is blurrier.</li>
-<li>NNC003: outline and central structures line up; no gross shift, rotation or flip.</li>
-<li>We fit our models in the person's own space, so this step matters only for the standard-space copies (and for one atlas used to group voxels in the carpet plot).</li>
-</ul>
+<h2 id="fmriprep">3. fMRIPrep report</h2>
+<p>File: <code>derivatives/fmriprep/sub-&lt;label&gt;.html</code> (plus pass-specific HTML reports when multiple visits or fieldmap groups exist). fMRIPrep performs anatomical reconstruction, slice-timing correction, motion estimation, distortion correction, registration, and confound extraction. Most slice mosaics show 21 slices across three rows (7 axial, 7 sagittal, 7 coronal) with millimetre coordinates and L/R labels. Hovering over flicker SVGs toggles between two images for visual comparison. None of these figures shows task activation.</p>
+
+<h3 id="f-summary">Summary and anatomy text</h3>
+<p>Lists the subject ID, structural images, functional runs, output spaces (native <code>T1w</code>, <code>fsnative</code>, and standard <code>MNI152NLin2009cAsym</code>), and FreeSurfer status. Verify that every expected run appears and that the anatomical dimensions, voxel size, and orientation match the acquired T1w.</p>
+
+<h3 id="f-dseg">Brain mask and tissue segmentation</h3>
+<p>Bias-corrected T1w with the brain mask outline (red), gray/white-plus-CSF boundary (blue), and CSF boundary (magenta). Confirm that the red mask tightly follows cortex without clipping the superior crown or temporal poles and excludes skull, eyes, and dura.</p>
+
+<h3 id="f-mni">Spatial normalization to MNI template</h3>
+<p>Flickers between the warped participant T1w and the MNI152NLin2009cAsym template. Check global outline, midline, ventricles, corpus callosum, and cerebellum. Primary single-subject models in this pipeline stay in native space and do not use MNI-space BOLD outputs.</p>
 
 <h3 id="f-recon">Surface reconstruction</h3>
-<figure><a href="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_desc-reconall_T1w.svg"><img src="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_desc-reconall_T1w.svg" alt="Surface reconstruction"></a><figcaption>sub-NNC003_ses-01_desc-reconall_T1w.svg</figcaption></figure>
-<div class="say"><b>In one breath:</b> FreeSurfer's two cortical surfaces drawn on slices: blue is the inner edge of the cortex (against white matter), red is the outer edge (pial). The gray band between them is the cortex. These are the surfaces all our surface maps are drawn on, so this is the figure that tells you whether those maps can be trusted anatomically.</div>
-<ul>
-<li><b>Blue = white surface</b> (gray/white boundary), <b>red = pial surface</b> (outer edge of the cortex). Same colors for both hemispheres. Note: red means something different here than in the next figures.</li>
-<li>Made by FreeSurfer 7.3.2 <code>recon-all</code>, with the T2w used to refine the pial surface (T2w makes the fluid outside the cortex bright, which separates cortex from the dura better than T1w alone).</li>
-<li>Good: blue hugs the white matter, red follows the outside of the gray matter into every sulcus, the two lines never cross, and the red line doesn't jump across a sulcus or include dura or blood vessels.</li>
-<li>Bad: red line bridging over a sulcus, cutting into cortex, or wandering into the skull; chunks of cortex missing (common at the temporal poles and the bottom of the frontal lobe).</li>
-<li>NNC003: both lines follow the folds; no missing regions or obvious errors in these slices. The cerebellum has no lines because FreeSurfer only builds surfaces for the cerebral cortex. Our own check found 92 to 94% of mid-cortex surface points inside FreeSurfer's cortex labels.</li>
-<li>This figure is a sample of slices, so it can't rule out small local errors. The 3D viewer and the report panels let you look over the whole surface.</li>
-</ul>
+<p>Displays FreeSurfer's white surface (blue) and pial surface (red) on T1w slices (refined with T2w when present). Confirm that the blue contour follows the gray/white junction, the red contour traces outer gray matter into sulci without crossing the blue line or capturing dura/skull, and no cortical regions are missing. Because all surface maps rely on these meshes, verify surface quality carefully.</p>
 
-<h3 id="f-fmap">B0 field mapping (PEPOLAR)</h3>
-<figure><a href="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_acq-se_fmapid-auto00000_desc-pepolar_fieldmap.svg"><object type="image/svg+xml" data="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_acq-se_fmapid-auto00000_desc-pepolar_fieldmap.svg"></object></a><figcaption>sub-NNC003_ses-01_acq-se_fmapid-auto00000_desc-pepolar_fieldmap.svg. Hover to switch between the reference image and the field map.</figcaption></figure>
-<div class="say"><b>In one breath:</b> The magnetic field map estimated from the two fieldmap scans (one front-to-back, one back-to-front). Red and blue show where the field is off from what it should be; those are the places where the functional images get stretched or squashed. It's strongest above the sinuses and near the ear canals, as expected.</div>
-<h4>Why fieldmaps are needed</h4>
-<p>The scanner's main magnetic field (called B0) is distorted near air-tissue boundaries: the sinuses above the eyes, the ear canals. The fast imaging used for BOLD (EPI, echo-planar imaging) is very sensitive to this: it puts signal in the wrong place along one image direction, the phase-encoding direction (front-back here). Tissue gets stretched or squashed, and the functional image no longer lines up with the anatomy. If you scan the same thing twice with the phase encoding reversed (once front-to-back, "AP", once back-to-front, "PA"), the distortions go in opposite directions, and from the pair you can calculate the field and undo the distortion. This method is called PEPOLAR (phase-encoding polarity) and the program that does it is FSL TOPUP, run inside fMRIPrep's SDCFlows.</p>
-<h4>What you're looking at</h4>
-<ul>
-<li>Header: session 01, acquisition "se" (spin-echo, the type of fieldmap scan), fieldmap ID "auto00000" (just a name fMRIPrep gives the estimate).</li>
-<li>"Reference" state: the undistorted image calculated from the two fieldmap scans, with the <b>green line</b> marking its brain mask.</li>
-<li>"Fieldmap (Hz)" state: the field overlaid in red (positive) and blue (negative), in hertz (how far off the field is, expressed as a frequency). Near zero is transparent.</li>
-<li>There's no numbered color bar, so you can't read the actual size of the field from this figure. As a feel for the scale: with NNC003's BOLD readout time of 0.0448 s, a 100 Hz offset would shift tissue by about 4.5 voxels (about 12 mm) before correction.</li>
-<li>Color outside the green line isn't meaningful.</li>
-</ul>
-<h4>The scans behind it</h4>
-<p>NNC003 has a true pair: AP (phase-encoding direction <code>j-</code>) and PA (<code>j</code>), both spin-echo EPI, total readout time 0.04565 s. Both list all six BOLD runs as the runs they correct (<code>IntendedFor</code>). The two were prescribed about 5° apart; fMRIPrep resampled the PA onto the AP grid before estimating. All future sessions will be scanned this way.</p>
-<h4>How to read it</h4>
-<ul>
-<li>Good: the field changes smoothly, is strongest just above the sinuses (front-bottom of the frontal lobe) and around the ear canals (bottom of the temporal lobes), and is weak higher up in the brain. The reference image looks like a brain.</li>
-<li>Bad: patchy or checkerboard field, strong field islands in the middle of the brain, or a reference image that's a mess (which happens when the two fieldmaps were accidentally scanned in the same direction, as in NNC001 and NNC002).</li>
-<li>NNC003: the largest positive region sits above the sinuses, negative regions around the bottom of the temporal lobes. Smooth and plausible.</li>
-</ul>
-<h4>If your advisor asks</h4>
-<dl>
-<dt>Does this recover the signal lost near the sinuses?</dt><dd>No. Correction moves misplaced signal back to the right place. Where the signal was destroyed during the scan (signal dropout), there's nothing to move; that's why the underside of the temporal and frontal lobes stays hatched in our maps.</dd>
-<dt>How well did the correction work?</dt><dd>We tested it by checking how well the gray/white boundary in the corrected BOLD lines up with the anatomy along the front-back direction: NNC003's residual shift dropped from over 6 mm to about 1.5 mm in orbitofrontal cortex and from 1.4 to 0.5 mm in left precentral cortex; it's 0.2 to 0.7 mm in right precentral and at most 1 mm in lateral temporal cortex. The test is accurate to about 0.5 to 1 mm.</dd>
-</dl>
+<h3 id="f-fmap">B0 field mapping</h3>
+<p>Air-tissue boundaries near the sinuses and ear canals distort EPI along the phase-encoding axis. When opposite-polarity spin-echo fieldmaps (AP/PA) are linked to a run, fMRIPrep applies PEPOLAR (FSL TOPUP via SDCFlows) and flickers between the undistorted reference image (green mask) and the estimated B0 field in Hz (red positive, blue negative). Expect a smooth field strongest above the sinuses and near the ear canals. Unlinked runs fall back to fieldmap-less SyN distortion correction. Distortion correction relocates misplaced signal; it cannot recover signal lost to T2* dropout.</p>
 
-<h3 id="f-runbox">Functional runs: the run information box</h3>
-<p>The report has one section per run, all with the same figures. This guide goes through production run 1 in detail and compares the six runs afterwards. Each run section starts with a box of facts.</p>
-<table>
-<tr><th>Field</th><th>Production run 1</th><th>Meaning</th></tr>
-<tr><td>Original orientation</td><td>LAS</td><td>How the image axes were stored by the scanner (left, anterior, superior). Bookkeeping, not a left-right flip of the brain.</td></tr>
-<tr><td>Repetition time (TR)</td><td>2.26 s</td><td>One whole-brain volume every 2.26 s. Production has 201 volumes (7 min 34 s).</td></tr>
-<tr><td>Phase-encoding direction</td><td>Anterior-Posterior</td><td>The direction along which distortion happens.</td></tr>
-<tr><td>Single-echo EPI sequence</td><td></td><td>One image per excitation (echo time 31 ms). Multi-echo sequences acquire several and can separate BOLD from some noise; we don't use one.</td></tr>
-<tr><td>Slice timing correction</td><td>Applied</td><td>The 64 slices of each volume are acquired at different moments across the 2.26 s (two at a time, "multiband 2", so 32 time points from 0 to 2.17 s). AFNI's <code>3dTshift</code> shifts each slice's time course so they all represent the same moment: 1.085 s into each volume (halfway through the slice times). Our model is told this moment so its predictions line up.</td></tr>
-<tr><td>Susceptibility distortion correction</td><td>PEB/PEPOLAR</td><td>Corrected with the fieldmap pair. This line is the proof that the fieldmap was actually used for this run.</td></tr>
-<tr><td>Registration</td><td>FreeSurfer bbregister (BBR), 6 dof</td><td>How the run was aligned to the T1w: boundary-based registration with 6 degrees of freedom (3 shifts, 3 rotations, no stretching).</td></tr>
-<tr><td>Non-steady-state volumes</td><td>0</td><td>The first few volumes of a scan can be brighter while the magnetization settles; none were detected.</td></tr>
-</table>
-<p>All six NNC003 runs show the same values except the length: semantic and rhyme 181 volumes, auditory and reading 163, production 201, sentence completion 110.</p>
+<h3 id="f-runbox">Functional run information box</h3>
+<p>Check each run's summary box to verify TR, phase-encoding direction, slice-timing correction status, susceptibility distortion correction method (confirming PEPOLAR when fieldmaps were linked, or SyN when unlinked), registration method (FreeSurfer <code>bbregister</code>, 6 dof), and detected non-steady-state volumes.</p>
 
 <h3 id="f-fmapcoreg">Fieldmap-to-BOLD alignment</h3>
-<figure><a href="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-fmapCoreg_bold.svg"><object type="image/svg+xml" data="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-fmapCoreg_bold.svg"></object></a><figcaption>…_task-production_run-01_desc-fmapCoreg_bold.svg. Hover to switch between the fieldmap reference and the BOLD reference.</figcaption></figure>
-<div class="say"><b>In one breath:</b> The field map was measured once, but the head may have moved before each run, so the field has to be moved to match each run. This figure flickers between the fieldmap's own image and the run's image, with the field drawn on both, to show they line up.</div>
-<ul>
-<li>States: "Fieldmap reference" and "BOLD reference". The red/blue field overlay is the same in both. The green line is the run's final brain mask.</li>
-<li>Made by rigidly aligning (shift and rotate only) the fieldmap reference to the run's reference image with ANTs.</li>
-<li>Read it by watching the midline, ventricles and brain edge while it flickers; they should stay in place. Pay most attention to the frontal base and temporal lobes, where the field is strong and a misplaced field would apply the wrong correction.</li>
-<li>NNC003: no visible shift. The BOLD reference is darker and the mask is more conservative in the lower temporal lobes, which is the signal loss again, not misalignment.</li>
-</ul>
+<p>Flickers between the rigidly aligned fieldmap reference and the run's BOLD reference with the B0 field overlaid. Confirm that midline, ventricles, and brain edges stay stationary, especially near the frontal base and temporal lobes where field gradients are steepest.</p>
 
 <h3 id="f-sdc">Susceptibility distortion correction</h3>
-<figure><a href="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-sdc_bold.svg"><object type="image/svg+xml" data="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-sdc_bold.svg"></object></a><figcaption>…_task-production_run-01_desc-sdc_bold.svg. Hover to switch between "Distorted" and "Corrected".</figcaption></figure>
-<div class="say"><b>In one breath:</b> The run's average image before and after distortion correction, with the anatomical white-matter outline drawn on top in red. After correction, the BOLD image's white matter should sit inside the red outline, especially in the front and bottom of the brain.</div>
-<ul>
-<li>States: "Distorted" (what we'd have used without correction) and "Corrected" (what we used). <b>Red line: the white-matter outline from the T1w</b>, the fixed anatomical target. No field overlay in this figure.</li>
-<li>Read it by comparing positions, not brightness. Watch the frontal lobe above the sinuses and the bottom of the temporal lobes: in the distorted image they're squashed or stretched front-to-back; in the corrected one they should match the red outline. Also check that the top of the brain, which is barely distorted, hasn't been made worse.</li>
-<li>NNC003: the frontal base and lower brain visibly change shape and match the outline better after correction. Dark, signal-poor patches remain in the lower temporal lobes; correction can't put back signal that was never recorded.</li>
-<li>The coronal row only covers y = −20 to +17, so it doesn't show the temporal poles.</li>
-</ul>
+<p>Flickers between distorted and corrected BOLD references with the T1w white-matter outline in red. Verify that the frontal base and inferior temporal boundaries align better with the red contour after correction and that superior cortex is not degraded.</p>
 
-<h3 id="f-coreg">Alignment of functional and anatomical data (coregistration)</h3>
-<figure><a href="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-coreg_bold.svg"><object type="image/svg+xml" data="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-coreg_bold.svg"></object></a><figcaption>…_task-production_run-01_desc-coreg_bold.svg. Hover to switch between the BOLD (EPI) image and the T1w.</figcaption></figure>
-<div class="say"><b>In one breath:</b> The corrected BOLD image and the T1w, flickering, with the T1w's white-matter outline in red on both. If the outline fits the white matter in both images, the functional data are in the right place on the anatomy. This is the single most important figure for trusting where activity is.</div>
-<ul>
-<li>States: "EPI" (the corrected BOLD reference, contrast-enhanced) and "T1w" (the anatomy resampled to match). Red line: the T1w white-matter outline.</li>
-<li>Made with FreeSurfer's <code>bbregister</code>: it finds the shift and rotation that makes the BOLD image's brightness change most sharply across the white surface (BOLD images have weak but consistent gray/white contrast). This works better than matching the whole images, because BOLD and T1w look so different. The T2w provided the starting position.</li>
-<li>Good: the outline follows the white matter edges in the BOLD image all over the brain: around the ventricles, the corpus callosum, the white matter fingers into gyri, and in the cerebellum. Check several separate places; a fit in the middle can hide a rotation at the edges.</li>
-<li>Bad: a consistent offset (outline sitting a few mm off in one direction), or good fit in the middle but poor at the top or front (rotation).</li>
-<li>NNC003: the outline matches the BOLD white matter throughout; no visible shift or rotation. The lower temporal and frontal regions are hard to judge because the BOLD signal there is weak.</li>
-</ul>
+<h3 id="f-coreg">BOLD-to-anatomy coregistration</h3>
+<p>Flickers between the contrast-enhanced corrected BOLD reference and the T1w with the T1w white-matter outline in red. This is the primary check for spatial localization: verify that the outline matches BOLD white-matter edges across ventricles, corpus callosum, gyral crowns, and cerebellum without global translation or rotation.</p>
 
 <h3 id="f-rois">Brain mask and CompCor regions</h3>
-<figure><a href="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-rois_bold.svg"><img src="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-rois_bold.svg" alt="CompCor regions"></a><figcaption>…_task-production_run-01_desc-rois_bold.svg</figcaption></figure>
-<div class="say"><b>In one breath:</b> The run's brain mask plus the regions used to measure noise. Signals from white matter and fluid can't be brain activity, so their fluctuations are a good measure of noise from breathing, heartbeat and motion; we include the main patterns of that noise in our model.</div>
-<ul>
-<li><b>Red:</b> the BOLD brain mask (what's analyzed).</li>
-<li><b>Magenta:</b> the white matter plus CSF region used for aCompCor (anatomical CompCor). It's made from the tissue maps, keeping only voxels at least 99% sure to be white matter or fluid, and excluding anything near gray matter, so no brain activity leaks in.</li>
-<li><b>Blue:</b> the tCompCor (temporal CompCor) region: the 2% of brain voxels whose signal varies most over time. These often sit near big vessels or brain edges but can include cortex.</li>
-<li><b>Green:</b> the "crown", a thin band just outside the brain, used to measure motion-related edge effects.</li>
-<li><b>What CompCor is:</b> component-based noise correction. Principal component analysis (PCA) finds the few time courses that explain most of the fluctuation in a region. Those time courses can be added to the model as nuisance regressors. fMRIPrep only computes them; the model decides which to use.</li>
-<li>Good: magenta stays deep, in white matter and ventricles, away from cortex. Blue scattered along edges. Green outside the red.</li>
-<li>NNC003: magenta is deep and avoids cortex, as it should.</li>
-<li><b>What we use:</b> the first 5 aCompCor components from the combined white-matter-plus-fluid (magenta) region. Not the tCompCor (blue) or crown (green) components, because tCompCor regions can include task-active cortex.</li>
-</ul>
+<p>Overlays the BOLD brain mask (red), anatomical CompCor white-matter/CSF mask (magenta), temporal CompCor high-variance mask (blue), and extracerebral crown (green). Verify that the magenta mask stays deep inside white matter and ventricles away from cortical gray matter. Task GLMs use combined-mask aCompCor components and exclude tCompCor and crown terms.</p>
 
-<h3 id="f-compcorvar">Variance explained by CompCor components</h3>
-<figure><a href="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-compcorvar_bold.svg"><img src="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-compcorvar_bold.svg" alt="CompCor variance"></a><figcaption>…_task-production_run-01_desc-compcorvar_bold.svg</figcaption></figure>
-<div class="say"><b>In one breath:</b> For each noise region, how much of its fluctuation is explained by the first 1, 2, 3… components. Steep curves mean the noise has a few dominant patterns; shallow ones mean it's spread over many.</div>
-<ul>
-<li>Four panels, left to right: aCompCor using only the CSF region, only white matter, the combined region, and tCompCor. Horizontal axis: number of components included. Vertical axis: cumulative percentage of that region's variance explained. Purple curve: the running total. Dotted vertical lines with numbers: how many components it takes to reach 50% (blue), 70% (orange) and 90% (green).</li>
-<li>Production run 1: CSF 9 / 28 / 80 components for 50 / 70 / 90%; white matter 71 / 112 / 163; combined 67 / 110 / 162; tCompCor 5 / 11 / 47.</li>
-<li>So our 5 combined components explain well under half of the white-matter/fluid fluctuation (67 would be needed for 50%). That's normal for this kind of plot; the first few components capture the biggest shared patterns (breathing, slow drifts, motion) and the rest is mostly unstructured noise. Using 67 would eat a third of the 201 volumes' worth of information and could remove task signal.</li>
-<li>The 50% count is what fMRIPrep uses by default to decide how many to save; it isn't a recommendation for the model.</li>
-<li>Other runs are similar: combined region 39 to 67 components for 50%.</li>
-</ul>
-<dl><dt>Why 5 components?</dt><dd>It's a common choice: the original CompCor paper (Behzadi et al. 2007) used 5, and many pipelines use 5 or 6. A principled alternative is to compare models with different numbers using the shuffle test or a held-out run; we haven't done that.</dd></dl>
+<h3 id="f-compcorvar">CompCor variance explained</h3>
+<p>Cumulative variance explained by principal components in CSF, white matter, combined white-matter/CSF, and tCompCor masks, with vertical markers at 50%, 70%, and 90%. Task GLMs include the first 5 combined aCompCor components; resting-state models include up to 10 (stepping down to 5 if residual degrees of freedom are tight).</p>
 
 <h3 id="f-carpet">BOLD summary (carpet plot)</h3>
-<figure><a href="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-carpetplot_bold.svg"><img src="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-carpetplot_bold.svg" alt="Carpet plot"></a><figcaption>…_task-production_run-01_desc-carpetplot_bold.svg</figcaption></figure>
-<div class="say"><b>In one breath:</b> The whole run at a glance. The top lines are summary signals over time (average brain signal, fluid, white matter, how much the image changed, how much the head moved). The big gray picture below has one row per voxel and one column per volume. Motion problems show up as a spike in the motion line lined up with a vertical stripe through the carpet.</div>
-<h4>The five lines at the top</h4>
-<table>
-<tr><th>Line</th><th>What it is</th><th>Production run 1 (max / mean / spread)</th></tr>
-<tr><td>GS (pink)</td><td>Global signal: the average BOLD intensity over the whole brain mask, in arbitrary scanner units.</td><td>221.0 / 219.7 / 0.46</td></tr>
-<tr><td>CSF (yellow)</td><td>Average signal in the fluid region.</td><td>240.5 / 238.2 / 0.71</td></tr>
-<tr><td>WM (green)</td><td>Average signal in white matter.</td><td>175.6 / 175.0 / 0.22</td></tr>
-<tr><td>DVARS (cyan)</td><td>How much the whole image changed from the previous volume: the square root of the average squared voxel-by-voxel change. This version is "standardized": divided by the change you'd expect from normal noise, so 1 is typical and has no units.</td><td>1.70 / 1.10 / 0.13</td></tr>
-<tr><td>FD (purple)</td><td>Framewise displacement in mm: |Δx| + |Δy| + |Δz| + 50 mm × (|Δrotation x| + |Δy| + |Δz|), with rotations in radians. Head movement since the previous volume.</td><td>0.32 / 0.06 / 0.04</td></tr>
-</table>
+<p>Plots global signal (GS), CSF, WM, standardized DVARS (typical value ~1), and FD (mm) above a raster of detrended, standardized voxel time courses grouped by tissue (cortex, subcortical gray, peripheral WM/CSF, deep WM/CSF, cerebellum, crown). Vertical dark or light bands spanning tissue rows aligned with FD and DVARS spikes indicate head motion; sudden global steps suggest scanner instability; periodic patterns restricted to cortex can reflect task blocks.</p>
+
+<h3 id="f-confcorr">Confound correlations</h3>
+<p>Heatmap of pairwise correlations among selected confound series and a bar chart of absolute correlation with global signal. Useful for checking collinearity among noise metrics (note that <code>a_comp_cor</code> components and standardized DVARS are omitted from this fMRIPrep plot by design).</p>
+
+<h3 id="f-about">About, Methods, and Errors</h3>
+<p>Records the fMRIPrep version, command line, boilerplate methods text, and runtime errors. "No errors to report!" confirms only that execution finished without crashing.</p>
+<div class="warn"><b>Note on boilerplate Methods text:</b> When multiple runs or participants share an output directory, fMRIPrep's boilerplate summary can reflect a different pass. Always verify per-run settings (slice timing, distortion correction method, run count) from the individual run boxes and <code>work/passes/sub-*/</code> logs before copying text into a manuscript.</div>
+
+<h3 id="f-used">What the pipeline uses from fMRIPrep</h3>
 <ul>
-<li>Each line has its own vertical scale, so heights can't be compared between lines. The pale horizontal line with a small number at the left of each is that line's 95th percentile, not a cutoff. The first FD and DVARS values are missing because there's no earlier volume to compare with.</li>
-<li>The horizontal axis is time in minutes:seconds (here 00:00 to 07:32).</li>
-</ul>
-<h4>The carpet</h4>
-<ul>
-<li>Each row is one voxel's time course (a sample of voxels, not all of them), with its slow trend removed and scaled so each row has the same spread. White is higher than that voxel's usual, black lower. These aren't raw intensities and aren't activation.</li>
-<li>Rows are grouped by tissue, with a colored strip on the left: blue = cortical gray matter, orange = deep gray matter (subcortical nuclei), green = white matter and fluid near the surface, red = deep white matter and fluid (the aCompCor region), purple = cerebellum, brown = the crown just outside the brain. Within each group, rows with similar time courses are placed next to each other, so neighboring rows aren't neighboring voxels.</li>
-</ul>
-<h4>How to read it</h4>
-<ul>
-<li>Motion: an FD spike lined up with a DVARS spike and a vertical black or white stripe through many groups. Breathing: fine regular banding. Scanner problems: sudden steps in all groups at once. Task: patterns in the cortex group only, often repeating with the block timing, without FD spikes.</li>
-<li>Production run 1: very little motion (FD mean 0.06 mm, max 0.32 mm, both small). The biggest FD and DVARS values are near the end, at about 7:30. No stripes through the whole carpet. Some slow structured patches in the cortex rows, which is expected in a task.</li>
-<li>fMRIPrep marks volumes as outliers if FD &gt; 0.5 mm or standardized DVARS &gt; 1.5. Production's DVARS reaches 1.70, so a couple of volumes would be flagged by that rule, but we don't use fMRIPrep's outlier flags; our model only removes volumes with FD &gt; 0.9 mm.</li>
+<li>Preprocessed BOLD in native T1w space (<code>space-T1w_desc-preproc_bold</code>) and native surface space (<code>hemi-{L,R}_space-fsnative_bold.func.gii</code>), along with per-run brain masks and JSON timing metadata (TR and slice-timing reference).</li>
+<li>Confounds: 6 rigid-body motion parameters and their first differences (plus squared terms in resting state), combined-mask aCompCor components (5 for task, up to 10 for rest), non-steady-state indicators, FD, and standardized DVARS (for resting censoring). Task GLMs generate their own cosine drift terms and FD &gt; 0.9 mm spike regressors.</li>
+<li>FreeSurfer native anatomical parcellations (<code>desc-aparcaseg_dseg</code>), white/pial/midthickness surfaces, sulcal depth, native preprocessed T1w, and T2w aligned to T1w for the myelin proxy map.</li>
 </ul>
 
-<h3 id="f-confcorr">Correlations among nuisance regressors</h3>
-<figure><a href="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-confoundcorr_bold.svg"><img src="../fmriprep/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-confoundcorr_bold.svg" alt="Confound correlations"></a><figcaption>…_task-production_run-01_desc-confoundcorr_bold.svg</figcaption></figure>
-<div class="say"><b>In one breath:</b> Which noise measures move together. Left: a grid of correlations between 20 noise time courses. Right: how strongly each one tracks the global signal. It helps spot redundant regressors; it isn't a test of anything.</div>
-<ul>
-<li><b>Left (heat map):</b> each cell is the correlation between two noise time courses: red positive, blue negative, pale near zero. The diagonal is deliberately blanked (every series correlates perfectly with itself). Only every second label is printed.</li>
-<li><b>Right (bars):</b> the size of each series' correlation with the global signal, largest first, with the sign dropped (use the heat map for the sign). The first bar is the global signal itself (1.0). Bar colors don't mean anything.</li>
-<li><b>Names:</b> <code>global_signal</code>, <code>csf</code>, <code>white_matter</code> and <code>csf_wm</code> are average signals. <code>tcompcor</code> is the average signal in the tCompCor region (not a component). <code>c_comp_cor_03</code> is the 4th CSF-only component (counting from 00), <code>w_comp_cor_05</code> the 6th white-matter-only component, <code>edge_comp_10</code> the 11th crown component, <code>cosine01</code> a slow drift term, <code>trans_z</code> up-down head shift (mm), <code>rot_z</code> rotation about the vertical axis (radians), <code>dvars</code> the unstandardized DVARS.</li>
-<li><b>Left out of this plot on purpose:</b> the <code>a_comp_cor</code> and <code>t_comp_cor</code> components and standardized DVARS. So our model's own aCompCor regressors aren't shown here.</li>
-<li>Production run 1: the strongest relationships with the global signal are tcompcor 0.91, c_comp_cor_03 0.69, w_comp_cor_05 0.59 (negative), csf 0.59, edge_comp_10 0.57, white_matter 0.55. Motion terms are weaker (trans_z 0.35, rot_z 0.29).</li>
-<li>Why it matters: if two regressors in the model are nearly the same (correlation near 1), the model can't tell them apart and their individual estimates become unstable. That's a problem for the nuisance regressors only if they also overlap with the task regressors, which this plot doesn't show.</li>
-</ul>
+<h2 id="mriqc">4. MRIQC reports</h2>
+<p>MRIQC inspects raw BIDS images prior to preprocessing, writing one HTML report per scan under <code>derivatives/mriqc/</code> plus group summary pages (<code>group_T1w.html</code>, <code>group_T2w.html</code>, <code>group_bold.html</code>).</p>
 
-<h3 id="f-runs">All six runs compared</h3>
-<p>The same figures exist for every run. The quick comparison: look at each run's carpet plot and FD line first.</p>
-<table>
-<tr><th>Run (scan order)</th><th>Volumes</th><th>FD mean / max (mm)</th><th>Std. DVARS mean / max</th><th>Volumes removed by our model (FD &gt; 0.9)</th><th>Notes</th></tr>
-<tr><td>1. ALM semantic</td><td>181</td><td>0.108 / 1.033</td><td>1.17 / 2.69</td><td>1</td><td>Biggest movement of the session at about 6:06 (volume 162), with a visible stripe through the carpet. Strongest motion–signal correlations (rot_z 0.53).</td></tr>
-<tr><td>2. ALM rhyme</td><td>181</td><td>0.106 / 0.669</td><td>1.16 / 2.16</td><td>0</td><td>A movement at about 6:22 (volume 169) with a late dark patch in the cortex rows.</td></tr>
-<tr><td>3. Production</td><td>201</td><td>0.060 / 0.324</td><td>1.10 / 1.70</td><td>0</td><td>Quiet.</td></tr>
-<tr><td>4. Auditory</td><td>163</td><td>0.067 / 0.164</td><td>1.06 / 1.37</td><td>0</td><td>Quietest. The failed sound check isn't a motion problem.</td></tr>
-<tr><td>5. Reading</td><td>163</td><td>0.065 / 0.559</td><td>1.11 / 2.10</td><td>0</td><td>One movement at about 1:33 (volume 41), above fMRIPrep's 0.5 mm flag but below our 0.9 mm.</td></tr>
-<tr><td>6. Sentence completion</td><td>110</td><td>0.064 / 0.198</td><td>1.11 / 1.49</td><td>0</td><td>Quiet.</td></tr>
-</table>
-<p>The pattern: the two ALM runs at the start of the session moved most, then the participant settled. None of the runs is bad enough to exclude. Movements between 0.5 and 0.9 mm (rhyme, reading) aren't removed by our model; whether to lower our 0.9 mm cutoff is a judgment call worth discussing.</p>
-
-<h3 id="f-about">About, Methods and Errors</h3>
+<h3 id="m-mosaic">Mosaic layout</h3>
 <ul>
-<li><b>About:</b> fMRIPrep 25.2.7, processed 2026-10-27 (UTC), and the exact command: participant NNC003, output spaces T1w and MNI152NLin2009cAsym at 2 mm, <code>--use-syn-sdc warn</code> (use a fieldmap-free correction <i>only if</i> no usable fieldmap exists; NNC003 had one, so it wasn't used), 4 processes, 4 threads, 7,333 MB memory.</li>
-<li><b>Methods:</b> an automatically written methods paragraph (in HTML, Markdown and LaTeX, with references), offered free to reuse in papers.</li>
+<li>Most mosaics show axial slices read left-to-right, bottom-to-top, followed by a row of sagittal slices (left-to-right, posterior on the left, anterior on the right). L marks the participant's left on screen left.</li>
+<li>Corner numbers are zero-based image slice indices (not millimetres).</li>
+<li>Background mosaics use a reversed yellow-to-purple scale (yellow = low, purple = high) that intentionally saturates the head so faint ghosts, eye spillover, ringing, or wrap-around in the air become visible.</li>
 </ul>
-<div class="warn"><b>The Methods text in this report describes the wrong participant.</b> It says 10 BOLD runs, 10 fieldmaps and fieldmap-free ("SyN") distortion correction. NNC003 has 6 runs and was corrected with its fieldmap pair (every run box says PEPOLAR). All three participants' reports carry the same paragraph. fMRIPrep writes one methods file per output folder, and the last fMRIPrep job processed NNC001 and NNC002 together; 10 runs with no usable fieldmap is NNC002. So: never copy this text into a paper without checking it against the run boxes. The run-by-run information is correct.</div>
-<ul>
-<li>The rest of the Methods text is accurate for our setup: ANTs 2.6.2 bias correction and skull stripping, FSL FAST tissues, FreeSurfer 7.3.2 with T2w pial refinement, MCFLIRT motion correction, AFNI 3dTshift slice timing to 1.08 s, bbregister 6 dof, CompCor at 50%, outliers at FD 0.5 mm or DVARS 1.5, one-step resampling with cubic B-spline interpolation.</li>
-<li><b>Errors: "No errors to report!"</b> means nothing crashed. It doesn't mean the data are good; that's what the figures are for.</li>
-</ul>
-
-<h3 id="f-used">What our analysis actually takes from fMRIPrep</h3>
-<ul>
-<li>The preprocessed BOLD runs in T1w space (<code>space-T1w_desc-preproc_bold</code>): motion-corrected, slice-time corrected, distortion-corrected and aligned to the anatomy in one resampling step.</li>
-<li>Each run's brain mask (<code>desc-brain_mask</code>). When a task has several runs, only voxels inside every run's mask are analyzed.</li>
-<li>The TR and the slice-timing reference moment from each run's JSON file.</li>
-<li>From the confounds table: 6 motion parameters (3 shifts, 3 rotations) and their 6 first differences, the first 5 combined aCompCor components, any non-steady-state flags, and FD (which our code turns into one regressor per volume with FD &gt; 0.9 mm). That's 17 nuisance regressors plus spikes. Not used: global signal, tCompCor, crown components, fMRIPrep's cosine terms (our model makes its own), fMRIPrep's outlier flags.</li>
-<li>FreeSurfer outputs: the anatomical labels (<code>desc-aparcaseg_dseg</code>) for all our regions, and the white, pial and mid-thickness surfaces and sulcal depth for the surface maps.</li>
-<li>The T1w (for display) and the T2w resampled to T1w space (for the myelin map).</li>
-</ul>
-
-<h2 id="mriqc">4. The MRIQC reports</h2>
-<p>MRIQC (MRI quality control) is a separate program that measures image quality on the raw scans, before preprocessing. It makes one report per scan: <code>derivatives/mriqc/sub-NNC003_ses-01_T1w.html</code>, <code>..._T2w.html</code>, and one per functional run (<code>..._task-production_run-01_bold.html</code> and five more), plus three group reports comparing all pilots (<code>group_T1w.html</code>, <code>group_T2w.html</code>, <code>group_bold.html</code>). The reports say they're version 24.1.0.dev0 (the container file is named 24.0.2; the report's own label is the reliable one).</p>
-<div class="say"><b>In one breath:</b> MRIQC answers "is this scan technically OK?" with pictures designed to make artifacts visible and a long list of numbers. For NNC003 all scans are usable; the ALM runs have the most motion-related problems, and every BOLD run has weak signal at the bottom of the brain.</div>
-
-<h3 id="m-mosaic">How the mosaics are laid out</h3>
-<ul>
-<li>A mosaic is a grid of slices. The main grid is axial slices (horizontal cuts), read left to right, row by row, from the bottom of the head up. The last row is sagittal slices (side views) from the person's left to right. There are no coronal slices.</li>
-<li>L is the person's left, on the screen's left. In sagittal slices P (back) is on the left and A (front) on the right.</li>
-<li>The small number in the corner of each slice is the slice's index in the image (counting from 0), not millimetres. "Zoomed" mosaics are cropped first, so their indices don't match the full images. Skipped numbers just mean not every slice is shown.</li>
-<li>There's no intensity scale; the values are arbitrary scanner units.</li>
-<li>Two color schemes: normal grayscale (black low, white high), and for "background" views a reversed yellow-to-purple scale where <b>yellow is low and purple is high</b>. The background views deliberately max out the brain so faint signal in the air around the head becomes visible.</li>
-</ul>
-<p>Artifact words used below: a <b>ghost</b> is a faint displaced copy of the image (in EPI, typically shifted by half the image along the phase-encoding direction); <b>wrap-around</b> is anatomy outside the image area folding in from the opposite edge; <b>ringing</b> is bright-dark bands next to sharp edges; <b>dropout</b> is signal lost near air; a <b>spike</b> is a brief abnormal signal change in one or a few volumes.</p>
 
 <h3 id="m-anat">Anatomical reports (T1w and T2w)</h3>
-<p>Each has two figures and the About section.</p>
-<figure><a href="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_desc-background_T1w.svg"><img src="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_desc-background_T1w.svg" alt="T1w background mosaic"></a><figcaption>T1w "View of the background of the anatomical image": sub-NNC003_ses-01_desc-background_T1w.svg</figcaption></figure>
-<h4>Background mosaic</h4>
 <ul>
-<li><b>Shows:</b> the whole raw image, with the color scale set to make the air around the head visible. Brain and scalp are saturated purple; air is yellow.</li>
-<li><b>Read it:</b> look outside the head, where there should be nothing. Problems: copies of the head outline (ghosts or motion), streaks running from the eyes or through the brain, anatomy appearing at the opposite edge (wrap-around). Some grainy noise, especially low in the neck, is normal.</li>
-<li><b>NNC003 T1w:</b> clean. The air is almost uniformly yellow; no ghosts or wrap-around.</li>
-<li><b>NNC003 T2w:</b> less clean. Around eye level (axial indices about 109 to 131) a band of structured signal runs sideways through the air in front of the face. That's most likely signal from the moving eyes spilling along the phase-encoding direction. It stays outside the brain and the zoomed view looks fine, so it doesn't harm the anatomy, but it's real, and MRIQC's automatic artifact number (QI1) missed it, which is why you look at the pictures.</li>
-</ul>
-<figure><a href="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_desc-zoomed_T1w.svg"><img src="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_desc-zoomed_T1w.svg" alt="T1w zoomed mosaic"></a><figcaption>T1w "Zoomed-in mosaic view of the brain": sub-NNC003_ses-01_desc-zoomed_T1w.svg</figcaption></figure>
-<h4>Zoomed mosaic</h4>
-<ul>
-<li><b>Shows:</b> the raw image cropped to a box around the brain, in normal grayscale (some eye and neck is still in the box).</li>
-<li><b>Read it:</b> the gray/white boundary should be sharp in every slice. Motion makes edges blurred or doubled; ringing makes thin repeated bands; uneven brightness across one tissue means a bias field (normal on raw images; it's corrected later); cortex cut off at an edge means incomplete coverage.</li>
-<li><b>NNC003:</b> sharp boundaries and clear folds in both T1w and T2w; full coverage from the cerebellum to the top of the head; no blur or doubling.</li>
+<li><b>Background mosaic:</b> Inspect air outside the head for ghost copies, motion streaks, eye-level phase-encoding bands, or wrap-around. Automatic artifact metrics (such as QI1) can miss localized air bands, so always check the image visually.</li>
+<li><b>Zoomed mosaic:</b> Inspect cropped grayscale brain slices for sharp gray/white boundaries, absence of motion blur or ringing, and complete anatomical coverage from cerebellum to superior vertex.</li>
 </ul>
 
-<h3 id="m-bold">Functional reports (one per run)</h3>
-<p>Five figures, shown here for production run 1.</p>
-<figure><a href="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-stdev_bold.svg"><img src="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-stdev_bold.svg" alt="Standard deviation map"></a><figcaption>"Standard deviation of signal through time": …_desc-stdev_bold.svg</figcaption></figure>
-<h4>1. Standard deviation of signal through time</h4>
-<ul>
-<li><b>Shows:</b> for each voxel, how much its signal fluctuates over the run (after motion correction). Dark purple = steady, yellow = variable. 64 axial slices plus 8 sagittal.</li>
-<li><b>Read it:</b> bright eyes, bright brain edges and bright fluid spaces are normal (eyes move, edges shift slightly with any motion, fluid pulses). Worry about whole slices that are bright (a slice-specific problem), alternating bright and dark slices (an interleaving problem), or stripes. A dark area isn't necessarily good: an area with almost no signal also has almost no fluctuation, so always compare with the mean image.</li>
-<li><b>NNC003:</b> eyes brightest, bright rims at the brain edge, deep brain calm. No slice problems.</li>
-</ul>
-<figure><a href="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-background_bold.svg"><img src="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-background_bold.svg" alt="BOLD background mosaic"></a><figcaption>"View of the background of the voxel-wise average of the BOLD timeseries": …_desc-background_bold.svg</figcaption></figure>
-<h4>2. Background of the average BOLD image</h4>
-<ul>
-<li><b>Shows:</b> the run's average image with the yellow-to-purple background scale (yellow low, purple high).</li>
-<li><b>Read it:</b> EPI always has some ghosting; look for how strong it is and whether it overlaps the brain.</li>
-<li><b>NNC003:</b> faint structured signal in front of and behind the head, which is the front-back (phase-encoding) direction, typical EPI ghosting. MRIQC's ghost-to-signal ratio is 0.075 along that direction versus 0.018 sideways (that's the ghost region's intensity relative to the brain's, not a percentage of anything failing). It's the same in all six runs and between the other two pilots' values.</li>
-</ul>
-<figure><a href="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-zoomed_bold.svg"><img src="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-zoomed_bold.svg" alt="BOLD zoomed mean"></a><figcaption>"Voxel-wise average of BOLD time-series, zoomed-in covering just the brain": …_desc-zoomed_bold.svg</figcaption></figure>
-<h4>3. Zoomed average BOLD image</h4>
-<ul>
-<li><b>Shows:</b> the run's average image, cropped around the brain, normal grayscale. This is what the raw functional data look like: 2.6 mm voxels, much blurrier than the anatomy, and not yet distortion-corrected.</li>
-<li><b>Read it:</b> is the whole brain covered (top of the head to the cerebellum)? Where is the signal weak? Look at the bottom of the frontal lobe and the front and bottom of the temporal lobes.</li>
-<li><b>NNC003:</b> good signal over most of the cortex. The lower front of the brain (above the sinuses) and the lower and front temporal lobes are dark and ragged, which is the signal dropout that later shows up as hatching on the surface maps. Coverage is complete.</li>
-</ul>
-<figure><a href="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-carpet_bold.svg"><img src="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-carpet_bold.svg" alt="MRIQC carpet plot"></a><figcaption>"Carpetplot and nuisance signals": …_desc-carpet_bold.svg</figcaption></figure>
-<h4>4. Carpet plot and nuisance signals</h4>
-<p>Similar to fMRIPrep's, but with different lines on top:</p>
-<ul>
-<li><b>"slice-wise noise average on background"</b> (thin colored lines, one per slice): the average signal in the air around each slice over time. A sudden jump in all lines at once means a scanner spike or interference. No scale is printed; it's for spotting jumps. NNC003: flat.</li>
-<li><b>"outliers [%]"</b> (red): the fraction of brain voxels flagged as outliers by AFNI's <code>3dToutcount</code> in each volume. <b>The label is wrong: the values are fractions, not percentages.</b> Production's "max 0.031%" is really 3.1% of voxels; "mean 0.003%" is 0.3%.</li>
-<li><b>DVARS</b> (green): how much the image changed from the previous volume, on a scale where the brain's median signal is 1000, so 10 means a change of about 1% of the typical signal. Production: max 37.6, mean 19.5.</li>
-<li><b>FD (mm)</b> (blue): head movement between volumes. Production: max 0.34 mm, mean 0.05 mm. The extra horizontal line at 0.20 mm is MRIQC's motion threshold for counting.</li>
-<li>The pale horizontal line with a number on each trace is that trace's 95th percentile; σ is its standard deviation.</li>
-<li><b>The carpet:</b> one row per voxel, one column per volume, each row detrended and scaled (white high, black low). Blocks: cortical gray matter (blue label), deep gray matter (orange), white matter plus CSF (green), cerebellum (red), and the crown just outside the brain (purple). Within a block, similar rows are grouped together.</li>
-<li><b>Read it:</b> a vertical stripe through several blocks, lined up with spikes in FD and DVARS, is motion. Broad horizontal bands are slow shared fluctuations (breathing, drift, or the task).</li>
-<li><b>NNC003 production:</b> calm for most of the run; the biggest FD and DVARS peaks are at volume 199 (about 7:30), right at the end, with the outlier peak one volume earlier.</li>
-</ul>
-<figure><a href="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-mean_bold.svg"><img src="../mriqc/sub-NNC003/figures/sub-NNC003_ses-01_task-production_run-01_desc-mean_bold.svg" alt="BOLD mean full field"></a><figcaption>"Voxel-wise average of BOLD time-series" (Extended echo-wise reports): …_desc-mean_bold.svg</figcaption></figure>
-<h4>5. Average BOLD image, full field</h4>
-<ul>
-<li><b>Shows:</b> the same average image as figure 3 but uncropped, so you see where the head sits in the image and whether anything is cut off. "Echo-wise" is just a heading; these are single-echo scans.</li>
-<li><b>NNC003:</b> the head sits inside the image with room to spare; covers the cerebellum to the top of the head; nothing wraps around.</li>
-</ul>
-<h4>The other five runs</h4>
-<ul>
-<li>Same spatial picture in all: EPI ghosting in the air, bright variable eyes, weak signal at the bottom of the brain.</li>
-<li><b>Semantic:</b> the worst run. Many outliers in the first minute (22% of voxels in the very first volume) and again at the end; largest movement at volume 162 (6:06). Highest outlier fraction of all 24 pilot runs, lowest tSNR of NNC003's runs (37).</li>
-<li><b>Rhyme:</b> outliers build up toward the end; largest movement 0.70 mm at volume 169 (6:22), where 17% of voxels are outliers. 18% of volumes above 0.2 mm.</li>
-<li><b>Reading:</b> one sharp event at volume 41 (1:33): FD 0.60 mm, DVARS 61, 4.5% outliers, a visible stripe. Otherwise excellent (tSNR 72, the highest of all pilot runs). A good run-level number can hide one bad moment.</li>
-<li><b>Auditory:</b> no movement above 0.2 mm, but slow fluctuations and more outliers at the start and end; tSNR 46. Low motion doesn't guarantee a stable signal.</li>
-<li><b>Sentence completion:</b> clean; short (110 volumes) by design.</li>
-</ul>
+<h3 id="m-bold">Functional reports</h3>
+<ol>
+<li><b>Temporal standard deviation:</b> High variability in eyes, brain edges, and CSF is normal; inspect for whole-slice brightening, alternating slice bands, or striping. Compare with the mean image because dropout regions also have low variance.</li>
+<li><b>Background of mean BOLD:</b> Check severity of phase-encoding EPI ghosting in air and confirm it does not fold across cortex.</li>
+<li><b>Zoomed mean BOLD:</b> Confirm full brain coverage and note susceptibility dropout in orbitofrontal and inferior/anterior temporal cortex.</li>
+<li><b>Carpet plot and nuisance traces:</b> Displays slice-wise background averages (flat unless RF/scanner spikes occur), AFNI outlier fraction (note: MRIQC's axis label prints <code>[%]</code> even though values are fractions), unstandardized DVARS (scaled to median brain = 1000), FD (mm, with a 0.20 mm reference line), and the tissue-grouped voxel carpet.</li>
+<li><b>Full-field mean BOLD:</b> Uncropped mean volume confirming head placement within the field of view and absence of wrap-around.</li>
+</ol>
 
-<h3 id="m-about">The About section</h3>
-<ul>
-<li><b>Errors: "No errors to report!"</b> means the program didn't crash; it says nothing about image quality.</li>
-<li><b>Reproducibility and provenance:</b> MRIQC version, Nipype version (the workflow engine, 1.8.6), TemplateFlow version (template library, 24.2.0), the input file, and an MD5 checksum (a fingerprint that identifies exactly which file was processed). "fd_thres 0.2" is the FD threshold used for counting. For anatomical scans, "large_rot_frame: true" means the image is stored rotated enough that more than 500 voxels of the image frame are empty, not that the head rotated; "small_air_mask: false" means the air region was big enough to measure noise.</li>
-<li><b>Dataset information:</b> the scan settings copied from the image's metadata: Siemens Prisma Fit at 3 tesla, 32-channel head coil. BOLD: TR 2.26 s, echo time 31 ms, flip angle 71°, 64 slices, multiband 2 (two slices at once), phase encoding <code>j-</code>, total readout time 0.0448 s. T1w echo time 2.67 ms; T2w echo time 567 ms (normal for this kind of 3D T2 sequence).</li>
-<li><b>Extracted image quality metrics (IQMs):</b> the full list of numbers, explained below.</li>
-<li><b>Overall Quality Rating and Record specific artifacts:</b> a form for a person to rate the scan (Exclude, Poor, Acceptable, Excellent; the slider starts at 2.5, which is a default, not a rating), tick the artifacts they saw (head motion, eye spillover along the phase-encoding axis, other spillover, coil failure, global or local noise, electromagnetic interference, field-of-view problems or wrap-around, aliasing ghosts, other ghosts, uneven brightness from the transmit/receive field (B1), brightness changing over time, prior processing such as defacing, other), add comments and a confidence level. <b>Nothing is saved unless you press Download</b> (saves a small file on your computer) or Share (sends the rating to MRIQC's public database). Closing the page loses it.</li>
-</ul>
+<h3 id="m-about">About section</h3>
+<p>Shows MRIQC/Nipype/TemplateFlow versions, input filename and MD5 checksum, acquisition metadata copied from the BIDS sidecar, full extracted IQMs, and a manual rating widget (ratings are local only unless explicitly downloaded).</p>
 
-<h3 id="m-iqms">Every quality metric, in plain words</h3>
-<p>"Better" gives the usual direction; most have no fixed cutoff, and the useful comparison is against the same scan type in other sessions. With three pilots, "typical" just means "in the range of the three".</p>
-<h4>Anatomical metrics (T1w / T2w for NNC003)</h4>
+<h3 id="m-iqms">Quality metrics (IQMs)</h3>
+<p>Most IQMs lack universal cutoffs and are best interpreted by comparing the same scan modality across sessions on the same scanner.</p>
+
+<h4>Anatomical IQMs</h4>
 <table>
-<tr><th>Metric</th><th>What it measures</th><th>Better</th><th>NNC003 T1w / T2w</th></tr>
-<tr><td>cjv</td><td>Coefficient of joint variation: how much the gray and white matter intensity spreads overlap, relative to the gap between them. Here computed with medians and robust spreads.</td><td>lower</td><td>0.57 / 1.05</td></tr>
-<tr><td>cnr</td><td>Contrast-to-noise ratio: gap between gray and white matter medians divided by the combined noise of gray matter, white matter and air.</td><td>higher</td><td>1.90 / 0.75</td></tr>
-<tr><td>efc</td><td>Entropy focus criterion: how spread-out (disordered) the intensities are. Ghosting and blur raise it.</td><td>lower</td><td>0.51 / 0.44</td></tr>
-<tr><td>fber</td><td>Foreground-to-background energy ratio: average squared intensity inside the head divided by that in the air. <b>−1 means it couldn't be computed</b> because the T1w's air is essentially zero (true for all three pilots), not a bad score.</td><td>higher</td><td>−1 / 6076</td></tr>
-<tr><td>fwhm_x, _y, _z, _avg</td><td>Estimated image smoothness (blur) along each axis and on average, in voxels (1 mm here, so the same in mm).</td><td>lower</td><td>5.1 / 2.4 (avg)</td></tr>
-<tr><td>icvs_csf, _gm, _wm</td><td>Fraction of the intracranial volume classified as CSF, gray matter, white matter. Describes the anatomy and segmentation; no good direction.</td><td>–</td><td>0.28, 0.38, 0.34 / 0.27, 0.35, 0.38</td></tr>
-<tr><td>inu_med, inu_range</td><td>Intensity non-uniformity: the median and the spread (95th minus 5th percentile) of the brightness correction field N4 estimated. A wider range means more uneven brightness on the raw image.</td><td>range: lower</td><td>0.43, 0.18 / 0.77, 0.16</td></tr>
-<tr><td>qi_1</td><td>Quality index 1 (Mortamet): fraction of the air region with artifact-like intensity (ghosts, streaks). Note it was 0 for the T2w despite the visible eye-level band.</td><td>lower</td><td>0 / 0</td></tr>
-<tr><td>qi_2</td><td>Quality index 2: how badly the air's noise departs from the pattern pure noise should have.</td><td>lower</td><td>0.0046 / 0.0008</td></tr>
-<tr><td>rpve_csf, _gm, _wm</td><td>Residual partial volume error: how many voxels are mixtures of tissues. The scale in this version is odd (about 8); don't read it as a percentage. Compare between scans only.</td><td>lower</td><td>about 8.6 / 8.0</td></tr>
-<tr><td>size_x/y/z, spacing_x/y/z</td><td>Image dimensions (voxels) and voxel size (mm).</td><td>–</td><td>192×256×256 / 176×256×256; 1 mm</td></tr>
-<tr><td>snr_csf, _gm, _wm, _total</td><td>Signal-to-noise per tissue: median intensity divided by its spread within that tissue. "Total" is the average of the three, not a pooled value. Shown in our report.</td><td>higher</td><td>total 7.9 / 3.0</td></tr>
-<tr><td>snrd_csf, _gm, _wm, _total</td><td>Dietrich SNR: tissue intensity divided by the noise measured in the air. Very large for T1w because its air is nearly noise-free, so not comparable to snr_total.</td><td>higher</td><td>total 172 / 14</td></tr>
-<tr><td>summary_{bg,csf,gm,wm}_{mean,median,mad,stdv,k,p05,p95,n}</td><td>Descriptive statistics of intensity in the air (bg) and each tissue: mean, median, MAD (median absolute deviation, a robust spread), standard deviation, kurtosis (k: how heavy the tails are), 5th and 95th percentiles, and number of voxels. Building blocks for the metrics above.</td><td>–</td><td>see the report</td></tr>
-<tr><td>tpm_overlap_csf, _gm, _wm</td><td>Overlap between this person's tissue maps and a template's tissue probability maps. Low values can mean a segmentation problem.</td><td>higher</td><td>0.20, 0.53, 0.55 / 0.24, 0.51, 0.54</td></tr>
-<tr><td>wm2max</td><td>White matter median intensity relative to the brightest part of the image. Very low values mean something much brighter than white matter (fat, vessels) dominates the intensity range. Expected to be low on T2w where white matter is dark.</td><td>–</td><td>0.89 / 0.30</td></tr>
+<tr><th>Metric</th><th>What it measures</th><th>Better</th></tr>
+<tr><td><code>cjv</code></td><td>Coefficient of joint variation (gray/white overlap relative to separation).</td><td>lower</td></tr>
+<tr><td><code>cnr</code></td><td>Gray-to-white contrast-to-noise ratio.</td><td>higher</td></tr>
+<tr><td><code>efc</code></td><td>Entropy focus criterion; increases with ghosting and blur.</td><td>lower</td></tr>
+<tr><td><code>fber</code></td><td>Foreground-to-background energy ratio (−1 indicates background air energy was near zero and could not be computed).</td><td>higher</td></tr>
+<tr><td><code>fwhm_x/y/z/avg</code></td><td>Estimated spatial smoothness in voxels.</td><td>lower</td></tr>
+<tr><td><code>icvs_csf/gm/wm</code></td><td>Intracranial volume fractions by tissue class.</td><td>–</td></tr>
+<tr><td><code>inu_med</code>, <code>inu_range</code></td><td>Median and 5th–95th percentile spread of the estimated N4 bias field.</td><td>lower range</td></tr>
+<tr><td><code>qi_1</code>, <code>qi_2</code></td><td>Air artifact fraction (Mortamet QI1) and departure of background noise from pure noise (QI2).</td><td>lower</td></tr>
+<tr><td><code>rpve_csf/gm/wm</code></td><td>Residual partial-volume error index (compare across scans of the same version).</td><td>lower</td></tr>
+<tr><td><code>snr_csf/gm/wm/total</code></td><td>Within-tissue signal-to-noise ratio (<code>total</code> is the mean of the three tissues).</td><td>higher</td></tr>
+<tr><td><code>snrd_csf/gm/wm/total</code></td><td>Dietrich SNR using air noise as denominator (not directly comparable to <code>snr_total</code>).</td><td>higher</td></tr>
+<tr><td><code>tpm_overlap_csf/gm/wm</code></td><td>Overlap between estimated tissue maps and template priors.</td><td>higher</td></tr>
+<tr><td><code>wm2max</code></td><td>White-matter median relative to image maximum (naturally lower on T2w than T1w).</td><td>–</td></tr>
 </table>
-<h4>Functional metrics (production run 1 unless noted)</h4>
+
+<h4>Functional IQMs</h4>
 <table>
-<tr><th>Metric</th><th>What it measures</th><th>Better</th><th>NNC003</th></tr>
-<tr><td>aor</td><td>AFNI outlier ratio: average fraction of brain voxels flagged as outliers per volume. Shown in our report.</td><td>lower</td><td>0.003 (semantic 0.023, rhyme 0.014)</td></tr>
-<tr><td>aqi</td><td>AFNI quality index: on average, how different each volume's pattern is from the run's median volume.</td><td>lower</td><td>0.003 (semantic 0.014)</td></tr>
-<tr><td>dummy_trs</td><td>Non-steady-state volumes detected at the start.</td><td>–</td><td>0 in all runs</td></tr>
-<tr><td>dvars_std, dvars_nstd, dvars_vstd</td><td>Average DVARS (image change between volumes): standardized (1 is typical), non-standardized (median brain = 1000 scale), and standardized voxel by voxel.</td><td>lower</td><td>1.09, 19.5, 1.03</td></tr>
-<tr><td>efc, fber</td><td>As for anatomical scans, on the average BOLD image.</td><td>lower, higher</td><td>0.49, 593</td></tr>
-<tr><td>fd_mean, fd_num, fd_perc</td><td>Mean FD (mm), number of volumes with FD above 0.2 mm, and that as a percentage of all volumes. Shown in our report.</td><td>lower</td><td>0.055 mm, 1, 0.5%</td></tr>
-<tr><td>fwhm_x/y/z/avg</td><td>Smoothness of the BOLD images, <b>in voxels</b> (the group report wrongly labels it mm). Multiply by 2.6 for mm: production's 2.8 voxels is about 7.3 mm. This is natural image blur, not smoothing we applied.</td><td>lower</td><td>2.80 voxels</td></tr>
-<tr><td>gcor</td><td>Global correlation: the average correlation between all pairs of brain voxels' time courses. High values mean a strong shared signal (motion, breathing, or global task effects).</td><td>lower</td><td>0.007</td></tr>
-<tr><td>gsr_x, gsr_y</td><td>Ghost-to-signal ratio along x (left-right) and y (front-back, the phase-encoding direction).</td><td>lower</td><td>0.018, 0.075</td></tr>
-<tr><td>size_t/x/y/z, spacing_tr/x/y/z</td><td>Number of volumes, image dimensions, TR, voxel size.</td><td>–</td><td>201, 84×84×64, 2.26 s, 2.62×2.62×2.6 mm</td></tr>
-<tr><td>snr</td><td>Spatial signal-to-noise of the average image (brain intensity relative to its spread). Not the same as tSNR.</td><td>higher</td><td>2.36</td></tr>
-<tr><td>tsnr</td><td>Median temporal signal-to-noise over the brain. Shown in our report.</td><td>higher</td><td>69.7 (range 37 to 72)</td></tr>
-<tr><td>summary_{bg,fg}_{…}</td><td>Intensity statistics outside (bg) and inside (fg) the brain mask of the average image, as for anatomy.</td><td>–</td><td>see the report</td></tr>
+<tr><th>Metric</th><th>What it measures</th><th>Better</th></tr>
+<tr><td><code>aor</code></td><td>AFNI outlier ratio: mean fraction of brain voxels flagged per volume.</td><td>lower</td></tr>
+<tr><td><code>aqi</code></td><td>AFNI quality index: mean distance of each volume from the run median volume.</td><td>lower</td></tr>
+<tr><td><code>dummy_trs</code></td><td>Detected initial non-steady-state volumes.</td><td>–</td></tr>
+<tr><td><code>dvars_std</code>, <code>dvars_nstd</code>, <code>dvars_vstd</code></td><td>Standardized (~1 typical), unstandardized, and voxel-standardized frame-to-frame signal change.</td><td>lower</td></tr>
+<tr><td><code>efc</code>, <code>fber</code></td><td>Entropy focus criterion and foreground-to-background energy ratio on the mean BOLD image.</td><td>lower / higher</td></tr>
+<tr><td><code>fd_mean</code>, <code>fd_num</code>, <code>fd_perc</code></td><td>Mean FD (mm), count, and percentage of volumes with FD &gt; 0.2 mm.</td><td>lower</td></tr>
+<tr><td><code>fwhm_x/y/z/avg</code></td><td>Intrinsic BOLD smoothness in voxels (note: MRIQC group plots label this axis mm even though values are in voxels).</td><td>lower</td></tr>
+<tr><td><code>gcor</code></td><td>Mean pairwise temporal correlation across brain voxels; elevated by global motion, physiology, or widespread task signal.</td><td>lower</td></tr>
+<tr><td><code>gsr_x</code>, <code>gsr_y</code></td><td>Ghost-to-signal ratio along x and y (phase-encoding direction).</td><td>lower</td></tr>
+<tr><td><code>snr</code></td><td>Spatial SNR of the mean BOLD volume (distinct from temporal <code>tsnr</code>).</td><td>higher</td></tr>
+<tr><td><code>tsnr</code></td><td>Median temporal signal-to-noise ratio across the brain mask.</td><td>higher</td></tr>
 </table>
 
 <h3 id="m-group">Group reports</h3>
-<ul>
-<li>One page per scan type, with 17 panels. Each panel is one metric (or a family, like fwhm_x/y/z). Each dot is one scan or run; hover to see which file it is. Dot colors mark the metric, not the participant.</li>
-<li>The gray box covers the middle half of the values (25th to 75th percentile), with the median marked inside. The whiskers reach to the furthest values within 1.5 box-lengths of the box. Dots beyond the whiskers are worth a closer look, but MRIQC doesn't reject anything.</li>
-<li>With 3 anatomical scans or 24 runs from 3 people doing different tasks, the boxes are rough descriptions, not norms.</li>
-<li>What stands out for NNC003: semantic (0.023) and rhyme (0.014) are two of the three runs beyond the whisker for outlier fraction. For tSNR, semantic is in the bottom quarter but not beyond the whisker, a reminder that "not an outlier on the box plot" doesn't mean "fine".</li>
-<li>Known labeling quirks: the BOLD smoothness panel says mm but the values are voxels; T1w fber is −1 for everyone (not computable); tick labels for very small values all print as 0.00.</li>
-<li>Group pages are snapshots; they must be regenerated when a participant is added.</li>
-</ul>
-
-
-<h2 id="issues">5. Problems found while writing this guide</h2>
-<p>Going through every figure turned up these. None changes the results, but you should know them before presenting.</p>
-<ol>
-<li><b>fMRIPrep's Methods paragraph describes NNC002, not NNC003</b> (10 runs, fieldmap-free correction). The per-run boxes are correct. Fix: write our own methods text from the run boxes, or rerun fMRIPrep one participant per output folder.</li>
-<li><b>The sound FAIL doesn't show its known cause yet.</b> <code>validate.py</code> now labels it "FAIL (known cause)" with the earbud note, but that change isn't committed and the checks haven't been rerun, so the report still says plain FAIL.</li>
-<li><b>The check figures don't show the regions being tested.</b> Slices are placed at the biggest blob anywhere, and there are no outlines. The sound figure misses Heschl's gyrus entirely. Better: cut through each test region and outline it.</li>
-<li><b>Signal hatching varies by version.</b> New task maps use the cortical median across hemispheres after run normalization. Rest uses the lower per-run ratio to each hemisphere’s median signal. On new surface fits, hatching also marks partial run coverage. Click to see the run count.</li>
-<li><b>Viewer details:</b> its Top and Bottom views put the front of the brain at the top, unlike the report panels (front on the left); in myelin mode the help text still describes the z-maps.</li>
-<li><b>MRIQC labeling quirks:</b> the carpet plot's "outliers [%]" values are fractions (multiply by 100); the BOLD smoothness is in voxels, not mm; T1w FBER is −1 (not computable) for all pilots; and our report rounded the % of volumes above 0.2 mm to whole numbers, which made production's one crossing show as 0 (now fixed to one decimal).</li>
-<li><b>Motion between 0.5 and 0.9 mm isn't removed.</b> fMRIPrep would flag those volumes (reading at 1:33, rhyme at 6:22); our model only removes volumes above 0.9 mm. Worth deciding on purpose.</li>
-</ol>
-
+<p>One page per modality showing box-and-whisker plots across processed scans; hover over any dot to inspect its filename. Boxes span the 25th–75th percentiles with whiskers at 1.5× IQR. Small sample sizes give rough summaries rather than normative cutoffs, and group pages are static snapshots that must be regenerated after adding participants.</p>
 
 </main>
 </div>

@@ -10,7 +10,7 @@ derivatives/events/, mirroring the raw layout. Raw data is left untouched.
 
 TRIGGER_DELAY_TR is 0: the trigger marks the start of the first saved volume. The deliveries add
 one TR because the setup guide says the trigger comes after the first volume, but:
-  - ALM logs every trigger keystroke. In NNC001 (scans shorter than the tasks) it received exactly
+  - ALM logs every trigger keystroke. In SUB01 (scans shorter than the tasks) it received exactly
     one per saved volume (175 for 175 volumes, 105 for 105) and started on the first of them, so
     the task did not miss a trigger and none came from unsaved volumes.
   - The first saved volume is no brighter than later ones, so the scanner runs unsaved
@@ -38,6 +38,7 @@ TRIGGER_DELAY_TR = 0
 BASELINE = {"fixation", "fix", "control", "control_match", "control_mismatch"}
 
 
+# Read volume count (4th dim) straight from the 348-byte NIfTI header
 def n_volumes(nifti):
     with gzip.open(nifti) as f:
         header = f.read(348)
@@ -92,6 +93,7 @@ def main():
             reader = csv.DictReader(f, delimiter="\t")
             fields, rows = reader.fieldnames, list(reader)
 
+        # Undo any shift already baked into rawdata, then apply TRIGGER_DELAY_TR
         shift = TRIGGER_DELAY_TR * tr - onset_shift_added(events)
         kept, dropped, cut = [], [], []
         for row in rows:
@@ -114,6 +116,7 @@ def main():
             writer.writeheader()
             writer.writerows(kept)
 
+        # Note that EvLab reading-localizer RTs are measured from the response probe
         if "_task-readinglocalizer_" in dest.name:
             dest.with_suffix(".json").write_text(json.dumps({
                 "rt":{"Description":"Seconds from the response probe, not from trial onset. Motor regressors use recorded probe_response times relative to run_onset.","Units":"s"},

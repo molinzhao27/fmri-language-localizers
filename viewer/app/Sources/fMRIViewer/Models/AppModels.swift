@@ -1,3 +1,5 @@
+// Core value types for RAS geometry, display modes, TMS target grids, and landmarks.
+
 import Foundation
 import simd
 
@@ -16,6 +18,7 @@ extension SIMD3 where Scalar == Double {
 }
 
 extension Array where Element == [Double] {
+    // Checks that three vectors form a right-handed orthonormal frame.
     var isFrame: Bool {
         guard count == 3, allSatisfy({ $0.isPoint && abs(simd_length_squared($0.vector) - 1) < 0.001 }) else {
             return false
@@ -75,6 +78,7 @@ struct CameraCommand: Equatable, Sendable {
     let token: Int
 }
 
+// A clicked point in native RAS space, optionally tied to a cortical vertex.
 struct SurfaceHit: Sendable, Equatable {
     let ras: [Double]
     var hemisphere: String?
@@ -82,6 +86,7 @@ struct SurfaceHit: Sendable, Equatable {
     var value: Double?
 }
 
+// Uncommitted target click while waiting for or displaying engine pick details.
 struct PickPreview: Sendable, Equatable {
     let hit: SurfaceHit
     let key: String
@@ -92,6 +97,7 @@ struct PickPreview: Sendable, Equatable {
     var markerRAS: [Double] { surfaceAnchor ?? hit.ras }
 }
 
+// Target grid dimensions, spacing (mm), in-plane angle (deg), and cortical curvature toggle.
 struct GridSettings: Equatable, Sendable {
     var size: Int = 1
     var spacing: Double = 10
@@ -127,6 +133,7 @@ struct GridSettings: Equatable, Sendable {
     }
 }
 
+// A committed TMS target, tracking both live grid edits and the last engine-validated state.
 struct TargetPlan: Identifiable, Equatable, Sendable {
     let id = UUID()
     var name: String
@@ -170,6 +177,7 @@ struct TargetPlan: Identifiable, Equatable, Sendable {
                             hemisphere: pick.hemisphere, vertex: pick.vertex)
     }
 
+    // Sanitizes a target name to ASCII tokens and appends _2, _3, ... if already taken.
     static func uniqueName(_ raw: String, region: String, existing: [String]) -> String {
         func clean(_ text: String) -> String {
             text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -190,6 +198,7 @@ struct TargetPlan: Identifiable, Equatable, Sendable {
     }
 }
 
+// One of the four head fiducials (nasion, nose tip, left/right ear notches) used for registration.
 struct LandmarkEntry: Identifiable, Equatable, Sendable {
     static let defaultNames = ["Nasion", "Nose tip", "Left notch above tragus", "Right notch above tragus"]
     let name: String
@@ -254,6 +263,7 @@ struct LandmarkEntry: Identifiable, Equatable, Sendable {
         return (valid ? names : defaultNames).map { LandmarkEntry(name: $0) }
     }
 
+    // Maps legacy detector names to the current four landmark labels.
     private static func canonical(_ name: String) -> String {
         switch name.lowercased() {
         case "left tragus": return defaultNames[2].lowercased()
@@ -263,6 +273,7 @@ struct LandmarkEntry: Identifiable, Equatable, Sendable {
         }
     }
 
+    // Fills an empty landmark from auto-detection without overwriting manual placements.
     mutating func propose(from candidates: [LandmarkDTO]) {
         guard ras == nil, let entry = candidates.first(where: { Self.canonical($0.name) == Self.canonical(name) }) else { return }
         reason = entry.reason

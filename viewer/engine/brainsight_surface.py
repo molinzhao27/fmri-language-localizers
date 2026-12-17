@@ -134,6 +134,7 @@ def _map_hash(study, key):
     return _digest([key, study.inputs_hash, study.map_hash, study.hashes(files)])
 
 
+# Write to a temp file in the same directory and swap atomically.
 def _atomic(path, write):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
@@ -145,6 +146,7 @@ def _atomic(path, write):
         Path(tmp).unlink(missing_ok=True)
 
 
+# Only rewrite the cache file when missing, symlinked, or its SHA-256 differs.
 def _publish(path, data):
     checksum = hashlib.sha256(data).hexdigest()
     if path.is_symlink() or not path.is_file() or bp.sha(path) != checksum:
@@ -160,6 +162,7 @@ def _cache_dir(args, study):
     return cache
 
 
+# Pack vertex/face counts followed by contiguous float32/uint32/int32 buffers for the viewer.
 def _mesh_data(mesh, sulc=None, labels=None):
     v, f = len(mesh.verts), len(mesh.faces)
     parts = [struct.pack("<II", v, f)]
@@ -193,6 +196,7 @@ def _read_skin(path, sha_path):
     return Skin(verts, normals, faces.astype(np.int32))
 
 
+# Reuse the cached skin binary on disk if its inputs and checksum match.
 def _skin_info(study, cache):
     head = study.head
     tag = _digest([DETECTOR_VERSION, study.head_inputs_hash, study.ref.affine.tolist()])
@@ -228,6 +232,7 @@ def _estimate_head_mask(study):
     return study.head.envelope.mask
 
 
+# Scan fmriprep/sub-* for subjects with a preprocessed T1 and count available maps.
 def cmd_discover(args):
     deriv = resolve_derivatives(args.root)
     subjects = []
@@ -269,6 +274,7 @@ def _task_list(study):
     return tasks
 
 
+# Export hemisphere geometry, shading, labels, and vertex flags to content-addressed cache files.
 def _cortex_info(study, h, mesh, cache):
     previous = study._mesh_files.get(h)
     if previous:
@@ -289,6 +295,7 @@ def _cortex_info(study, h, mesh, cache):
     return descriptor
 
 
+# Load meshes, skin envelope, and map catalog for a subject.
 def cmd_load(args):
     study = _study(args)
     cache = _cache_dir(args, study)
@@ -323,6 +330,7 @@ def cmd_load(args):
             "viewer": catalog.metadata(study, cortex.myelin(study)[1]), **_capabilities()}
 
 
+# Write per-hemisphere overlay values and missing-data masks to cache files.
 def cmd_overlay(args):
     study = _study(args)
     cache = _cache_dir(args, study)
@@ -424,6 +432,7 @@ def _vertex(h, index):
     return h, index
 
 
+# Locate the target site, build the preview grid, and flag any nodes outside the T1.
 def cmd_pick(args):
     base = _study(args)
     key = args.map
@@ -443,6 +452,7 @@ def cmd_pick(args):
         site["warnings"].append(f"{len(outside)} grid nodes outside the T1. Reduce size or spacing.")
     geometry.pop("nodes", None)
     geometry.pop("coil_angle", None)
+    # Flip UI angle sign when the flat default forward axis points inferiorly.
     sign = 1 if trajectory or bp.axes_from_normal(geometry["axes"][2])[1, 2] >= -1e-12 else -1
     return {**site, **geometry, "angle_sign": sign,
             "grid_points": points, "grid_in_volume": not outside, "nodes_outside": outside,
@@ -474,6 +484,7 @@ def cmd_check_landmarks(args):
     return validate_landmarks(_study(args, anatomy_only=True), _json_arg(args.landmarks))
 
 
+# Fit a slice into the target canvas while preserving aspect ratio.
 def _slice_box(shape: tuple[int, int, int], h_axis: int, v_axis: int, width: int, height: int) -> tuple[int, int, int, int]:
     w0, h0 = shape[h_axis], shape[v_axis]
     scale = min(width / w0, height / h0)
@@ -484,6 +495,7 @@ def _slice_box(shape: tuple[int, int, int], h_axis: int, v_axis: int, width: int
     return int(left), int(top), int(w), int(h)
 
 
+# Map T1 voxel indices to radiological pixel coordinates (origin top-left).
 def _voxel_to_slice_pixel(
     shape: tuple[int, int, int],
     ijk: tuple[int, int, int],
@@ -533,6 +545,7 @@ def _parse_landmarks_arg(raw):
     return out
 
 
+# Render axial, coronal, and sagittal PNG slices centered on the requested RAS point.
 def cmd_slices(args):
     key = getattr(args, "map", None) or None
     base = _study(args, anatomy_only=not key)
@@ -560,6 +573,7 @@ def _render_slices(base, study, key, threshold, ijk, ras, landmarks, out_dir, sh
     width = height = 384
     bg = "#08101a"
     if not hasattr(base, "window"):
+        # Window T1 brightness to the 99.8th brain percentile.
         base.window = float(np.percentile(base.t1[base.brain], 99.8) * 1.1)
         if base.window <= 0:
             base.window = max(float(base.t1.max()), 1.)
@@ -650,6 +664,7 @@ def _render_slices(base, study, key, threshold, ijk, ras, landmarks, out_dir, sh
     return result
 
 
+# Validate one export target entry and verify its coordinates and source digest did not drift.
 def _draft_target(study, entry):
     require(isinstance(entry, dict), "Each target must be an object")
     key = entry.get("key", entry.get("map"))
@@ -692,6 +707,7 @@ def _draft_target(study, entry):
     return item
 
 
+# Re-read inputs fresh from disk, validate targets/landmarks, and write the Brainsight export.
 def cmd_export(args):
     # Never write from a warm map or an in-memory anatomy.
     study = Study(args.subject, args.root, getattr(args, "anat_session", None))
@@ -807,6 +823,7 @@ def build_parser():
     return parser
 
 
+# Convert a JSON worker request dict into CLI flags for the shared argparse parser.
 def _arguments(cmd, args):
     require(isinstance(cmd, str) and re.fullmatch("[a-z_]+", cmd) and cmd != "serve",
             "Invalid worker command")
@@ -917,6 +934,7 @@ def _invalid_number(value):
     raise ValueError(f"Invalid JSON number {value}")
 
 
+# Read one JSON request per line on stdin and write one JSON reply per line to the protocol stream.
 def serve(stdin, protocol):
     worker = Worker()
     for line in stdin:

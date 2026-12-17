@@ -4,10 +4,10 @@
 #   -> maps on the cortical surface -> report.
 #
 # Usage, on the processing machine:
-#   code/process_subject.sh NNC004            start in the background and return immediately
-#   code/process_subject.sh --fast NNC004     same, skipping FreeSurfer surfaces (~1 h instead of ~4 h)
+#   code/process_subject.sh SUB01            start in the background and return immediately
+#   code/process_subject.sh --fast SUB01     same, skipping FreeSurfer surfaces (~1 h instead of ~4 h)
 #   PROJECT=/mnt/bigd/patients code/process_subject.sh P001    use a different dataset folder
-#   code/process_subject.sh --foreground NNC004   stay in the foreground and write to the terminal, for a job queue
+#   code/process_subject.sh --foreground SUB01   stay in the foreground and write to the terminal, for a job queue
 #
 # The subject must already be in $PROJECT/rawdata as BIDS (sub-<label>/ses-*/...).
 # Progress: $PROJECT/logs/sub-<label>_pipeline.log. Result: $PROJECT/derivatives/reports/sub-<label>.html
@@ -36,6 +36,7 @@ sub=${1#sub-}
 
 log="$LOGS/sub-${sub}_pipeline.log"
 pidfile="$LOGS/sub-${sub}_pipeline.pid"
+# Re-launch detached in the background unless --foreground was passed
 if [[ "${_PIPELINE_CHILD:-}" != 1 ]]; then
     # A process-name search would also match tmux/ssh command lines, so track the PID instead.
     if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
@@ -50,6 +51,7 @@ if [[ "${_PIPELINE_CHILD:-}" != 1 ]]; then
 fi
 
 step() { echo; echo "=== $(date '+%F %T') $*"; }
+# Hold an exclusive per-subject lock and back up prior outputs for rollback on failure
 exec 9>"$LOGS/sub-${sub}_pipeline.lock"
 flock -n 9 || { echo "sub-$sub already processing" >&2; exit 1; }
 backup="$WORK/previous/sub-$sub/$(date +%Y%m%d-%H%M%S)-$$"
@@ -57,6 +59,7 @@ mkdir -p "$backup"
 managed=("events/sub-$sub" "firstlevel/sub-$sub" "validation/sub-$sub" "rest/sub-$sub"
          "surface/sub-$sub" "reports/sub-$sub.html")
 started=()
+# On failure, restore backed-up subject outputs and rebuild cohort tables
 finish() {
     local rc=$? item
     trap - EXIT
@@ -106,6 +109,7 @@ for item in "${managed[@]}"; do
     fi
     started+=("$item")
 done
+# Preserve previous audit_* archives inside the fresh validation directory
 if [[ -d "$backup/validation/sub-$sub" ]]; then
     mkdir -p "$DERIV/validation/sub-$sub"
     for archive in "$backup/validation/sub-$sub"/audit_*; do

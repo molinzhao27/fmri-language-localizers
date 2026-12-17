@@ -73,17 +73,17 @@ bias. No step here certifies a cortical border, decoding performance, or a safe 
 
 The normal subject workflow runs these steps automatically. To reproduce just the new analysis,
 use a clean analysis directory with the current task fits, samples, coverage and validation tables
-and the original preprocessed data. On molinpc the current analysis image is fMRIPrep 25.2.8,
+and the original preprocessed data. The current analysis image is fMRIPrep 25.2.8,
 Nilearn 0.11.1. Invoke the scripts from the project root.
 
 ```bash
 source code/config.sh
-image_python code/temporal.py NNC005
-image_python code/temporal_compare.py NNC005
-image_python code/temporal_rest.py NNC005
-image_python code/temporal_simulation.py NNC005
-code/run_surface_report.sh NNC005
-python3 code/make_report.py NNC005
+image_python code/temporal.py SUB01
+image_python code/temporal_compare.py SUB01
+image_python code/temporal_rest.py SUB01
+image_python code/temporal_simulation.py SUB01
+code/run_surface_report.sh SUB01
+python3 code/make_report.py SUB01
 ```
 
 In `derivatives/firstlevel/sub-*/temporal/{surface,volume}/TASK/`, `runs.npz` includes the run and

@@ -44,6 +44,7 @@ def _init(meshes, ctx):
     _ctx.update(ctx)
 
 
+# Render one movie frame showing both lateral pial hemispheres above the task timeline.
 def render(args):
     from nilearn import plotting
 
@@ -73,6 +74,7 @@ def style(ax):
         s.set_color("#666666")
 
 
+# Draw the full-run block timeline with button-press ticks and current-trial caption.
 def run_timeline(ax, fig, t_now, vmax, events, raw, presses, t_end, title):
     style(ax)
     for _, b in events.iterrows():
@@ -97,6 +99,7 @@ def run_timeline(ax, fig, t_now, vmax, events, raw, presses, t_end, title):
              va="top")
 
 
+# Draw the averaged language-to-control cycle timeline.
 def cycle_timeline(ax, fig, t_now, vmax, length, n_blocks, title):
     style(ax)
     half = length / 2
@@ -115,6 +118,7 @@ def cycle_timeline(ax, fig, t_now, vmax, length, n_blocks, title):
              color="#bbbbbb", fontsize=9, ha="center", va="top")
 
 
+# Clean BOLD time series, project to pial surface, and render full-run and cycle-averaged movie frames.
 def main():
     from nilearn import surface
     from nilearn.maskers import NiftiMasker
@@ -162,6 +166,7 @@ def main():
     title = f"sub-{sub}  {task}"
     jobs = []
 
+    # Light 3-volume temporal smoothing for the full-run animation.
     kernel = np.array([0.25, 0.5, 0.25])
     smooth = {h: np.apply_along_axis(lambda x: np.convolve(x, kernel, mode="same"), 1, d) for h, d in data.items()}
     times = np.arange(0, n * tr, tr / FRAMES_PER_VOLUME)
@@ -170,6 +175,7 @@ def main():
         tex = {h: at([t], s)[:, 0] for h, s in smooth.items()}
         jobs.append((out / "run" / f"frame_{i:04d}.png", tex, "run", t))
 
+    # Average across complete language->control cycles to suppress single-block noise.
     lang = events[events.trial_type == "language"]
     length = float(np.median(np.diff(lang.onset)))
     onsets = [o for o in lang.onset if o + length <= sample_t[-1]]

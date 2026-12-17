@@ -1,8 +1,10 @@
+// SceneKit Metal view for 3D cortex/scalp rendering, orbit camera, and ray picking.
 import AppKit
 import SceneKit
 import SwiftUI
 import simd
 
+// Value snapshot of 3D state used to diff updates and keep Equatable fast.
 struct SceneSnapshot: Equatable {
     let meshes: MeshBundle
     let overlay: OverlayBuffers?
@@ -87,6 +89,7 @@ final class CorticalSCNView: SCNView {
         SurfaceProjection(target: orbitTarget, distance: orbitDistance, yaw: orbitYaw, pitch: orbitPitch, bounds: bounds)
     }
 
+    // Set up the Metal scene, perspective camera, and camera-attached key light.
     func configure() {
         backgroundColor = NSColor(srgbRed: 244.0/255, green: 244.0/255, blue: 242.0/255, alpha: 1)
         antialiasingMode = .multisampling4X
@@ -132,6 +135,7 @@ final class CorticalSCNView: SCNView {
         layer?.addSublayer(ruler.layer)
     }
 
+    // Diff the snapshot and update only changed meshes, uniforms, visibility, and markers.
     func sync(_ new: SceneSnapshot) {
         let old = snapshot
         snapshot = new
@@ -152,6 +156,7 @@ final class CorticalSCNView: SCNView {
             markers.targetRoot.isHidden = !new.tmsMode
             skinNode.isHidden = !new.tmsMode || new.surface == .cortex
             markers.landmarkRoot.isHidden = skinNode.isHidden
+            // Semi-transparent scalp draws after the cortex without writing depth so cortex shows through.
             let both = new.surface == .both
             skinMaterial.transparency = both ? 0.35 : 1
             skinMaterial.transparencyMode = both ? .dualLayer : .aOne
@@ -172,6 +177,7 @@ final class CorticalSCNView: SCNView {
         if changedStudy || new.camera != old?.camera {
             positionCamera(new.camera, meshes: new.meshes)
         } else if let old, (old.surface == .cortex) != (new.surface == .cortex), new.meshes.skin != nil {
+            // Rescale camera distance smoothly when switching between cortex and full head.
             let ratio = headRadius / radius
             orbitDistance *= new.surface == .cortex ? 1 / ratio : ratio
             applyCamera()
@@ -184,6 +190,7 @@ final class CorticalSCNView: SCNView {
         needsDisplay = true
     }
 
+    // Replace cortex and scalp meshes and recompute bounding radii for camera framing.
     private func install(_ meshes: MeshBundle) {
         cortexRootNode.childNodes.forEach { $0.removeFromParentNode() }
         skinNode.childNodes.forEach { $0.removeFromParentNode() }
@@ -207,6 +214,7 @@ final class CorticalSCNView: SCNView {
         }
     }
 
+    // Reset orbit camera to a preset angle (overview, ears, or face) or focus point.
     private func positionCamera(_ command: CameraCommand?, meshes: MeshBundle) {
         let center = meshes.cortexBounds.map { SIMD3<Double>($0.low + $0.high) / 2 } ?? meshes.center.vector
         orbitTarget = command?.focus?.vector ?? center
@@ -251,12 +259,14 @@ final class CorticalSCNView: SCNView {
         addCursorRect(bounds, cursor: snapshot?.measuring == true || snapshot?.placingLandmark != nil ? .crosshair : .openHand)
     }
 
+    // Translate the orbit target in the camera plane, scaled to match screen pixels.
     private func pan(dx: Double, dy: Double) {
         let camera = projection
         orbitTarget -= (camera.right * dx + camera.up * dy) * (orbitDistance / camera.focalLength)
         applyCamera()
     }
 
+    // Clamp zoom between close-up inspection and a distant overview.
     private func zoom(_ factor: Double) {
         let minDistance = snapshot?.camera?.focus == nil ? radius * 0.95 : 15
         orbitDistance = min(max(orbitDistance * factor, minDistance), 1600)
@@ -285,6 +295,7 @@ final class CorticalSCNView: SCNView {
             pan(dx: dx, dy: dy)
         } else {
             orbitYaw -= dx * 0.007
+            // Clamp pitch just shy of +-90 deg to prevent gimbal flip.
             orbitPitch = min(max(orbitPitch - dy * 0.007, -1.569), 1.569)
             applyCamera()
         }
@@ -319,6 +330,7 @@ final class CorticalSCNView: SCNView {
 
     override func magnify(with event: NSEvent) { zoom(1 / max(0.25, 1 + event.magnification)) }
 
+    // Screen-space hit test for TMS target pins, skipping pins occluded by the mesh.
     private func targetPin(at point: CGPoint, in snapshot: SceneSnapshot) -> TargetPlan? {
         guard snapshot.tmsMode, !markers.targetRoot.isHidden else { return nil }
         let camera = projection
@@ -340,6 +352,7 @@ final class CorticalSCNView: SCNView {
         return best?.target
     }
 
+    // Ray-cast clicks against target pins, scalp (when placing landmarks), or cortex.
     func pick(at point: CGPoint) {
         guard bounds.contains(point), let snapshot, let state, state.study != nil, !state.isBusy,
               state.meshes?.id == snapshot.meshes.id, state.tmsMode == snapshot.tmsMode,

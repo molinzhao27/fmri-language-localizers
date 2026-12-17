@@ -13,6 +13,7 @@ DERIV="$PROJECT/derivatives"
 WORK="$PROJECT/work"
 LOGS="$PROJECT/logs"
 CONTAINERS="$SOFTWARE/containers"
+# FreeSurfer license path (override FS_LICENSE if stored elsewhere)
 FS_LICENSE=${FS_LICENSE:-$HOME/.freesurfer/license.txt}
 
 FMRIPREP_VERSION=25.2.8

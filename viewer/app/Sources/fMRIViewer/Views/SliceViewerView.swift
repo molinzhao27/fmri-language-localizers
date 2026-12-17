@@ -1,3 +1,4 @@
+// Three-plane orthogonal T1 slice viewer with landmark pins and click/scroll navigation.
 import AppKit
 import SwiftUI
 
@@ -27,6 +28,7 @@ struct SliceViewerView: View {
     }
 }
 
+// Renders one orthogonal slice PNG, nearby landmarks (within 3 voxels), and input overlay.
 private struct SlicePane: View, Equatable {
     let frame: SliceFrame
     let index: Int
@@ -80,6 +82,7 @@ private struct SlicePane: View, Equatable {
     }
 }
 
+// AppKit overlay capturing clicks (crosshair) and wheel/trackpad scrolling (slice stepping).
 private struct SliceInput: NSViewRepresentable {
     let onClick: (CGPoint) -> Void
     let onStep: (Int) -> Void
@@ -95,6 +98,7 @@ private struct SliceInput: NSViewRepresentable {
         var onStep: ((Int) -> Void)?
         private var residual: CGFloat = 0
         private var down: CGPoint?
+        // Match SwiftUI's top-left origin so click points align with SliceProjection.
         override var isFlipped: Bool { true }
 
         override func mouseDown(with event: NSEvent) {
@@ -115,6 +119,7 @@ private struct SliceInput: NSViewRepresentable {
                 if delta != 0 { onStep?(delta > 0 ? 1 : -1) }
                 return
             }
+            // Accumulate fine trackpad deltas into discrete 10-pt slice steps.
             residual += delta
             let steps = Int(residual / 10)
             if steps != 0 {

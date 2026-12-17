@@ -18,6 +18,7 @@ from brainsight_plan import Study, require, sha
 import brainsight_sources as sources
 
 
+# Copy one file with private permissions, verify its SHA-256, and record it for the manifest.
 def _copy_entry(src: Path, dst: Path, out_root: Path, records: list[dict], seen: set[Path]) -> None:
     if dst in seen:
         return
@@ -31,6 +32,7 @@ def _copy_entry(src: Path, dst: Path, out_root: Path, records: list[dict], seen:
     records.append({"path": rel, "bytes": dst.stat().st_size, "sha256": sha(dst)})
 
 
+# Stage a self-contained .tmsdata bundle on the same filesystem and rename it into place atomically.
 def pack_subject(subject: str, derivatives: Path, out_dir: Path, anat_session: str | None = None) -> dict:
     deriv = sources.resolve_derivatives(derivatives)
     out = Path(out_dir).expanduser().absolute()
@@ -51,6 +53,7 @@ def pack_subject(subject: str, derivatives: Path, out_dir: Path, anat_session: s
     return {**report, "out": str(out), "manifest": str(out / "MANIFEST.json")}
 
 
+# Collect anatomy, surfaces, task/rest maps, and FreeSurfer annotations into MANIFEST.json.
 def _pack(study, out_root):
     deriv, sub = study.deriv, f"sub-{study.subject}"
     out_deriv = out_root / "derivatives"
@@ -126,7 +129,7 @@ def _pack(study, out_root):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("subject", help="Participant ID (e.g. NNC005 or sub-NNC005)")
+    parser.add_argument("subject", help="Participant ID (e.g. SUB01 or sub-SUB01)")
     parser.add_argument("--derivatives", type=Path, required=True, help="Source derivatives or project root")
     parser.add_argument("--out", type=Path, required=True, help="Destination .tmsdata directory")
     parser.add_argument("--anat-session", default=None, help="Optional anatomical session (e.g. ses-01)")

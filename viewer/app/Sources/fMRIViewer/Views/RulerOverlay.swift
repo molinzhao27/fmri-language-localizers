@@ -1,3 +1,4 @@
+// 2D Core Animation overlay for the straight-line cortical ruler and tick marks.
 import AppKit
 import QuartzCore
 import simd
@@ -42,10 +43,12 @@ final class RulerOverlay {
         layer.addSublayer(pill)
     }
 
+    // Switch from mm to cm at 50 mm.
     static func text(_ mm: Double) -> String {
         mm < 50 ? String(format: "%.1f mm", mm) : String(format: "%.2f cm", mm / 10)
     }
 
+    // Reproject endpoints and mm tick marks into view points whenever the camera moves.
     func update(_ endpoints: [RulerEndpoint], projection: SurfaceProjection, scale: CGFloat) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -100,6 +103,7 @@ final class RulerOverlay {
             pill.bounds = CGRect(x: 0, y: 0, width: w, height: h)
             label.frame = CGRect(x: 0, y: floor((h - textH) * 0.5), width: w, height: textH)
         }
+        // Keep the distance pill right-side-up and lift it off short segments.
         let tilt = dx < 0 ? angle + .pi : angle
         let lift: Double = length < 88 ? 17 : 0
         pill.position = CGPoint(x: (a.x + b.x) * 0.5 - sin(tilt) * lift,

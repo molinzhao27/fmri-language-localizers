@@ -78,6 +78,7 @@ def mesh_smoother(verts, faces, fwhm):
     raise ValueError(f"Kernel did not reach {fwhm:g} mm after 100 steps")
 
 
+# Build a subject- and hemisphere-specific mesh diffusion smoother
 def smoother(sub, hemi, fwhm):
     mid = nib.load(sf.anat(sub, f"hemi-{hemi}_midthickness.surf.gii"))
     step, iters, width = mesh_smoother(mid.darrays[0].data.astype(float), mid.darrays[1].data, fwhm)
@@ -115,6 +116,7 @@ def smooth(data, valid, step, iters):
     return np.where(valid[:, None], v / np.maximum(w, 1e-12)[:, None], 0.0)
 
 
+# Fit surface-smoothed fsnative GLMs for all tasks and save per-run contrast estimates
 def fit_subject(sub):
     from nilearn.glm.contrasts import compute_contrast, expression_to_contrast_vector
     from nilearn.glm.first_level import make_first_level_design_matrix, run_glm
@@ -147,6 +149,7 @@ def fit_subject(sub):
             if cortex is None:
                 raise ValueError(f"Missing cortical mask for {sub} {hemi}")
             coverage = np.zeros(len(cortex),dtype=np.int32)
+            # Deterministic cortical vertex sample saved for downstream temporal/AR calibration
             ids = np.random.default_rng(42 + int(hemi=="R")).choice(np.flatnonzero(cortex), min(4096, cortex.sum()), replace=False)
             visits = {}
             for i,b in enumerate(bolds):
@@ -155,6 +158,7 @@ def fit_subject(sub):
             for bold in bolds:
                 t_r, slice_ref = fl.timing(bold)
                 y = np.column_stack([d.data for d in nib.load(surface_run(bold, hemi)).darrays]).astype(np.float64)
+                # Mask out low-signal dropout vertices (<10% of median cortical signal) and the medial wall
                 mean = y.mean(1)
                 ref = (cortex if cortex is not None else np.ones(len(mean), bool)) & (mean > 0)
                 valid = mean > 0.1 * np.median(mean[ref])
@@ -182,6 +186,7 @@ def fit_subject(sub):
                         np.savez(estimates / f"{run}_hemi-{hemi}_{name}.npz",
                                  valid=valid, effect=con.effect.ravel(), variance=con.variance.ravel(), dof=con.dof)
                 del results, y
+            # Record how many runs had valid signal at each vertex
             counts = estimates / f"sub-{sub}_task-{task}_hemi-{hemi}_desc-runs.shape.gii"
             nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(coverage)]), counts)
             for name, runs in totals.items():

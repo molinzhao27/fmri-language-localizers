@@ -31,6 +31,21 @@ Run this read-only check once per AP/PA pair, in acquisition order, with convert
 python3 code/check_hcp_rest.py path/to/AP_bold.nii.gz path/to/PA_bold.nii.gz
 ```
 
+## Run quality and pooling
+
+A 488-frame run at TR 0.8 s has 71 cosine dimensions in the 0.01–0.10 Hz pass band. With 37 independent nuisance terms, only 34 dimensions remain before censoring. Inspect each run in `sub-*_rest_runs.tsv`. The table reports the actual residual dimension, flags values below 40 and lists the censoring mode, nuisance counts and reason for each fallback or exclusion.
+
+The standard model censors startup frames and each FD > 0.5 mm or standardized DVARS > 1.5 spike with one neighboring frame on each side. Runs losing more than 30% of frames under that rule are skipped before fitting. Otherwise the pipeline keeps the first joint projection with at least 20 residual dimensions.
+
+1. Use padded censoring, 10 combined-mask aCompCor components and 24 motion terms.
+2. Remove neighbor padding. Continue to censor startup frames and spikes.
+3. Keep padding off and use the first five aCompCor components.
+4. Also drop squared motion terms, keeping the six parameters and their derivatives.
+
+Each attempt retains the same pass band, linear trend, cortical global signal and its derivative. Sensitivity fits reuse the selected model while omitting global signal terms or DVARS censoring. Reduced nuisance control can leave more motion artifact. Compare the run notes and sensitivity results before interpreting pooled maps.
+
+Runs still below 20 dimensions are skipped. If none qualify, the analysis stops. Only usable runs contribute to signal, common coverage, duration and connectivity. Pooling weights each Fisher z by that run’s residual dimension and converts the mean back to Pearson r. The first two usable runs supply the split-half comparison.
+
 ## Seed definitions
 
 The original seven keys are retained for comparison. Their missing contralateral partners bring the bilateral set to 12. Left and right posterior middle temporal, posterior superior temporal and supramarginal seeds bring it to 18. With both HCP-MMP1 annotations, bilateral projected 55b, precentral 55b and 6v bring it to 24. The anatomical posterior boundary matches the task block analysis. The original posterior temporal seed also includes the banks of the superior temporal sulcus. The broader and narrower seeds overlap.

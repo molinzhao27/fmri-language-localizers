@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 
+# Fallback button-press times from scored events.tsv rows (onset + RT)
 def scored(events):
     if not {"response", "rt"} <= set(events):
         return np.array([])
@@ -28,6 +29,7 @@ def attach(ev, raw):
     source = root.parent / "sourcedata" / root.name / session / "behavior" / "func"
     times = scored(ev)
     origin = "trial RT"
+    # Reading localizer: recover actual key times from the Psychtoolbox .mat logs
     if reading:
         from scipy.io import loadmat
 
@@ -56,6 +58,7 @@ def attach(ev, raw):
                 raise ValueError(f"{raw.name}: multiple matched probe clocks")
             times = press[hit] - start
             origin = "recorded probe key time"
+    # ALM tasks: pull all keyDown presses (including un-scored extras) from the diary log
     elif meta.get("AlmRunId") and len(times):
         pat = re.compile(
             r"^runId " + re.escape(str(meta["AlmRunId"])) + r" time ([\d.]+) keyDown 1!?\s*$", re.M
@@ -70,6 +73,7 @@ def attach(ev, raw):
     return ev
 
 
+# Format recovered press times as impulse events for the GLM design matrix
 def design_events(events):
     times = events.attrs.get("motor_onsets")
     if times is None:

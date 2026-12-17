@@ -14,6 +14,7 @@ from brainsight_plan import LANDMARKS, as_ras, require
 from brainsight_skin import B6, ball, bounds, head_mask, surface_nets
 
 DETECTOR_VERSION = "1.0"
+# Geometry gates in mm: FOV margin, brain clearance, and midline symmetry limits.
 MIN_FOV = 10.
 MIN_BRAIN = 8.
 MAX_MSP_RMS = 4.
@@ -33,11 +34,13 @@ class Frame:
                 "z": self.z.tolist(), "msp_rms_mm": self.rms}
 
 
+# Center of mass of a 3D binary mask in voxel coordinates.
 def _center(mask):
     return np.array([np.average(np.arange(mask.shape[k]), weights=mask.sum(axis=tuple(
         j for j in range(3) if j != k))) for k in range(3)])
 
 
+# Fit the mid-sagittal symmetry plane and head frame (X right, Y anterior, Z superior) from the brain boundary.
 def symmetry_frame(brain, affine):
     box = bounds(brain, 12)
     lo = np.array([sl.start for sl in box])
@@ -57,6 +60,7 @@ def symmetry_frame(brain, affine):
         if max(abs(theta), abs(phi)) > 30 or abs(offset) > 12:
             return 64.
         n = normal(theta, phi)
+        # Reflect boundary points across candidate plane and measure squared distance to the opposite side.
         q = pv - 2 * (pv @ n - offset)[:, None] * n + center
         d = ndi.map_coordinates(dist, q.T, order=1, mode="constant", cval=8.)
         return float(np.mean(np.minimum(d, 8.)**2))
@@ -64,6 +68,7 @@ def symmetry_frame(brain, affine):
     if np.array_equal(b, b[::-1]) and abs(center[0] * 2 - b.shape[0] + 1) < 1e-6:
         x, offset, rms = normal(0., 0.), 0., 0.
     else:
+        # Coarse grid search over yaw/roll followed by Powell refinement.
         dist = ndi.distance_transform_edt(~boundary).astype(np.float32)
         angles = range(-20, 21, 4)
         _, t, f = min((cost((t, f, 0.)), t, f) for t in angles for f in angles)
@@ -122,6 +127,7 @@ def _profile(head):
     return theta, directions, r, clipped | ~good
 
 
+# Distance of each 2D profile point inward from its convex hull (measures concavity).
 def _hull_depth(chain):
     if len(chain) < 3:
         raise ValueError("incomplete_profile")
@@ -139,6 +145,7 @@ def _zero_air(head, points, directions):
     return float(np.mean(finite == 0)) if len(finite) else 0.
 
 
+# Locate nasion and nose tip on the mid-sagittal profile, rejecting clipped or defaced scans.
 def facial_points(head):
     f = head.frame
     qc = {}
@@ -149,6 +156,7 @@ def facial_points(head):
         # A padded or truncated face can produce a sharp false peak on the cut plane.
         if np.any(clipped & (deg >= -42) & (deg <= 20)):
             return None, "fov_clipped", qc
+        # Top-hat opening isolates the narrow nose prominence above the broader facial curve.
         top = r - ndi.grey_opening(r, size=81)
         tip = int(np.argmax(np.where(win & ~clipped, top, -np.inf)))
         qc["tip_prominence_mm"] = float(top[tip])
@@ -157,6 +165,7 @@ def facial_points(head):
         uv = np.column_stack([r * np.cos(th), r * np.sin(th)])
         above = np.flatnonzero((deg >= deg[tip]) & (deg <= deg[tip] + 75))
         chain = uv[above]
+        # Nasion is the deepest concavity above the nose tip along the upper profile.
         depth = _hull_depth(chain)
         arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(chain, axis=0), axis=1))]
         saddle = int(np.argmax(np.where((arc >= 20) & (arc <= 75), depth, -1)))
@@ -181,6 +190,7 @@ def facial_points(head):
         qc.update(anterior_zero_fraction=front, posterior_zero_fraction=rear)
         if front > .7 and rear < .1 and head.envelope.sigma_bg > 0:
             return None, "defaced", qc
+        # Subnasale is the deepest concavity immediately below the nose tip.
         lower = np.flatnonzero((deg >= deg[tip] - 50) & (deg <= deg[tip]))[::-1]
         below = uv[lower]
         sn = below[int(np.argmax(_hull_depth(below)))]
@@ -254,6 +264,7 @@ def _visible(points, tissue, filled, frame, side, coarse=False):
     return visible
 
 
+# Return the largest 6-connected component of a set of integer voxel coordinates.
 def _component(points):
     lo = points.min(axis=0)
     v = points - lo
@@ -263,6 +274,7 @@ def _component(points):
     return points[labels == np.bincount(labels).argmax()]
 
 
+# Minimum distance from point p to the volume border, zero-padding cuts, or resampled source edge.
 def _edge_distance(head, p):
     inv = head.study.inv_affine
     voxel = inv[:3, :3] @ p + inv[:3, 3]
@@ -307,6 +319,7 @@ def find_canal(head, side):
     if len(idx) < 150:
         return None, reason, qc
 
+    # Coarse-to-fine visibility check: find air pockets visible from the lateral exterior.
     coarse = idx[(idx % 2 == 0).all(axis=1)]
     visible = coarse[_visible(coarse, tissue, filled, frame, side, coarse=True)]
     if len(visible) < 5:
@@ -341,6 +354,7 @@ def find_canal(head, side):
     qc["tube_axis_dot_lr"] = float(axis @ n)
     if axis @ n < .75:
         return None, "canal_axis_uncertain", qc
+    # March outward along the fitted canal axis until exiting the closed head envelope.
     path = center + np.arange(0., 55., .25)[:, None] * axis
     outside = np.flatnonzero(ndi.map_coordinates(filled.view(np.uint8), path.T, order=0) == 0)
     if not len(outside):
@@ -352,6 +366,7 @@ def find_canal(head, side):
     return entrance, None, qc
 
 
+# Find the tragus notch on the skin mesh near the ear canal entrance.
 def notch(head, side):
     entrance, reason, qc = find_canal(head, side)
     if entrance is None:
@@ -398,6 +413,7 @@ def notch(head, side):
     return p, None, qc
 
 
+# Distance in voxels from a point to the nearest brain voxel, capped at MIN_BRAIN.
 def _clearance(study, point):
     pos = study.inv_affine[:3, :3] @ point + study.inv_affine[:3, 3]
     lo = np.maximum(np.floor(pos - MIN_BRAIN).astype(int), 0)
@@ -508,6 +524,7 @@ def _row(name, p=None, normal=None, reason=None, qc=None):
             "qc": qc or {}, "detector_version": DETECTOR_VERSION}
 
 
+# Generate unverified landmark proposals (nasion, nose tip, left/right ear) with QC diagnostics.
 def propose(head):
     env = head.envelope
     points, reasons, diagnostics = {}, {}, {}
@@ -566,6 +583,7 @@ ALIASES = {name.casefold(): name for name in LANDMARKS}
 ALIASES.update({"left tragus": LANDMARKS[2], "right tragus": LANDMARKS[3], "tip of nose": LANDMARKS[1]})
 
 
+# Normalize dict or list landmark inputs into a list of row dicts.
 def landmark_rows(raw):
     if isinstance(raw, dict) and "landmarks" in raw:
         raw = raw["landmarks"]

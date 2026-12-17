@@ -1,3 +1,4 @@
+// SceneKit mesh wrapper and Metal shader modifiers for cortical overlays and hatching.
 import AppKit
 import SceneKit
 
@@ -36,6 +37,7 @@ final class SurfaceGeometry {
                           bytesPerComponent: 4, dataOffset: 0, dataStride: components * 4)
     }
 
+    // Swap only the overlay value/missing texcoord stream while keeping vertex buffers intact.
     func setTexcoords(_ bytes: Data) {
         var sources = fixed
         if !bytes.isEmpty {
@@ -46,6 +48,7 @@ final class SurfaceGeometry {
         node.geometry = geometry
     }
 
+    // Push display slider and mode changes to the Metal shader as uniforms.
     static func update(_ material: SCNMaterial, settings: OverlaySettings, hasOverlay: Bool) {
         material.setValue(Float(settings.threshold), forKey: "uThreshold")
         material.setValue(Float(settings.vmin), forKey: "uVmin")
@@ -57,12 +60,15 @@ final class SurfaceGeometry {
         material.setValue(Float(hasOverlay ? 1 : 0), forKey: "uHasOverlay")
     }
 
+    // Lambert cortex material with per-vertex LUT lookup and 3D diagonal hatching.
     static func cortexMaterial() -> SCNMaterial {
         let material = SCNMaterial()
         material.lightingModel = .lambert
         material.diffuse.contents = NSColor.white
         material.specular.contents = NSColor.black
         material.cullMode = .back
+        // texcoords[0] = (sulcal gray, flags: 1=weak task, 2=medial wall, 4=weak rest);
+        // texcoords[1] = (overlay value, missing flag).
         // Evaluate the mask and LUT at vertices, before interpolation, just
         // like the WebGL vertex colors. RAS positions are already in mm.
         material.shaderModifiers = [
@@ -120,6 +126,7 @@ final class SurfaceGeometry {
         return material
     }
 
+    // Matte Blinn material for the scalp surface.
     static func skinMaterial() -> SCNMaterial {
         let material = SCNMaterial()
         material.lightingModel = .blinn

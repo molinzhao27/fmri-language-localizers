@@ -4,7 +4,7 @@
 #
 # Usage:
 #   code/sync_from_pc.sh [--dry-run]                  # sync all subjects + cohort reports
-#   code/sync_from_pc.sh [--dry-run] NNC006 [NNC005]  # sync specific subject(s) + cohort reports
+#   code/sync_from_pc.sh [--dry-run] SUB01 [SUB02]    # sync specific subject(s) + cohort reports
 #
 # Environment overrides:
 #   PC_HOST        SSH host or IP (default: auto-detect 10.0.0.193 on LAN, else molinpc)
@@ -23,10 +23,12 @@ pial/midthickness/white surfaces, sulc, cortex masks, FreeSurfer annotations,
 task z-maps, rest FC, myelin, coverage and BOLD signal ratios) plus all HTML
 reports, check figures, MRIQC pages, and offline 3D viewers from molinpc into
 derivatives/. Excludes rawdata, 4D BOLD time series, *_space-* volumes,
-firstlevel/*/estimates/, and runs.npz.
+firstlevel/*/estimates/, and runs.npz. Within existing remote subject directories
+in firstlevel, rest, surface and validation, removes stale local files matching
+the transfer filters. Use --dry-run to review deletions.
 
 Arguments:
-  SUBJECT      Optional participant label(s) such as NNC006 or sub-NNC006.
+  SUBJECT      Optional participant label(s) such as SUB01 or sub-SUB01.
                When omitted, syncs all subjects present on the remote host.
   -n, --dry-run
                Show what would be transferred without writing files.
@@ -159,11 +161,13 @@ ensure_dir() {
   fi
 }
 
+# Stand-in empty destination so --dry-run works when a local folder does not exist yet
 DRY_EMPTY_DIR=""
 if ((DRY_RUN)); then
   DRY_EMPTY_DIR="$(mktemp -d /tmp/fmri_sync_dry.XXXXXX)"
 fi
 
+# Wrapper around rsync that prints a compact per-step file/size summary
 run_rsync() {
   local label="$1"
   shift
@@ -227,6 +231,20 @@ if ((${#SUBJECTS[@]} == 0)); then
   exit 1
 fi
 
+# Keep each --delete destination inside exactly one subject directory.
+for s in "${SUBJECTS[@]}"; do
+  if [[ ! "$s" =~ ^[A-Za-z0-9]+$ ]]; then
+    echo "Invalid subject label: $s" >&2
+    exit 2
+  fi
+  for tree in firstlevel rest surface validation; do
+    if [[ -L "$LOCAL_DERIV/$tree/sub-$s" ]]; then
+      echo "Refusing to mirror into symlink: $LOCAL_DERIV/$tree/sub-$s" >&2
+      exit 2
+    fi
+  done
+done
+
 echo "Syncing from ${SSH_TARGET}:${REMOTE_DERIV} -> ${LOCAL_DERIV}"
 echo "Subjects (${#SUBJECTS[@]}): ${SUBJECTS[*]}"
 ((DRY_RUN)) && echo "Mode: DRY RUN (no files will be modified)"
@@ -255,7 +273,9 @@ trap 'rm -rf "$EXISTING_PATHS_FILE" "${DRY_EMPTY_DIR:-}"; cleanup' EXIT
   done
 } | ssh "${SSH_COMMON_ARGS[@]}" "$SSH_TARGET" "
   while IFS= read -r rel; do
-    [ -d '${REMOTE_DERIV}/'\"\$rel\" ] && printf '%s\n' \"\$rel\"
+    if [ -d '${REMOTE_DERIV}/'\"\$rel\" ]; then
+      printf '%s\n' \"\$rel\"
+    fi
   done
 " > "$EXISTING_PATHS_FILE"
 
@@ -416,7 +436,7 @@ for s in "${SUBJECTS[@]}"; do
   #     EXCLUDING estimates/ and runs.npz
   if remote_dir_exists "firstlevel/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/firstlevel/${sub}"
-    run_rsync "firstlevel/${sub}" \
+    run_rsync "firstlevel/${sub}" --delete \
       --exclude='/estimates/' \
       --exclude='runs.npz' \
       --exclude='.DS_Store' \
@@ -444,7 +464,7 @@ for s in "${SUBJECTS[@]}"; do
   # 4d. Resting-state functional connectivity surface maps & TSVs
   if remote_dir_exists "rest/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/rest/${sub}"
-    run_rsync "rest/${sub}" \
+    run_rsync "rest/${sub}" --delete \
       --include='*_space-fsnative_desc-fc_stat-r.shape.gii' \
       --include='*_desc-restSignal.shape.gii' \
       --include='*_seed_masks.npz' \
@@ -457,7 +477,7 @@ for s in "${SUBJECTS[@]}"; do
   # 4e. Surface panels, myelin, task signal ratios, coverage and offline 3D viewers
   if remote_dir_exists "surface/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/surface/${sub}"
-    run_rsync "surface/${sub}" \
+    run_rsync "surface/${sub}" --delete \
       --exclude='.DS_Store' \
       "${SSH_TARGET}:${REMOTE_DERIV}/surface/${sub}/" \
       "${LOCAL_DERIV}/surface/${sub}/"
@@ -466,7 +486,7 @@ for s in "${SUBJECTS[@]}"; do
   # 4f. Validation check figures and TSV summaries (exclude any large imaging arrays)
   if remote_dir_exists "validation/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/validation/${sub}"
-    run_rsync "validation/${sub}" \
+    run_rsync "validation/${sub}" --delete \
       --exclude='*.nii' \
       --exclude='*.nii.gz' \
       --exclude='*.gii' \
@@ -480,7 +500,7 @@ for s in "${SUBJECTS[@]}"; do
 done
 
 # 5. FreeSurfer sulc/curv/aparc.annot under fmriprep/sourcedata/freesurfer/sub-*
-for fs_dir in "${FS_SUB_DIRS[@]}"; do
+for fs_dir in ${FS_SUB_DIRS[@]+"${FS_SUB_DIRS[@]}"}; do
   ensure_dir "${LOCAL_DERIV}/fmriprep/sourcedata/freesurfer/${fs_dir}"
   run_rsync "freesurfer/${fs_dir}" \
     --include='/surf/' \

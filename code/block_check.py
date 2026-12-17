@@ -34,6 +34,7 @@ def sign_check(values):
     )
     scale = np.maximum(np.linalg.norm(values, axis=0), 1e-12)
     observed = abs(values.sum(0)) / scale
+    # Max-statistic across all ROI x contrast columns controls family-wise error over the table.
     maxima = (abs(signs @ values) / scale).max(axis=1)
     add = int(n > 14)
     return ((maxima[:, None] >= observed - 1e-10).sum(0) + add) / (len(signs) + add)
@@ -48,6 +49,7 @@ CONTRASTS = {
 }
 
 
+# Fit separate per-block betas in native production ROIs and compute visit-level sign p-values.
 def check(sub):
     runs = fl.runs_for(sub, "production")
     if not runs:
@@ -68,6 +70,7 @@ def check(sub):
             valid &= ok
             matrices.append(100 * (raw / np.where(ok, avg, 1)[:, None] - 1))
         keys = list(masks)
+        # Area-weight cortical vertices within each ROI, restricted to vertices valid in all runs.
         weights = np.array([masks[k] * area * valid for k in keys])
         if np.any(weights.sum(1) == 0):
             raise ValueError(f"No usable cortex for {sub} {h} in a production ROI")
@@ -78,6 +81,7 @@ def check(sub):
             ev = fl.task_events(b, spec["conditions"], model_presses=True)
             ix = ev.trial_type.isin(spec["labels"])
             ids = list(ev.loc[ix, "trial_type"])
+            # Give each task block a unique label so the GLM estimates one beta per block.
             names = [f"b{i:02d}" for i in range(len(ids))]
             ev.loc[ix, "trial_type"] = names
             stem = b.name.split("_space-")[0]

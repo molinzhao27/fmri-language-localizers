@@ -1,3 +1,5 @@
+// Metadata describing available task contrasts, resting seeds, myelin maps, and vertex inspections.
+
 import Foundation
 
 struct ViewerMetadata: Decodable, Sendable {
@@ -52,6 +54,7 @@ struct ViewerTask: Decodable, Identifiable, Sendable {
         let versions: [String]
         enum CodingKeys: String, CodingKey { case a, b, contrast, versions, mapKey = "map_key" }
 
+        // Orders model versions with preferred defaults first, keeping any unknown versions at the end.
         var models: [String] {
             ModelName.order.filter(versions.contains) + versions.filter { !ModelName.order.contains($0) }
         }
@@ -102,6 +105,7 @@ enum ModelName {
     }
 }
 
+// Normalized catalog of task contrasts, resting seeds, and myelin maps across new and legacy engines.
 struct OverlayCatalog: Sendable {
     let tasks: [ViewerTask]
     let seeds: [RestSeed]
@@ -122,6 +126,7 @@ struct OverlayCatalog: Sendable {
     }
 }
 
+// Detailed per-vertex readout (parcel, signal flags, model z-scores, rest r, myelin).
 struct Inspection: Decodable, Equatable, Sendable {
     struct Value: Decodable, Equatable, Sendable {
         let version: String
@@ -137,6 +142,8 @@ struct Inspection: Decodable, Equatable, Sendable {
     let region: String?
     let medialWall: Bool
     let weakSignal: Bool
+    let surfaceRuns: Int?
+    let runs: Int?
     let values: [Value]
     let restR: Double?
     let restNoData: Bool
@@ -144,6 +151,7 @@ struct Inspection: Decodable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case hemisphere, vertex, ras, region, values, myelin
+        case surfaceRuns = "surface_runs", runs
         case medialWall = "medial_wall", weakSignal = "weak_signal"
         case restR = "rest_r", restNoData = "rest_no_data"
     }

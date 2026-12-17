@@ -1,3 +1,5 @@
+// Target picking, control confirmation, undoable deletion, and curved grid syncing.
+
 import AppKit
 
 extension AppState {
@@ -10,6 +12,7 @@ extension AppState {
         overrideSize = nil
     }
 
+    // Previews a clicked cortical point by asking the engine for region, value, and orientation.
     func pickCortex(_ hit: SurfaceHit) {
         guard tmsMode, !measuring, let study, let key = planningKey, overlay?.info.key == key,
               !isBusy, hit.ras.isPoint, placingLandmark == nil else { return }
@@ -32,6 +35,7 @@ extension AppState {
         }
     }
 
+    // Commits a previewed point or validates a 3x3/5x5 curved grid before adding it.
     func addPreviewTarget(size: Int, confirmedControl: Bool = false) {
         guard tmsMode, let study, let preview, let pick = preview.pick, preview.addingSize == nil,
               preview.key == selectedContrastKey, preview.key == overlay?.info.key,
@@ -103,6 +107,7 @@ extension AppState {
         refreshSlices()
     }
 
+    // Removes a target and registers an undo action to restore its last validated state.
     func deleteTarget(_ id: UUID) {
         guard !isBusy, let index = targets.firstIndex(where: { $0.id == id }) else { return }
         cancel(.grid(id))
@@ -137,6 +142,7 @@ extension AppState {
         }
     }
 
+    // Pauses grid engine requests while dragging a slider and syncs once on release.
     func setGridEditing(_ editing: Bool, id: UUID) {
         if editing {
             draggingGrid = id
@@ -170,6 +176,7 @@ extension AppState {
         else if draggingGrid != id { syncGrid(id, snap: false, delay: .milliseconds(160)) }
     }
 
+    // Re-evaluates a modified grid (or snaps to the ROI peak) and reverts to the last valid grid on failure.
     func syncGrid(_ id: UUID, snap: Bool, delay: Duration = .zero) {
         guard let study, let target = targets.first(where: { $0.id == id }),
               snap ? target.pick.region != "custom" : target.isEditing else { return }

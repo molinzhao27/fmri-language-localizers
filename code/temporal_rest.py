@@ -24,6 +24,7 @@ from nilearn.glm.first_level import run_glm
 from scipy.signal import resample_poly
 
 
+# Sample up to 4096 cortical vertices from a rest run, smooth, convert to % change, and resample to task TR.
 def sample(sub, path, h, kernel, tr):
     cortex = nib.load(sf.anat(sub, f"hemi-{h}_desc-cortex_mask.label.gii")).darrays[0].data > 0
     img = nib.load(path)
@@ -39,12 +40,14 @@ def sample(sub, path, h, kernel, tr):
         [sg.smooth(data[:, j : j + 128], valid, *kernel)[ids].T for j in range(0, data.shape[1], 128)]
     )
     del data
+    # Drop startup frames and edge transients after polyphase resampling to the task TR.
     y = y[10:]
     y = 100 * (y / np.where(valid[ids], y.mean(0), np.nan) - 1)
     rate = Fraction(rs.run_tr(path) / tr).limit_denominator(10000)
     return resample_poly(y, rate.numerator, rate.denominator, axis=0, padtype="line")[10:-10]
 
 
+# Fit legacy AR(1), cross-hemisphere block GLS, and run-t on resting segments.
 def evaluate(runs, parts):
     old = None
     fits = []
@@ -66,6 +69,7 @@ def evaluate(runs, parts):
         yield "run_t", tm.run_z([b for b, v, d in fits]).ravel()
 
 
+# Slice rest scans into non-overlapping task-length windows and score each model.
 def run(sub):
     scans = rs.rest_runs(sub)
     if not scans:

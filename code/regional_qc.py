@@ -21,6 +21,7 @@ import surface_glm as sg
 from validate import OUT, session_of
 
 
+# Audit production photo reuse, condition transitions, and 4-item display formatting per visit.
 def balance(runs):
     visits = defaultdict(list)
     for bold in runs:
@@ -55,6 +56,7 @@ def balance(runs):
             )
 
 
+# Find the peak gray-white contrast shift with parabolic sub-step refinement.
 def profile(scores, shifts):
     i = np.argmax(scores)
     peak = shifts[i]
@@ -66,6 +68,7 @@ def profile(scores, shifts):
     return peak, edge
 
 
+# Probe gray-white BOLD contrast along the phase-encoding axis and measure weak-signal area.
 def spatial(sub, runs, h):
     masks, area = regions(sub, h)
     cortex = nib.load(fl.anat_file(sub, f"hemi-{h}_desc-cortex_mask.label.gii")).darrays[0].data > 0
@@ -76,6 +79,7 @@ def spatial(sub, runs, h):
     ]
     depth = np.linalg.norm(pial - white, axis=1)
     normal = (pial - white) / np.maximum(depth, 1e-6)[:, None]
+    # Mid-cortex sample point (gm) and 1.5 mm subcortical white-matter reference (wm).
     gm = white + np.minimum(1, depth / 2)[:, None] * normal
     wm = white - 1.5 * normal
     signal_path = rest.OUT / f"sub-{sub}" / f"sub-{sub}_hemi-{h}_desc-restSignal.shape.gii"
@@ -139,6 +143,7 @@ def spatial(sub, runs, h):
                 )
 
 
+# Write production stimulus-balance and spatial alignment/coverage tables for one subject.
 def check(sub):
     runs = fl.runs_for(sub, "production")
     if not runs:

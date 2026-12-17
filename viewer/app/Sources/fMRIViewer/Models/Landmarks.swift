@@ -1,3 +1,5 @@
+// Landmark auto-detection, manual placement, verification, and orthogonal slice syncing.
+
 import Foundation
 
 extension AppState {
@@ -12,6 +14,7 @@ extension AppState {
         return nil
     }
 
+    // Asks the engine to propose the four fiducials without overwriting manual placements.
     func autoDetectLandmarks() {
         guard tmsMode, let study else { return }
         landmarkNote = nil
@@ -48,6 +51,7 @@ extension AppState {
         if hadPlaced { dirty = true }
     }
 
+    // Enters placement mode for a landmark and swings the camera to the skin or slices.
     func armLandmark(_ name: String) {
         guard tmsMode else { return }
         setMeasuring(false)
@@ -71,12 +75,14 @@ extension AppState {
         landmarkCursor = nil
     }
 
+    // Requires the displayed slices to match the current cursor voxel before committing from slices.
     var canCommitSliceLandmark: Bool {
         guard viewMode != .surface3D, let landmarkCursor, let frame = sliceFrame,
               requestedSlice == nil, !running.contains(.slices), !running.contains(.overlay) else { return false }
         return space?.voxel(for: landmarkCursor) == frame.info.ijk && frame.key.map == (planningKey ?? "")
     }
 
+    // Saves a clicked landmark (clamping slightly outside the T1 edge) and re-runs geometry checks.
     func placeLandmark(at ras: [Double]) {
         guard tmsMode, let name = placingLandmark, let i = landmarks.firstIndex(where: { $0.name == name }),
               !isBusy, ras.isPoint else { return }
@@ -100,6 +106,7 @@ extension AppState {
         checkLandmarks()
     }
 
+    // Debounced engine check for landmark symmetry, spacing, and export readiness.
     func checkLandmarks() {
         cancel(.check)
         checkError = nil
@@ -149,6 +156,7 @@ extension AppState {
         refreshSlices(delay: .milliseconds(24))
     }
 
+    // Fetches updated axial, coronal, and sagittal PNGs for the current crosshair voxel and map.
     func refreshSlices(delay: Duration = .zero) {
         guard tmsMode, viewMode != .surface3D, let study, let space, let crosshair,
               let voxel = space.voxel(for: crosshair), let ras = space.ras(for: voxel),

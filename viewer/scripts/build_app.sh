@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Build, sign, and atomically stage or install the macOS fMRIViewer.app bundle.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,6 +30,7 @@ if [[ ! -f "/Library/Application Support/Rogue Research/Brainsight/ProjectTempla
     echo "Note: Brainsight 2.3.12 template missing. Only image exports are available." >&2
 fi
 
+# Stage inside the destination directory so the final swap stays on one filesystem.
 DEST_DIR="$DIST_DIR"
 if [[ "$INSTALL" == true ]]; then DEST_DIR="/Applications"; fi
 mkdir -p "$DEST_DIR"
@@ -98,6 +100,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" << 'EOF'
 </plist>
 EOF
 
+# Embed the local derivatives path and venv Python into Info.plist, then ad-hoc sign.
 plutil -insert FMRIViewerDefaultDerivatives -string "$DERIVATIVES" "$APP_BUNDLE/Contents/Info.plist"
 plutil -insert FMRIViewerPythonPath -string "$PYTHON" "$APP_BUNDLE/Contents/Info.plist"
 plutil -lint "$APP_BUNDLE/Contents/Info.plist"

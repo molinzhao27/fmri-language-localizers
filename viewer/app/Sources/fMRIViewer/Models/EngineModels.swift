@@ -1,3 +1,5 @@
+// JSON request/response models and validation rules for the Python engine.
+
 import Foundation
 
 struct PlanningError: LocalizedError, Sendable {
@@ -185,6 +187,7 @@ struct GridPoint: Decodable, Equatable, Sendable {
     }
 }
 
+// Engine evaluation of a target point and its surrounding TMS grid.
 struct PickResponse: Decodable, Equatable, Sendable {
     let ras: [Double]
     let ijk: [Int]
@@ -264,11 +267,13 @@ struct PickResponse: Decodable, Equatable, Sendable {
         return depthMM
     }
 
+    // True when the point is outside the ROI or below threshold and needs explicit control confirmation.
     func requiresOverride(at threshold: Double) -> Bool {
         requiresOverrideFlag == true || volumeInROI == false || !inROI || (statistic ?? -.infinity) < threshold
             || (volumeValue ?? zVolume ?? statistic ?? -.infinity) < threshold
     }
 
+    // Flags mismatches between surface-projected and native-volume stats or region labels.
     func notices(at threshold: Double, clickedValue: Double? = nil) -> [String] {
         var result = warnings ?? []
         let surface = surfaceValue ?? zSurface ?? clickedValue
@@ -290,6 +295,7 @@ struct PickResponse: Decodable, Equatable, Sendable {
         return result
     }
 
+    // Verifies the reply matches the requested map/threshold and has a complete in-volume grid.
     func validate(key: String, size: Int, threshold: Double) throws {
         if let error, !error.isEmpty { throw PlanningError(error) }
         guard (self.key ?? key) == key, abs((self.threshold ?? threshold) - threshold) < 1e-8 else {
@@ -348,6 +354,7 @@ struct LandmarkCheck: Decodable, Sendable {
     }
 }
 
+// Geometry and axis orientation for one rendered orthogonal T1 slice PNG.
 struct SlicePlaneInfo: Decodable, Equatable, Sendable {
     let path: String
     let box: [Double]
@@ -356,7 +363,7 @@ struct SlicePlaneInfo: Decodable, Equatable, Sendable {
     let flipX: Bool
     var fixedAxis: Int { 3 - xAxis - yAxis }
 
-    init(path: String, box: [Double], xAxis: Int, yAxis: Int, flipX: Bool = false) {
+    init(path: String, box: [Double], xAxis: Int, yAxis: Int, flipX: Bool) {
         self.path = path
         self.box = box
         self.xAxis = xAxis
@@ -365,7 +372,7 @@ struct SlicePlaneInfo: Decodable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case path, box, axes
+        case path, box, axes, labels
         case xAxis = "x_axis"
         case yAxis = "y_axis"
         case flipX = "flip_x"
@@ -373,9 +380,28 @@ struct SlicePlaneInfo: Decodable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        path = try c.decode(String.self, forKey: .path)
+        try self.init(from: decoder, path: c.decode(String.self, forKey: .path))
+    }
+
+    // Legacy responses put the image path outside the plane metadata.
+    fileprivate init(from decoder: Decoder, path: String) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.path = path
         box = try c.decode([Double].self, forKey: .box)
-        flipX = try c.decodeIfPresent(Bool.self, forKey: .flipX) ?? false
+        let explicit = try c.decodeIfPresent(Bool.self, forKey: .flipX)
+        let labels = try c.decodeIfPresent([String].self, forKey: .labels) ?? []
+        // Cross-check flip_x against axis orientation labels (R->L or A->P means flipped).
+        let inferred: Bool?
+        switch Array(labels.prefix(2)) {
+        case ["R", "L"], ["A", "P"]: inferred = true
+        case ["L", "R"], ["P", "A"]: inferred = false
+        default: inferred = nil
+        }
+        guard let flip = explicit ?? inferred, inferred == nil || inferred == flip else {
+            throw DecodingError.dataCorruptedError(forKey: .flipX, in: c,
+                debugDescription: "Missing or contradictory slice orientation")
+        }
+        flipX = flip
         if let axes = try c.decodeIfPresent([Int].self, forKey: .axes), axes.count >= 2 {
             xAxis = axes[0]
             yAxis = axes[1]
@@ -386,6 +412,7 @@ struct SlicePlaneInfo: Decodable, Equatable, Sendable {
     }
 }
 
+// Axial, coronal, and sagittal slice images and metadata for a single T1 voxel.
 struct SlicesResponse: Decodable, Sendable {
     let axial: SlicePlaneInfo
     let coronal: SlicePlaneInfo
@@ -400,14 +427,6 @@ struct SlicesResponse: Decodable, Sendable {
     let warnings: [String]?
     var planes: [SlicePlaneInfo] { [axial, coronal, sagittal] }
 
-    // Older CLI builds return PNG paths separately from the per-plane metadata.
-    private struct ViewMeta: Decodable {
-        let box: [Double]
-        let x_axis: Int
-        let y_axis: Int
-        let flip_x: Bool?
-    }
-
     private enum CodingKeys: CodingKey { case axial, coronal, sagittal, ijk, ras, shape, affine, views, key, threshold, warnings }
 
     init(from decoder: Decoder) throws {
@@ -419,10 +438,10 @@ struct SlicesResponse: Decodable, Sendable {
         ras = try c.decode([Double].self, forKey: .ras)
         shape = try c.decode([Int].self, forKey: .shape)
         affine = try c.decode([[Double]].self, forKey: .affine)
-        let views = try c.decodeIfPresent([String: ViewMeta].self, forKey: .views)
+        let views = c.contains(.views) ? try c.nestedContainer(keyedBy: CodingKeys.self, forKey: .views) : nil
         func plane(_ key: CodingKeys) throws -> SlicePlaneInfo {
-            if let meta = views?[key.stringValue], let path = try? c.decode(String.self, forKey: key) {
-                return .init(path: path, box: meta.box, xAxis: meta.x_axis, yAxis: meta.y_axis, flipX: meta.flip_x ?? false)
+            if let views, views.contains(key), let path = try? c.decode(String.self, forKey: key) {
+                return try SlicePlaneInfo(from: views.superDecoder(forKey: key), path: path)
             }
             return try c.decode(SlicePlaneInfo.self, forKey: key)
         }

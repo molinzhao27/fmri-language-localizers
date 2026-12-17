@@ -1,129 +1,125 @@
-# Language and speech-production localizers: single-subject fMRI pipeline
+# Single-subject fMRI language localizer pipeline and viewer
 
-Preprocessing and first-level analysis for a battery of language localizers (ALM semantic, rhyme,
-sentence completion and word generation; EvLab reading and auditory localizers; ProdLoc speech
-production; syllable sequencing), run per participant in native space. Developed on five pilot
-participants (sub-NNC001 to NNC005; 3T Siemens Prisma, TR 2.26 s, 2.6 mm isotropic, multiband 2).
+Single-subject preprocessing, first-level task and resting-state analysis, quality reports, and native macOS visualization/TMS draft export for a battery of language and speech-production localizers (ALM semantic, rhyme, sentence completion, and word generation; EvLab reading and auditory localizers; ProdLoc speech production; syllable sequencing; and resting-state functional connectivity).
 
-`docs/` has a short methods note and each task's maps on every pilot participant's cortex.
-Imaging data are not in this repository.
+## Repository layout
 
-## Steps
+- `code/`: BIDS-to-report fMRI pipeline (MRIQC, fMRIPrep, task GLMs, block GLS temporal uncertainty, resting-state connectivity, validation checks, static figures, and offline HTML/3D reports).
+- `viewer/`: Native macOS 3D/slice viewer (`fMRIViewer`, Swift 6 / macOS 14+) and Python engine for Brainsight 2.3.12 research drafts (`viewer/engine/`, `viewer/app/`). See [viewer/README.md](viewer/README.md).
+- `docs/`: Pipeline methods overview ([docs/methods_note.md](docs/methods_note.md)), temporal uncertainty model ([docs/temporal_model.md](docs/temporal_model.md)), resting-state acquisition checklist and seed definitions ([docs/hcp_rest.md](docs/hcp_rest.md)), and the HTML report reading guide ([docs/report_guide.html](docs/report_guide.html)).
+- `viewer/docs/`: Brainsight 2.3.12 workflow and safety notes ([viewer/docs/brainsight.md](viewer/docs/brainsight.md)) and engine IPC/CLI contract ([viewer/docs/engine_contract.md](viewer/docs/engine_contract.md)).
 
-`code/process_subject.sh LABEL` runs these in order for one participant, in the background, and
-keeps prior analysis products under `work/previous/`. Each step can also be run on its own.
+**Scope and data:** The pipeline starts from BIDS `rawdata/`. DICOM-to-BIDS conversion and task presentation scripts live outside this repository. No participant imaging data, behavioral logs, or pilot results are stored in this repository.
+
+## Requirements
+
+**Processing pipeline (`code/`):**
+- **OS & container runtime:** Linux with Apptainer (recommended; `code/install_apptainer.sh` for Ubuntu) or Docker.
+- **Containers:** `nipreps/fmriprep:25.2.8` and `nipreps/mriqc:24.0.2` (pulled via `code/pull_containers.sh`). All neuroimaging Python packages (Nilearn, Nibabel, SciPy, NumPy, Pandas, Matplotlib) run inside the fMRIPrep container via `image_python`; no separate `requirements.txt` is needed for `code/`.
+- **FreeSurfer license:** Free academic license file at `~/.freesurfer/license.txt` (or set `FS_LICENSE`).
+- **Host tools:** `bash`, `python3` (standard library only for host wrapper/report scripts), `flock` (`util-linux`), plus `ssh` and `rsync` if using `code/sync_from_pc.sh`.
+- **Hardware & disk:** Multi-core CPU and at least 16 GB RAM recommended (defaults in `code/config.sh` are 16 threads / 28 GB RAM; override with `TOTAL_THREADS` and `TOTAL_MEM_MB`). Plan ~4 h per participant for a full FreeSurfer run (~1 h with `--fast`) and ~20 GB+ free disk for container images, TemplateFlow cache, and working files.
+- **Input data:** BIDS `rawdata/` containing native T1w, functional BOLD runs, and `events.tsv`/`events.json` (plus optional T2w, opposite-polarity spin-echo fieldmaps, `sessions.tsv` for response hand, and optional `atlases/HCP-MMP1/{lh,rh}.HCP-MMP1.annot` for the 6 extra HCP-MMP1 resting seeds and 55b/6v task labels).
+
+**Native viewer & Brainsight export (`viewer/`):**
+- **OS & toolchain:** macOS 14+ with Xcode Command Line Tools (Swift 6) and Python 3.12+ (`viewer/scripts/setup_venv.sh` installs pinned NumPy, SciPy, Nibabel, and Pillow in `viewer/.venv`).
+- **Brainsight 2.3.12 (optional):** Local template at `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v17.bsproj` is only required for native `.bsproj` export; `fMRIViewer` and `--images-only` NIfTI/QC bundles work without Brainsight installed.
+
+## Pipeline steps
+
+`code/process_subject.sh LABEL` runs steps 1–7 for one participant in the background and moves prior analysis products under `work/previous/`. Each step can also be run individually.
 
 | Step | Script | What it does |
 |---|---|---|
-| 1 | `run_mriqc.sh` | MRIQC on anatomy and tasks, with each long rest scan processed separately. Metric submission and telemetry are disabled. |
-| 2 | `run_fmriprep.sh` | `preprocess.py` creates separate BIDS views for each visit and fieldmap group. Task outputs include T1w and MNI152NLin2009cAsym (2 mm) volumes and fsnative surfaces. Rest uses fsnative. Linked reverse-encoding pairs use PEPOLAR. Unlinked scans use SyN. Per-run summaries must confirm the intended correction. |
-| 3 | `shift_events.py` | analysis-ready events: onsets relative to the first volume, which is where the scanner trigger falls (a constant that the conversion added to the logged onsets, recorded as `OnsetShiftAdded_s` in the events.json, is taken off again); events outside the scan dropped |
-| 4 | `firstlevel.py`, `surface_glm.py`, `resting_state.py` | Task GLMs use an SPM HRF and derivative, 128 s cosine high-pass (256 s for mirrored production), AR(1), 12 motion terms, five combined-mask aCompCor components and startup and motion indicators. Reading, ALM judgment and production include recorded key events where available. Production instructions and syllable cues are nuisance terms. Fit native T1w maps with and without 5 mm smoothing, plus a separate 5 mm native surface model. Save run effects, variances, coverage and visit maps. Rest uses separate denoising and signal masks. |
-| 5 | `validate.py`, `surface_validation.py`, `block_check.py`, `regional_qc.py` | Sensory and hand controls, timing sensitivity, synthetic contrast diagnostics, cross-visit agreement, production block estimates, stimulus balance, dropout and regional alignment sensitivity. |
-| 6 | `run_surface_report.sh` → `surface_report.py` | the main maps (5 mm smoothed and unsmoothed) on the participant's own pial surface: six-view panels for the report, a T1w/T2w myelin map, and a standalone 3D viewer (turn, zoom, threshold, click for z-values; pick a task and any two of its conditions to compare) |
-| 7 | `make_report.py`, `check_outputs.py` | Build the report and verify run inventory, masks, draw counts, summaries, coverage and direct report links. `group_tables.py` refreshes cohort tables. |
+| 1 | `run_mriqc.sh` | Runs MRIQC 24.0.2 on anatomy and functional scans, with each long resting run processed separately. Metric submission and telemetry are disabled. |
+| 2 | `run_fmriprep.sh`, `preprocess.py` | Creates per-visit and per-fieldmap-group BIDS views and runs fMRIPrep 25.2.8 (FreeSurfer surfaces included). Task outputs include native T1w and MNI152NLin2009cAsym (2 mm) volumes plus `fsnative` surfaces; rest uses `fsnative`. Linked reverse-encoding pairs use PEPOLAR; unlinked scans fall back to SyN. |
+| 3 | `shift_events.py` | Writes analysis-ready events with onsets relative to the first saved volume (removing `OnsetShiftAdded_s` recorded in `events.json` and dropping events past the end of the scan). |
+| 4 | `firstlevel.py`, `surface_glm.py`, `resting_state.py` | Fits native T1w volume GLMs (5 mm smoothed and unsmoothed) and a 5 mm native-surface GLM using an SPM HRF plus temporal derivative, 128 s cosine high-pass (256 s for mirrored ProdLoc), AR(1), 12 motion terms, 5 combined-mask aCompCor components, startup and FD > 0.9 mm spike indicators, recorded key presses where available, and nuisance terms for production instructions and syllable cues. Computes native-surface seed-based resting connectivity. |
+| 5 | `validate.py`, `surface_validation.py`, `block_check.py`, `regional_qc.py`, `temporal.py`, `temporal_compare.py`, `temporal_rest.py`, `temporal_simulation.py` | Runs sensory and hand positive controls, timing-shift checks, AR(1)/AR(3) synthetic label-shuffle diagnostics, cross-visit agreement, production block estimates, dropout/alignment sensitivity checks, and generalized least squares (GLS) temporal uncertainty fits with repeat-run t-maps, rest challenges, and simulations. |
+| 6 | `run_surface_report.sh` → `surface_report.py` | Renders six-view pial surface panels (smoothed and unsmoothed), a T1w/T2w myelin proxy map, resting seed panels, and a standalone offline WebGL 3D viewer (rotation, zoom, thresholding, vertex readout, condition comparison, and straight-line ruler). |
+| 7 | `make_report.py`, `check_outputs.py`, `group_tables.py` | Builds `derivatives/reports/sub-<label>.html`, verifies run inventory, masks, draw counts, coverage, and direct report links, and refreshes cohort summary tables. |
 
-`run_figures.sh` → `surface_figures.py` draws each task's main contrast on every participant's
-inflated surface (the figures in `docs/figures/`). `package_reports.py OUT.zip` zips the report pages with everything they link to (no image volumes) for
-sharing; open `index.html` after unzipping. `code/extras/` holds animation scripts that
-are not part of the pipeline. `code/vendor/` has three.js r147 (MIT license), which the 3D viewer embeds
-so it works offline.
+Additional utilities:
+- `code/run_figures.sh` → `code/surface_figures.py`: draws each task's main contrast on inflated surfaces across participants.
+- `code/package_reports.py OUT.zip`: bundles per-subject HTML reports and their linked figures/viewers (excluding NIfTI/GIFTI volumes and `runs.npz` archives) into a shareable ZIP with a top-level `index.html`.
+- `code/extras/`: standalone visualization scripts outside the main pipeline.
+- `code/vendor/`: Three.js r147 (MIT license), embedded in the offline 3D viewer.
 
-## Reanalysis and safeguards
+## Pipeline setup and usage
 
-Run on the processing PC with `PROJECT` set to the dataset root. Keep all participant data on approved systems.
+### Linux with Apptainer
+
+- Install Apptainer (`code/install_apptainer.sh` for Ubuntu) and pull the containers (`code/pull_containers.sh`: `nipreps/fmriprep:25.2.8` and `nipreps/mriqc:24.0.2`).
+- Place a valid FreeSurfer license at `~/.freesurfer/license.txt` (or set `FS_LICENSE`).
+- Configure `PROJECT`, `SOFTWARE`, `TOTAL_THREADS`, and `TOTAL_MEM_MB` in `code/config.sh` or the environment. `PROJECT` is the dataset root containing `rawdata/`; `derivatives/`, `work/`, and `logs/` are created beside it. `SOFTWARE` holds container images and caches.
+- Analysis scripts under `code/` execute inside the fMRIPrep container's Python environment via `image_python` (which ships Nilearn, Nibabel, SciPy, and NumPy); there is no separate `requirements.txt` for `code/`.
 
 ```bash
-# The original AR(1) fit used 25.2.7. The new GLS analysis uses the default 25.2.8 image.
+code/process_subject.sh SUB01                      # full run (~4 h with FreeSurfer)
+code/process_subject.sh --fast SUB01               # skip FreeSurfer surfaces and rest (~1 h)
+PROJECT=/path/to/dataset code/process_subject.sh SUB02
+```
+
+Progress writes to `logs/sub-<label>_pipeline.log` and the final page to `derivatives/reports/sub-<label>.html`.
+
+### Inside Docker containers (without Apptainer)
+
+When `apptainer` is not on `PATH`, the scripts assume they are already running inside the `nipreps/fmriprep` container (or `nipreps/mriqc` for `run_mriqc.sh`) and invoke `fmriprep`, `mriqc`, and `python` directly:
+
+```bash
+docker exec -e PROJECT=/workspace/fMRI -e SOFTWARE=/workspace/fMRI \
+  -e FS_LICENSE=/workspace/freesurfer_license.txt \
+  -e TOTAL_THREADS=6 -e TOTAL_MEM_MB=9000 \
+  fmri /workspace/fMRI/code/process_subject.sh --foreground SUB01
+
+docker exec -e PROJECT=/workspace/fMRI -e SOFTWARE=/workspace/fMRI \
+  fmri-mriqc /workspace/fMRI/code/run_mriqc.sh SUB01
+
+docker exec -e PROJECT=/workspace/fMRI \
+  fmri python3 /workspace/fMRI/code/make_report.py SUB01
+```
+
+`--foreground` keeps the run attached to the terminal for job schedulers.
+
+### Reanalysis and unit tests
+
+```bash
 source code/config.sh
-python3 code/preprocess.py plan NNC005
+python3 code/preprocess.py plan SUB01
 image_python -m unittest discover -s code/tests -v
-code/process_subject.sh --foreground --reuse-preproc --reuse-qc NNC005
+code/process_subject.sh --foreground --reuse-preproc --reuse-qc SUB01
 ```
 
-Fresh preprocessing uses fMRIPrep 25.2.8. See the [release notes](https://fmriprep.org/en/stable/changes.html)
-for the FreeSurfer registration fix. Omit the reuse switches to run the acquisition-level tools. Reuse requires complete inputs.
-The preprocessing plan checks B0 links and opposite encoding directions, verifies duplicate
-uncompressed images byte for byte, and removes impossible spin-echo slice times only in generated
-views. The original archives stay unchanged. A later pass sees only the earlier anatomical
-derivatives and FreeSurfer reconstruction. The per-pass commands, filters and logs live in
-`work/passes/sub-*/`. Keep this directory with the outputs. `--fast` skips surfaces and rest analysis.
-Use `--reuse-qc` only after running the separate MRIQC container. An unavailable QC executable
-without that switch yields `INCOMPLETE_QC`. The wrapper locks the participant and restores prior
-analysis directories on failure. It does not roll back raw data or preprocessing tools' own outputs.
-`DONE` means product checks passed. Read the scientific warnings before interpreting any maps.
+## Safeguards and modeling notes
 
-Session-level hand records take precedence over participant defaults. EvLab reading RT is relative
-to the probe. Motor timing uses the logged key clock after checking trial onsets and responses.
-Matched ALM diaries include extra keys. Missing log data remain unknown. No motor events are imputed.
-Production photos, list length and block order can differ between conditions. Check `*_stimuli.tsv`.
-Use `run_firstlevel.sh --check-design LABEL` for a filter sensitivity check.
-
-The 5 mm surface and 4 mm myelin kernels use the median width of impulse responses with distances
-along mesh edges. Fixed effects use available runs per vertex. Visit comparisons and sampled
-diagnostics require common support. The count maps in `firstlevel/sub-*/estimates` distinguish
-partial coverage from absence. This folder contains time series samples. Keep it out of shared reports.
-Rest uses simultaneous nuisance regression and a 0.01–0.10 Hz cosine band, startup exclusion,
-FD above 0.5 mm or standardized DVARS above 1.5 with one adjacent frame each side, and
-sensitivity checks for global signal regression and intensity-based censoring.
-Spatial correlations exclude the seed and a 5 mm mesh buffer. The split-run result describes
-within-visit repeatability when both runs came from the same visit.
-
-See the [Prisma resting acquisition checklist and seed definitions](docs/hcp_rest.md).
-Resting maps include 18 bilateral seeds, or 24 with the bilateral HCP-MMP1 annotations.
-The rest output also records masks and per-run usable and weak vertex counts for each seed.
-
-The [experimental temporal analysis](docs/temporal_model.md) is part of step 5. It refits the smoothed
-task maps with generalized least squares (GLS), estimates block variability by condition, and adds a
-run-level t sensitivity analysis when runs repeat. The revised viewer opens on the GLS surface.
-The AR(1) maps, overlap, laterality and task-to-rest comparisons remain available for reference.
-Use the within-visit agreement, simulated nulls, and rest challenge together. None establishes
-reliable site-level inference. The archives in `firstlevel/sub-*/temporal` stay out of the share bundle.
-
-The uncorrected display threshold is exploratory. Each original task model has one synthetic block contrast with
-100 draws per model, across up to 8,192 common voxels (AR1 and AR3) or 4,096 vertices per hemisphere
-(AR1). Draw −1 uses real labels. Draw maxima are sample maxima. This diagnostic cannot supply a
-corrected site p-value. Production also has unsmoothed, area-weighted block estimates in anatomical
-regions. The optional HCP-MMP1 fsaverage annotations under `atlases/HCP-MMP1/` add projected 55b
-and 6v labels. These are group priors. A two-sided maximum-statistic sign check assumes independent
-symmetric visit errors. Two visits cannot resolve p below 0.5. Alignment checks vary one image axis
-without applying a shift. They are sensitive to the choice of cortical subset.
-
-## Setup
-
-- Linux with Apptainer (`code/install_apptainer.sh`, Ubuntu) and the containers
-  (`code/pull_containers.sh`).
-- A FreeSurfer license at `~/.freesurfer/license.txt`.
-- Paths and the machine's thread/memory budget are in `code/config.sh`. `PROJECT` is the dataset
-  folder (`rawdata/` in BIDS; `derivatives/`, `work/`, `logs/` are created next to it), and
-  `SOFTWARE` holds containers and caches.
-
-```
-code/process_subject.sh NNC004          # full run (~4 h with FreeSurfer)
-code/process_subject.sh --fast NNC004   # no FreeSurfer surfaces (~1 h); skips steps that need them
-PROJECT=/path/to/other/dataset code/process_subject.sh P001
-```
-
-Progress goes to `logs/sub-<label>_pipeline.log`, the report to `derivatives/reports/sub-<label>.html`.
-
-### Without Apptainer: inside the Docker images
-
-Where Apptainer is not installed, the scripts assume they are already running inside the
-`nipreps/fmriprep` image (or, for `run_mriqc.sh`, the `nipreps/mriqc` image) and call the tools
-directly. Start one long-lived container from each image with the dataset folder mounted, set
-`PROJECT`, `SOFTWARE` and `FS_LICENSE` (path of the FreeSurfer license inside the container), and run
-one job per participant so participants are processed side by side:
-
-```
-docker exec -e PROJECT=/workspace/fMRI -e SOFTWARE=/workspace/fMRI -e FS_LICENSE=/workspace/freesurfer_license.txt \
-    -e TOTAL_THREADS=6 -e TOTAL_MEM_MB=9000 fmri /workspace/fMRI/code/process_subject.sh --foreground NNC004
-docker exec ... fmri-mriqc /workspace/fMRI/code/run_mriqc.sh NNC004     # MRIQC has its own image
-docker exec ... fmri python3 /workspace/fMRI/code/make_report.py NNC004  # again, to add MRIQC's table
-```
-
-`--foreground` keeps the run attached and writes progress to the terminal, for a job queue.
+- **Preprocessing views and rollback:** `preprocess.py` validates B0 fieldmap links and opposite phase-encoding directions, verifies duplicate uncompressed images byte for byte, and strips impossible spin-echo slice times only in generated views (never modifying `rawdata/`). Keep `work/passes/sub-*/` with outputs for auditability. `process_subject.sh` locks each participant and restores prior analysis outputs on failure (it does not modify `rawdata/` or roll back fMRIPrep/MRIQC outputs). Using `--reuse-qc` requires prior MRIQC outputs; running without MRIQC available sets status to `INCOMPLETE_QC`. `DONE` indicates automated output checks passed, not that every scientific check passed.
+- **Behavioral logs and design checks:** Session-level response-hand records override participant defaults. EvLab reading reaction times are measured relative to the probe; motor regressors use logged key clocks without imputing missing logs. Production stimulus lists and block orders can vary across conditions; inspect `*_stimuli.tsv` and run `code/run_firstlevel.sh --check-design SUB01` for filter sensitivity checks.
+- **Surface smoothing, coverage, and privacy:** The 5 mm surface and 4 mm myelin kernels use median impulse-response width along mesh edges. Fixed effects pool available runs per vertex, while visit comparisons and sampled diagnostics require common support. Coverage maps under `derivatives/firstlevel/sub-*/estimates/` and temporal archives under `derivatives/firstlevel/sub-*/temporal/` contain time-series or run-level arrays and stay excluded from shared report bundles.
+- **Temporal uncertainty (GLS):** Step 5 refits smoothed task maps with block-level GLS, estimates condition-specific block variability, and computes a run-level t sensitivity map when runs repeat. The 3D viewer opens on the GLS surface map by default while retaining AR(1) reference maps. See [docs/temporal_model.md](docs/temporal_model.md).
+- **Resting-state connectivity:** Uses joint cosine bandpass (0.01–0.10 Hz) and nuisance projection, startup exclusion, FD > 0.5 mm or standardized DVARS > 1.5 censoring with adjacent frames (with progressive fallback if residual degrees of freedom fall below 20), and GSR/DVARS sensitivity checks. Spatial correlations exclude the seed and a 5 mm mesh buffer. Includes 18 bilateral anatomical seeds, or 24 when bilateral HCP-MMP1 annotations are present under `atlases/HCP-MMP1/`. See [docs/hcp_rest.md](docs/hcp_rest.md).
+- **Thresholds and inference:** Displayed |z| > 3.1 thresholds are uncorrected and exploratory. Synthetic block-label shuffles (100 draws per original model, up to 8,192 common voxels or 4,096 vertices/hemisphere) diagnose false-positive inflation rather than supplying corrected site p-values. Shared visit shifts limit site-level inference; no output here validates a clinical or stimulation target.
 
 ## Syncing derivatives to a review Mac
 
-`code/sync_from_pc.sh [SUBJECT ...]` mirrors native BrainsightTMS inputs (T1w, brain mask, aparc+aseg, pial/midthickness surfaces, FreeSurfer sulc/curv/aparc.annot, task z-maps, rest FC maps) plus all HTML reports, check figures, MRIQC pages, and offline 3D viewers from `molinpc:/mnt/bigd/fMRI/derivatives/` into gitignored `derivatives/` (excluding rawdata, 4D BOLD, `*_space-*` volumes, `estimates/`, and `runs.npz`).
-Run without arguments to sync all subjects, pass one or more subject labels (e.g. `code/sync_from_pc.sh NNC006`) to sync specific subjects plus cohort reports, or set `PC_HOST` to override the default LAN (`10.0.0.193`) / `molinpc` auto-detection.
+`code/sync_from_pc.sh [--dry-run] [SUBJECT ...]` mirrors native viewer/Brainsight inputs (T1w, brain mask, `aparc+aseg`, pial/midthickness/white surfaces, FreeSurfer sulc/annotations, task z-maps, rest FC, myelin, coverage, and BOLD signal ratios) plus HTML reports, check figures, MRIQC pages, and offline 3D viewers from a remote processing host into gitignored `derivatives/` (excluding `rawdata/`, 4D BOLD time series, `*_space-*` volumes, `estimates/`, and `runs.npz`):
+
+```bash
+PC_HOST=processing-host PC_DERIV=/path/to/derivatives code/sync_from_pc.sh --dry-run SUB01
+PC_HOST=processing-host PC_DERIV=/path/to/derivatives code/sync_from_pc.sh SUB01 SUB02
+```
+
+Omit subject labels to sync all subjects present under `PC_DERIV`. Set `PC_USER` if the SSH username differs from the local user, and `LOCAL_PROJECT` to target a different local directory.
+
+## Native macOS viewer and Brainsight 2.3.12 export
+
+`viewer/` contains the native macOS SwiftUI/SceneKit 3D and slice viewer (`fMRIViewer`) and the Python backend (`viewer/engine/`) that builds offline Brainsight 2.3.12 research drafts (native `.bsproj` drafts when the local v17 template is installed, or `--images-only` NIfTI/QC bundles). See [viewer/README.md](viewer/README.md), [viewer/docs/brainsight.md](viewer/docs/brainsight.md), and [viewer/docs/engine_contract.md](viewer/docs/engine_contract.md).
+
+From the repository root on macOS (macOS 14+, Swift 6, Python 3.12+):
+
+```bash
+viewer/scripts/setup_venv.sh
+viewer/scripts/build_app.sh            # builds viewer/dist/fMRIViewer.app (pass --install for /Applications)
+(cd viewer && PYTHONPATH=engine .venv/bin/python -m unittest discover -s tests -v)
+```
+
+Keep all participant T1w scans, surfaces, caches, and Brainsight drafts private on approved systems outside version control. Brainsight drafts are experimental offline research files; independently verify orientation, landmarks, and registration in Brainsight 2.3.12 before any navigation use.

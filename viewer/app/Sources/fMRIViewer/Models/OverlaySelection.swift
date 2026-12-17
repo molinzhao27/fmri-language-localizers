@@ -1,9 +1,12 @@
+// Overlay mode, contrast/condition selection, color scale settings, and vertex inspection.
+
 import Foundation
 
 enum OverlayMode: Int, Equatable, Sendable {
     case task, rest, myelin
 }
 
+// Display parameters passed directly to the Metal surface shader.
 struct OverlaySettings: Equatable, Sendable {
     var mode: OverlayMode = .task
     var threshold = 3.1
@@ -110,6 +113,7 @@ extension AppState {
         }
     }
 
+    // Picks a valid condition pair, falling back to another partner if the current pair has no map.
     func selectCondition(_ value: String, first: Bool) {
         guard let task else { return }
         let was = first ? conditionA : conditionB
@@ -155,6 +159,7 @@ extension AppState {
         if let key = selectedContrastKey { loadOverlay(key, resetScale: false) }
     }
 
+    // Fetches per-vertex overlay binaries into a temp folder and drops replies if selection changed.
     private func loadOverlay(_ key: String, resetScale: Bool) {
         guard let study, let meshes else { return }
         clearPreview()
@@ -214,6 +219,7 @@ extension AppState {
         refreshInspection()
     }
 
+    // Queries the engine for full per-model and per-run stats at the clicked vertex.
     private func refreshInspection() {
         cancel(.inspect)
         dismissIssue(.inspect)
@@ -235,12 +241,14 @@ extension AppState {
         guard let selection, let mesh = meshes?.cortex[selection.hemisphere] else { return nil }
         let side = selection.hemisphere, index = selection.vertex
         if let inspection {
+            // Negate cached task values when the user swapped A > B to B > A.
             guard sign != inspectionSign else { return inspection }
             let rows = inspection.values.map {
                 Inspection.Value(version: $0.version, label: $0.label, value: $0.value.map { -$0 }, noData: $0.noData)
             }
             return Inspection(hemisphere: side, vertex: index, ras: inspection.ras, region: inspection.region,
-                              medialWall: inspection.medialWall, weakSignal: inspection.weakSignal, values: rows,
+                              medialWall: inspection.medialWall, weakSignal: inspection.weakSignal,
+                              surfaceRuns: inspection.surfaceRuns, runs: inspection.runs, values: rows,
                               restR: inspection.restR, restNoData: inspection.restNoData, myelin: inspection.myelin)
         }
         let value = overlay?.value(hemisphere: side, vertex: index)
@@ -252,7 +260,7 @@ extension AppState {
         ] : []
         return Inspection(hemisphere: side, vertex: index, ras: selection.point.array, region: region,
                           medialWall: mesh.isMedial(index), weakSignal: mode != .myelin && flags & (mode == .rest ? 4 : 1) != 0,
-                          values: rows, restR: mode == .rest ? value : nil,
+                          surfaceRuns: nil, runs: nil, values: rows, restR: mode == .rest ? value : nil,
                           restNoData: mode == .rest && overlay != nil && value == nil,
                           myelin: mode == .myelin ? value : nil)
     }

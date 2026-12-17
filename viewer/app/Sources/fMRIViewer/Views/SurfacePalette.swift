@@ -1,3 +1,4 @@
+// Shared 256-entry RGB lookup tables (cold_hot and inferno) for Metal shaders and the sidebar colorbar.
 import Foundation
 
 // The two 8-bit RGB tables are shared by Metal and the sidebar. Same sampling
@@ -75,6 +76,7 @@ enum SurfacePalette {
         0xf1f179, 0xf2f27d, 0xf2f482, 0xf3f586, 0xf3f68a, 0xf4f88e, 0xf4f88e, 0xf5f992,
     ]
 
+    // Return the 256-color bar array, graying out values within the threshold for task/rest maps.
     static func bar(_ settings: OverlaySettings) -> [UInt32] {
         if settings.mode == .myelin { return inferno }
         return coldHot.enumerated().map { i, color in
@@ -83,6 +85,7 @@ enum SurfacePalette {
         }
     }
 
+    // Format a palette table as a Metal uint initializer list.
     static func metal(_ table: [UInt32]) -> String {
         table.map { "0x" + String($0, radix: 16) + "u" }.joined(separator: ", ")
     }

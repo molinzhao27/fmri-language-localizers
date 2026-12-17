@@ -1,3 +1,4 @@
+// Root window layout, toolbar, split surface/slice work area, and floating HUDs.
 import SwiftUI
 
 struct ContentView: View {
@@ -60,6 +61,7 @@ struct ContentView: View {
         }
         .onAppear { state.undoManager = undoManager }
         .onChange(of: undoManager) { _, manager in state.undoManager = manager }
+        // Escape backs out of popovers, previews, ruler, or landmark placement in order.
         .onExitCommand {
             if state.overrideSize != nil { state.overrideSize = nil }
             else if state.preview != nil { state.clearPreview() }
@@ -84,6 +86,7 @@ struct ContentView: View {
     }
 }
 
+// Shared light-mode colors matching the offline HTML report.
 enum ViewerStyle {
     static let background = Color(.sRGB, red: 244.0/255, green: 244.0/255, blue: 242.0/255)
     static let divider = Color(white: 221.0/255)
@@ -93,6 +96,7 @@ enum ViewerStyle {
     static let warning = Color(.sRGB, red: 178.0/255, green: 24.0/255, blue: 43.0/255)
 }
 
+// Floating error/warning banner with optional overlay retry.
 private struct IssueBanner: View {
     @Environment(AppState.self) private var state
     var body: some View {
@@ -115,6 +119,7 @@ private struct IssueBanner: View {
     }
 }
 
+// Hosts the 3D surface and T1 slice panes, with a draggable split divider in TMS mode.
 private struct WorkArea: View {
     @Environment(AppState.self) private var state
     @State private var splitFraction: CGFloat = 0.58
@@ -175,6 +180,7 @@ private struct WorkArea: View {
     }
 }
 
+// Snapshots only 3D-relevant state so sidebar edits do not trigger SceneKit updates.
 private struct LiveSurface: View {
     @Environment(AppState.self) private var state
     var body: some View {
@@ -185,6 +191,7 @@ private struct LiveSurface: View {
     }
 }
 
+// Top-left toolbar for toggling the straight-line surface ruler.
 private struct MeasureBar: View {
     @Environment(AppState.self) private var state
     @State private var hoveringMeasure = false
@@ -227,6 +234,7 @@ private struct MeasureBar: View {
     }
 }
 
+// Bottom HUD for an active cortical click to commit a point or TMS grid.
 private struct PreviewHUD: View {
     @Environment(AppState.self) private var state
     let preview: PickPreview
@@ -300,6 +308,7 @@ private struct PreviewHUD: View {
     }
 }
 
+// Bottom HUD for placing or verifying the currently armed scalp landmark.
 private struct LandmarkHUD: View {
     @Environment(AppState.self) private var state
     let name: String
@@ -329,6 +338,7 @@ private struct LandmarkHUD: View {
     }
 }
 
+// Modal summary shown after exporting a Brainsight draft or image bundle.
 private struct ExportResultSheet: View {
     @Environment(\.dismiss) private var dismiss
     let result: ExportResponse

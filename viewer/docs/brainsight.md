@@ -15,10 +15,11 @@ On the analysis Mac, 2.3.12 displayed the synthetic markers on the sphere and cu
 
 ## Choose regions on this Mac
 
-Double-click **engine/Brainsight.command** in Finder and enter the participant code, for example `NNC005`. Alternatively run the following from the repository root.
+Double-click **viewer/engine/Brainsight.command** in Finder and enter the participant code, for example `SUB01`. Alternatively run the following from `viewer/`.
 
 ```sh
-engine/Brainsight.command NNC005
+cd viewer
+engine/Brainsight.command SUB01
 ```
 
 - Choose a contrast and left or right FreeSurfer parcel. The initial view uses sentence production versus picture judgment. Pictures occur in both conditions. Difficulty, decision, response and other differences can remain. Review contrasts suited to the actual hypothesis and check the participant's task logs and report.
@@ -49,14 +50,17 @@ For a causal claim, define the speech outcome and comparison task in advance, in
 
 ## Rebuild and test
 
-The analysis Mac has a local environment in `.venv` (via `scripts/setup_venv.sh`). Elsewhere, use Python 3.12+ with Tk, Swift command-line tools on macOS and the locally installed vendor template `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v17.bsproj`. For image export alone use `--images-only`. No Brainsight install is needed for that path.
+The analysis Mac has a local environment in `viewer/.venv` (via `scripts/setup_venv.sh`). Elsewhere, use Python 3.12+ with Tk, Swift command-line tools on macOS and the locally installed vendor template `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v17.bsproj`. For image export alone use `--images-only`. No Brainsight install is needed for that path.
+
+Run from `viewer/`:
 
 ```sh
+cd viewer
 ./scripts/setup_venv.sh
-engine/Brainsight.command NNC005 --list
-engine/Brainsight.command NNC005 --map production/sprod_gt_evsem --region L-precentral \
-  --region L-superiortemporal --size 3 --spacing 10 --out derivatives/brainsight/new-draft
-.venv/bin/python engine/brainsight_phantom.py derivatives/brainsight/new-test
+engine/Brainsight.command SUB01 --list
+engine/Brainsight.command SUB01 --map production/sprod_gt_evsem --region L-precentral \
+  --region L-superiortemporal --size 3 --spacing 10 --out ../derivatives/brainsight/new-draft
+.venv/bin/python engine/brainsight_phantom.py ../derivatives/brainsight/new-test
 PYTHONPATH=engine .venv/bin/python -m unittest discover -s tests -v
 ```
 
@@ -66,13 +70,14 @@ For an independent read-only schema and entity count check, run `swift tests/che
 
 ## Recheck a capture or rehearse transfer without desktop access
 
-Run these commands from the repository root. The first reads a saved screenshot of the **synthetic test only**. The other two check trusted local exports on the analysis Mac. Each prints its measurements as JSON and returns a nonzero exit status on failure.
+Run these commands from `viewer/`. The first reads a saved screenshot of the **synthetic test only**. The other two check trusted local exports on the analysis Mac. Each prints its measurements as JSON and returns a nonzero exit status on failure.
 
 ```sh
-.venv/bin/python engine/brainsight_audit.py derivatives/brainsight/geometry-test \
-  --capture derivatives/brainsight/geometry-opening.png
-.venv/bin/python engine/brainsight_audit.py derivatives/brainsight/geometry-test
-.venv/bin/python engine/brainsight_audit.py derivatives/brainsight/sub-NNC005/example-draft
+cd viewer
+.venv/bin/python engine/brainsight_audit.py ../derivatives/brainsight/geometry-test \
+  --capture ../derivatives/brainsight/geometry-opening.png
+.venv/bin/python engine/brainsight_audit.py ../derivatives/brainsight/geometry-test
+.venv/bin/python engine/brainsight_audit.py ../derivatives/brainsight/sub-SUB01/example-draft
 ```
 
 **Capture check.** The reference PNG is the original Brainsight 2.3.12 Targets view of a test build with the same plan and image hashes as the packaged test. It predates the relinking rehearsal. The checker locates the two upper coronal and transverse silhouettes in the six-panel layout. It estimates their centers and scales from the outlines and calculates the expected sites from the bright regions in the synthetic MRI. It then matches the colored dots one-to-one and checks the opening crosshairs. It uses no exported point coordinates. The local maximum dot discrepancies were 0.053 pixels coronal and 0.545 pixels transverse. The 2-pixel cutoff is a display regression check chosen for this capture. The sphere marker and center grid node share one visible location.

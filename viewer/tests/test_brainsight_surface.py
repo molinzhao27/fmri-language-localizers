@@ -401,6 +401,15 @@ class SurfaceBridgeTests(unittest.TestCase):
             recovered = bs.slice_pixel_to_voxel(shape, ijk, axes, flip_x, box, u, v)
             self.assertEqual(recovered, ijk)
 
+            if key in ("axial", "coronal"):
+                self.assertEqual(vinfo["labels"][:2], ["R", "L"])
+                left, top, width, height = box
+                for fraction, sign in ((.25, 1), (.75, -1)):
+                    voxel = bs.slice_pixel_to_voxel(shape, ijk, axes, flip_x, box,
+                                                    left + fraction * width, top + height / 2)
+                    ras = nib.affines.apply_affine(np.asarray(sl["affine"]), voxel)
+                    self.assertGreater(sign * ras[0], 0)
+
             # Radiological direction checks
             right_vox = bs.slice_pixel_to_voxel(shape, ijk, axes, flip_x, box, u + 12, v)
             up_vox = bs.slice_pixel_to_voxel(shape, ijk, axes, flip_x, box, u, v - 12)

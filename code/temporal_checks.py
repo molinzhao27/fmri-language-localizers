@@ -12,6 +12,7 @@ from scipy.stats import norm, t
 from temporal_simulation import N_TEST, SCENARIOS
 
 
+# Load a saved volume or L/R surface map and check its grid/support against runs.npz.
 def read_map(folder, stem, archive, domain):
     if domain == "volume":
         img = nib.load(folder / f"{stem}.nii.gz")
@@ -29,6 +30,7 @@ def read_map(folder, stem, archive, domain):
     return np.concatenate(values)
 
 
+# Recompute z-maps from saved run estimates and verify diagnostic tables are complete.
 def verify(sub, tasks, fast=False):
     root = val.OUT / f"sub-{sub}" / "temporal"
     count = 0
@@ -100,6 +102,7 @@ def verify(sub, tasks, fast=False):
                     raise ValueError(f"Invalid {domain} run estimates")
                 for i, row in tab.iterrows():
                     name = row.contrast
+                    # Independently recompute combined Welch or run-t z-scores to check saved files.
                     for run_t in [False, True] if n > 1 else [False]:
                         if run_t:
                             stat = e[:, i].mean(0) / e[:, i].std(0, ddof=1) * np.sqrt(n)

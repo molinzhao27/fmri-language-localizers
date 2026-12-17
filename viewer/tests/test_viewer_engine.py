@@ -250,6 +250,27 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(self.inspect(2)["values"][2]["value"], -17.)
 
     @unittest.skipUnless(PIPELINE.is_file(), "the offline engine environment does not include the analysis stack")
+    def test_native_web_palettes_and_hatching(self):
+        script = """
+import json, numpy as np, surface_report as report
+print(json.dumps([report.WEAK_SIGNAL, report.HATCH_MM,
+                  *[np.round(table * 255).astype(int).tolist()
+                    for table in (report.lut(), report.myelin_lut())]]))
+"""
+        weak, period, cold, inferno = json.loads(subprocess.check_output(
+            [PIPELINE, "-c", script], env=dict(os.environ, PYTHONPATH=str(ROOT / "code"))))
+        self.assertEqual((weak, period), (.4, 4.))
+        self.assertEqual(self.load()["viewer"]["hatch_mm"], period)
+        self.assertTrue(self.inspect(3)["weak_signal"])   # 0.39
+        self.assertFalse(self.inspect(2)["weak_signal"])  # 0.40
+        swift = (ROOT / "viewer/app/Sources/fMRIViewer/Views/SurfacePalette.swift").read_text()
+        for name, table in (("coldHot", cold), ("inferno", inferno)):
+            body = swift.split(f"static let {name}: [UInt32] = [", 1)[1].split("]", 1)[0]
+            native = [int(value, 16) for value in re.findall(r"0x[0-9a-fA-F]+", body)]
+            self.assertEqual(len(native), 256)
+            self.assertEqual(native, [(r << 16) | (g << 8) | b for r, g, b in table])
+
+    @unittest.skipUnless(PIPELINE.is_file(), "requires the analysis stack")
     def test_pipeline_export_matches_the_offline_viewer(self):
         for h in "LR":
             (self.surface / f"sub-X_hemi-{h}_desc-boldSignal.shape.gii").unlink()
@@ -334,3 +355,41 @@ seeds = [(k, name) for k, name, *_ in resting_state.seeds_for('X')]
             subprocess.run(["rsync", "-a", *filters, str(source) + "/", str(out) + "/"], check=True)
             expected = {p.relative_to(source) for p in source.rglob("*") if p.is_file() and p.name != "runs.npz"}
             self.assertEqual({p.relative_to(out) for p in out.rglob("*") if p.is_file()}, expected)
+
+    @unittest.skipUnless(shutil.which("rsync"), "needs local rsync")
+    def test_subject_mirror_deletes_only_included_files(self):
+        # Local transport, real filters and deletion. No FreeSurfer or final MRIQC folder.
+        local = self.root / "review"
+        remote = self.root / "remote"
+        for tree, protected in (("firstlevel", "runs.npz"), ("rest", "private.npy"),
+                                ("surface", ".DS_Store"), ("validation", "private.nii.gz")):
+            src = remote / tree / "sub-X"
+            src.mkdir(parents=True)
+            (src / "new.tsv").touch()
+            dst = local / "derivatives" / tree / "sub-X"
+            dst.mkdir(parents=True)
+            (dst / "stale.tsv").touch()
+            (dst / protected).touch()
+            sibling = dst.parent / "sub-X2"
+            sibling.mkdir()
+            (sibling / "stale.tsv").touch()
+        ssh = self.root / "ssh"
+        ssh.write_text("""#!/bin/bash
+while [[ $1 == -o ]]; do shift 2; done
+[[ $1 == mock ]] || exit 1
+shift
+exec /bin/bash -c "$*"
+""")
+        ssh.chmod(0o700)
+        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", PC_HOST="mock",
+                   LOCAL_PROJECT=str(local), PC_DERIV=str(remote))
+        cmd = ["/bin/bash", ROOT / "code/sync_from_pc.sh", "X"]
+        for options in (["--dry-run"], []):
+            result = subprocess.run(cmd + options, env=env, text=True, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for tree in (local / "derivatives").iterdir():
+                self.assertTrue((tree / "sub-X2/stale.tsv").exists())
+                files = {f.name for f in (tree / "sub-X").iterdir()}
+                self.assertEqual(len(files), 2)
+                self.assertIn("stale.tsv" if options else "new.tsv", files)
+                self.assertNotIn("new.tsv" if options else "stale.tsv", files)

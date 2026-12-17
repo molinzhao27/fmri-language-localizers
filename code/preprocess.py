@@ -21,6 +21,7 @@ RAW = ROOT / "rawdata"
 DERIV = ROOT / "derivatives"
 
 
+# SHA-256 hash of a file (decompressing gzipped NIfTIs on the fly)
 def digest(path, compressed=False):
     sha = hashlib.sha256()
     with (gzip.open if compressed else open)(path, "rb") as f:
@@ -42,21 +43,25 @@ def metadata(image):
     return json.loads(image.with_suffix("").with_suffix(".json").read_text())
 
 
+# Group a subject's BOLD runs into separate fMRIPrep passes by protocol, session, and fieldmaps
 def plan(sub):
     subject = RAW / f"sub-{sub}"
     anat = sorted(subject.glob("**/anat/*_T1w.nii.gz"))
     if not anat:
         raise ValueError("No structural reference")
     warnings = []
+    # Reject stray uncompressed .nii files unless they match an existing .nii.gz byte for byte
     for p in subject.rglob("*.nii"):
         gz = p.with_suffix(".nii.gz")
         if not gz.exists() or digest(p) != digest(gz, True):
             raise ValueError(f"Uncompressed input is unique or conflicting: {p}")
         warnings.append(f"Verified duplicate, using compressed copy of {p.name}")
+    # Flag fieldmaps with impossible SliceTiming (>= TR) so build_view can strip that tag
     maps = {m: metadata(m) for m in subject.glob("**/fmap/*_epi.nii.gz")}
     for m, info in maps.items():
         if max(info.get("SliceTiming") or [0]) >= info.get("RepetitionTime", float("inf")):
-            warnings.append(f"{m.name}: implausible fieldmap SliceTiming, omitted from processing view")
+            warnings.append(f"{m.name}: implausible fieldmap SliceTiming, SliceTiming tag stripped in processing view")
+    # Match each BOLD run to its same-session reversed-PE fieldmaps and group runs into passes
     groups = defaultdict(list)
     for b in sorted(subject.glob("**/func/*_bold.nii.gz")):
         session, task = entity(b, "ses"), entity(b, "task")
@@ -104,6 +109,7 @@ def plan(sub):
     return dict(subject=sub, warnings=warnings, passes=passes)
 
 
+# Build a temporary BIDS view for one pass using hard links into rawdata
 def build_view(batch, folder):
     bids = folder / "bids"
     if bids.exists():
@@ -127,6 +133,7 @@ def build_view(batch, folder):
             continue
         dest = bids / src.relative_to(RAW)
         dest.parent.mkdir(exist_ok=True, parents=True)
+        # Strip impossible slice times in the temporary BIDS view without touching rawdata
         if src.parent.name == "fmap" and src.suffix == ".json":
             info = json.loads(src.read_text())
             if max(info.get("SliceTiming") or [0]) >= info.get("RepetitionTime", float("inf")):
@@ -140,6 +147,7 @@ def build_view(batch, folder):
     return bids
 
 
+# Atomically hard-link a file into place via a temporary name
 def link(src, dest):
     dest.parent.mkdir(exist_ok=True, parents=True)
     if dest.exists() and src.samefile(dest):
@@ -149,6 +157,7 @@ def link(src, dest):
     tmp.replace(dest)
 
 
+# Check that every expected preprocessed file exists and fMRIPrep applied the planned SDC method
 def verify(sub, recipe, fast=False):
     main = DERIV / "fmriprep" / f"sub-{sub}"
     expected = set()
@@ -206,6 +215,7 @@ def anatomy_view(primary, subject, folder):
     return base
 
 
+# Run each fMRIPrep pass in order, reusing pass 0's anatomy and FreeSurfer surfaces
 def run(args, recipe):
     sub = args.subject
     root = ROOT / "work" / "passes" / f"sub-{sub}"
@@ -256,6 +266,7 @@ def run(args, recipe):
             cmd += ["--fs-no-reconall"]
         if batch["correction"] == "SyN":
             cmd += ["--ignore", "fieldmaps"]
+        # Later passes reuse T1w preprocessing and FreeSurfer surfaces from pass 0
         if i:
             reference = anatomy_view(primary, sub, folder)
             cmd += ["--derivatives", f"fmriprep={reference}"]
@@ -270,6 +281,7 @@ def run(args, recipe):
             subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, check=True)
         if "fMRIPrep finished successfully" not in log.read_text(errors="replace"):
             raise RuntimeError(f"Missing finish marker in {log}")
+        # Hard-link outputs and figures from secondary passes back into derivatives/fmriprep
         if out != primary:
             src = out / f"sub-{sub}"
             for p in src.rglob("*"):

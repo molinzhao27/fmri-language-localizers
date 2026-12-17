@@ -1,6 +1,6 @@
-# fMRIViewer and Brainsight 2.3.12 export engine
+# fMRIViewer and Brainsight export engine
 
-Native macOS 3D/slice viewer (`fMRIViewer`) and Python backend (`engine/`) for inspecting single-subject native-space fMRI task maps, resting-state functional connectivity maps, and cortical surfaces, verifying anatomical landmarks, and building offline Brainsight 2.3.12 research drafts.
+Native macOS 3D/slice viewer (`fMRIViewer`) and Python backend (`engine/`) for inspecting single-subject native-space fMRI task maps, resting-state functional connectivity maps, and cortical surfaces, verifying anatomical landmarks, and exporting offline Brainsight bundles (targeting Brainsight 2.6b).
 
 ## Components
 
@@ -14,7 +14,7 @@ Native macOS 3D/slice viewer (`fMRIViewer`) and Python backend (`engine/`) for i
 
 - macOS 14 or newer with Xcode Command Line Tools (Swift 6).
 - Python 3.12+ (tested on 3.13; `uv` is used automatically if installed).
-- Optional for native `.bsproj` creation: Brainsight 2.3.12 template at `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v17.bsproj`. Without it, image-only bundles (`--images-only`) remain available.
+- **Brainsight 2.6b (target navigator):** Use `--images-only` export bundles (1 mm RAS+ T1w, overlays, binary ROI masks, `grid.tsv`, `plan.json`) to import directly into Brainsight 2.6b with header registration. The legacy native `.bsproj` writer (`engine/brainsight_v17.py`) still writes the older Core Data v17 schema (requiring `MNIICBM152-v17.bsproj`) and has not yet been migrated to or validated on Brainsight 2.6b.
 
 ## Setup, build, and test
 
@@ -35,7 +35,7 @@ study_dir="$(mktemp -d)"
 .venv/bin/python -B engine/brainsight_surface.py discover --root "$study_dir"
 ```
 
-To build a synthetic asymmetric geometry test bundle for Brainsight 2.3.12 verification:
+To build a synthetic asymmetric geometry test bundle for Brainsight 2.6b verification:
 
 ```bash
 .venv/bin/python engine/brainsight_phantom.py /tmp/brainsight-phantom --images-only
@@ -44,4 +44,4 @@ To build a synthetic asymmetric geometry test bundle for Brainsight 2.3.12 verif
 ## Privacy and safety
 
 - Keep all participant T1w scans (which include identifiable facial anatomy), surfaces, caches, and Brainsight drafts private on approved systems outside version control.
-- Brainsight `.bsproj` drafts are experimental offline research files without vendor certification. They generate no stimulation parameters or device commands. Independently verify orientation, landmarks, trajectories, and physical registration in Brainsight 2.3.12 before any navigation use.
+- Brainsight exports are experimental offline research files without vendor certification. They generate no stimulation parameters or device commands. Independently verify orientation, landmarks, trajectories, and physical registration in Brainsight 2.6b before any navigation use.

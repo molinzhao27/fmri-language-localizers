@@ -1,6 +1,6 @@
 # Brainsight research engine contract · version 1
 
-Use `engine/brainsight_surface.py` for every Swift request. All positions are absolute native NIfTI scanner RAS+ millimetres. Positive axes are right, anterior and superior. Keep the T1, surfaces, caches, slices, request files, draft and ZIP private. The T1 and skin include the face. These are research drafts. Optional trajectory poses require independent review of orientation, twist and accessibility in Brainsight 2.3.12. The engine produces no registration, stimulation parameters or device commands.
+Use `engine/brainsight_surface.py` for every Swift request. All positions are absolute native NIfTI scanner RAS+ millimetres. Positive axes are right, anterior and superior. Keep the T1, surfaces, caches, slices, request files, draft and ZIP private. The T1 and skin include the face. These are research drafts. Optional trajectory poses require independent review of orientation, twist and accessibility in Brainsight 2.6b. The engine produces no registration, stimulation parameters or device commands. (Note: the native `.bsproj` writer currently emits the legacy Core Data v17 format; use `images_only:true` for direct Brainsight 2.6b import until migrated to 2.6b's native project format.)
 
 ## Transport
 

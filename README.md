@@ -5,9 +5,9 @@ Single-subject preprocessing, first-level task and resting-state analysis, quali
 ## Repository layout
 
 - `code/`: BIDS-to-report fMRI pipeline (MRIQC, fMRIPrep, task GLMs, block GLS temporal uncertainty, resting-state connectivity, validation checks, static figures, and offline HTML/3D reports).
-- `viewer/`: Native macOS 3D/slice viewer (`fMRIViewer`, Swift 6 / macOS 14+) and Python engine for Brainsight 2.3.12 research drafts (`viewer/engine/`, `viewer/app/`). See [viewer/README.md](viewer/README.md).
+- `viewer/`: Native macOS 3D/slice viewer (`fMRIViewer`, Swift 6 / macOS 14+) and Python backend for Brainsight export (`viewer/engine/`, `viewer/app/`). See [viewer/README.md](viewer/README.md).
 - `docs/`: Pipeline methods overview ([docs/methods_note.md](docs/methods_note.md)), temporal uncertainty model ([docs/temporal_model.md](docs/temporal_model.md)), resting-state acquisition checklist and seed definitions ([docs/hcp_rest.md](docs/hcp_rest.md)), and the HTML report reading guide ([docs/report_guide.html](docs/report_guide.html)).
-- `viewer/docs/`: Brainsight 2.3.12 workflow and safety notes ([viewer/docs/brainsight.md](viewer/docs/brainsight.md)) and engine IPC/CLI contract ([viewer/docs/engine_contract.md](viewer/docs/engine_contract.md)).
+- `viewer/docs/`: Brainsight workflow and safety notes ([viewer/docs/brainsight.md](viewer/docs/brainsight.md)) and engine IPC/CLI contract ([viewer/docs/engine_contract.md](viewer/docs/engine_contract.md)).
 
 **Scope and data:** The pipeline starts from BIDS `rawdata/`. DICOM-to-BIDS conversion and task presentation scripts live outside this repository. No participant imaging data, behavioral logs, or pilot results are stored in this repository.
 
@@ -23,7 +23,94 @@ Single-subject preprocessing, first-level task and resting-state analysis, quali
 
 **Native viewer & Brainsight export (`viewer/`):**
 - **OS & toolchain:** macOS 14+ with Xcode Command Line Tools (Swift 6) and Python 3.12+ (`viewer/scripts/setup_venv.sh` installs pinned NumPy, SciPy, Nibabel, and Pillow in `viewer/.venv`).
-- **Brainsight 2.3.12 (optional):** Local template at `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v17.bsproj` is only required for native `.bsproj` export; `fMRIViewer` and `--images-only` NIfTI/QC bundles work without Brainsight installed.
+- **Brainsight 2.6b (target navigator):** `fMRIViewer` and `--images-only` export bundles (1 mm RAS+ T1w, functional overlays, binary ROI masks, `grid.tsv`, `plan.json`) work without Brainsight installed and can be loaded directly in Brainsight 2.6b. The legacy native `.bsproj` writer (`viewer/engine/brainsight_v17.py`) still targets the older Core Data v17 schema and requires migration/validation for 2.6b before using native `.bsproj` output.
+
+## How to use the pipeline
+
+### 1. Organize the input dataset
+
+Put each participant's BIDS data under a dataset root (`PROJECT`):
+
+```text
+$PROJECT/
+├── rawdata/
+│   ├── dataset_description.json
+│   ├── participants.tsv              # optional default response hand
+│   └── sub-SUB01/
+│       ├── sub-SUB01_sessions.tsv    # optional per-session response hand
+│       └── ses-01/                   # or flat anat/func/fmap without sessions
+│           ├── anat/  (*_T1w.nii.gz, optional *_T2w.nii.gz)
+│           ├── fmap/  (optional opposite-polarity *_epi.nii.gz + JSON)
+│           └── func/  (*_bold.nii.gz, *_bold.json, *_events.tsv, *_events.json)
+└── atlases/HCP-MMP1/                 # optional: lh.HCP-MMP1.annot, rh.HCP-MMP1.annot
+```
+
+The pipeline creates `derivatives/`, `work/`, and `logs/` beside `rawdata/` and never modifies `rawdata/`.
+
+### 2. One-time machine setup (Linux + Apptainer)
+
+```bash
+# Install Apptainer (Ubuntu) and pull fMRIPrep 25.2.8 + MRIQC 24.0.2 containers
+code/install_apptainer.sh
+SOFTWARE=/path/to/software code/pull_containers.sh
+
+# Save your FreeSurfer license (or export FS_LICENSE=/path/to/license.txt)
+mkdir -p ~/.freesurfer
+cp /path/to/license.txt ~/.freesurfer/license.txt
+```
+
+Set `PROJECT` (dataset root) and `SOFTWARE` (containers/caches) in your shell environment, or edit the defaults in `code/config.sh`.
+
+### 3. Run one participant end-to-end
+
+```bash
+export PROJECT=/path/to/dataset
+export SOFTWARE=/path/to/software
+
+# Preview the multi-pass fMRIPrep plan and check fieldmap links first
+python3 code/preprocess.py plan SUB01
+
+# Run all 7 steps in the background (~4 h full run with FreeSurfer; ~1 h with --fast)
+code/process_subject.sh SUB01
+
+# Watch progress (or pass --foreground to stay attached to the terminal)
+tail -f "$PROJECT/logs/sub-SUB01_pipeline.log"
+```
+
+When finished, the log ends with `DONE` (or `INCOMPLETE_QC` if MRIQC was skipped/unavailable).
+
+### 4. Inspect and share the outputs
+
+- **Per-subject HTML report:** open `$PROJECT/derivatives/reports/sub-SUB01.html` in a browser (includes MRIQC metrics, sanity checks, activation/overlap tables, surface panels, myelin map, resting-state maps, and a link to `guide.html`).
+- **Offline 3D web viewer:** open `$PROJECT/derivatives/reports/viewer.html` (switch participants, threshold maps, compare any two task conditions, click vertices for z/r readouts, measure straight-line distances).
+- **Shareable report ZIP (no raw/imaging volumes):**
+  ```bash
+  PROJECT=/path/to/dataset python3 code/package_reports.py reports.zip
+  ```
+  Unzip and open `index.html` in Chrome, Firefox, or Safari.
+
+### 5. Re-run analysis only or run individual steps
+
+To re-fit task GLMs, GLS temporal models, resting-state FC, validation, and reports without re-running MRIQC or fMRIPrep/FreeSurfer:
+
+```bash
+PROJECT=/path/to/dataset code/process_subject.sh --foreground --reuse-preproc --reuse-qc SUB01
+```
+
+Individual steps can also be run on their own (e.g. `code/run_mriqc.sh SUB01`, `code/run_fmriprep.sh SUB01`, `code/run_firstlevel.sh SUB01`, `code/run_surface_glm.sh SUB01`, `code/run_resting_state.sh SUB01`, `code/run_validate.sh SUB01`, `code/run_surface_report.sh SUB01`, `python3 code/make_report.py SUB01`).
+
+### 6. Review on macOS and export targets for Brainsight 2.6b
+
+1. Mirror review/viewer derivatives to your Mac (optional if working locally):
+   ```bash
+   PC_HOST=processing-host PC_DERIV=/path/to/derivatives code/sync_from_pc.sh SUB01
+   ```
+2. Set up and build `fMRIViewer.app` (one-time, from repo root on macOS):
+   ```bash
+   viewer/scripts/setup_venv.sh
+   viewer/scripts/build_app.sh          # builds viewer/dist/fMRIViewer.app (--install for /Applications)
+   ```
+3. Launch `fMRIViewer.app`, open `derivatives/`, pick a participant, inspect task/rest/myelin overlays on the 3D cortex and 3-plane slices, and switch to TMS mode to verify anatomical landmarks, preview flat/curved grids or trajectories, and export an `--images-only` bundle (1 mm RAS+ T1w, overlays, binary ROI masks, `grid.tsv`, `plan.json`) for import into Brainsight 2.6b.
 
 ## Pipeline steps
 
@@ -45,24 +132,7 @@ Additional utilities:
 - `code/extras/`: standalone visualization scripts outside the main pipeline.
 - `code/vendor/`: Three.js r147 (MIT license), embedded in the offline 3D viewer.
 
-## Pipeline setup and usage
-
-### Linux with Apptainer
-
-- Install Apptainer (`code/install_apptainer.sh` for Ubuntu) and pull the containers (`code/pull_containers.sh`: `nipreps/fmriprep:25.2.8` and `nipreps/mriqc:24.0.2`).
-- Place a valid FreeSurfer license at `~/.freesurfer/license.txt` (or set `FS_LICENSE`).
-- Configure `PROJECT`, `SOFTWARE`, `TOTAL_THREADS`, and `TOTAL_MEM_MB` in `code/config.sh` or the environment. `PROJECT` is the dataset root containing `rawdata/`; `derivatives/`, `work/`, and `logs/` are created beside it. `SOFTWARE` holds container images and caches.
-- Analysis scripts under `code/` execute inside the fMRIPrep container's Python environment via `image_python` (which ships Nilearn, Nibabel, SciPy, and NumPy); there is no separate `requirements.txt` for `code/`.
-
-```bash
-code/process_subject.sh SUB01                      # full run (~4 h with FreeSurfer)
-code/process_subject.sh --fast SUB01               # skip FreeSurfer surfaces and rest (~1 h)
-PROJECT=/path/to/dataset code/process_subject.sh SUB02
-```
-
-Progress writes to `logs/sub-<label>_pipeline.log` and the final page to `derivatives/reports/sub-<label>.html`.
-
-### Inside Docker containers (without Apptainer)
+## Running inside Docker (without Apptainer)
 
 When `apptainer` is not on `PATH`, the scripts assume they are already running inside the `nipreps/fmriprep` container (or `nipreps/mriqc` for `run_mriqc.sh`) and invoke `fmriprep`, `mriqc`, and `python` directly:
 
@@ -79,15 +149,11 @@ docker exec -e PROJECT=/workspace/fMRI \
   fmri python3 /workspace/fMRI/code/make_report.py SUB01
 ```
 
-`--foreground` keeps the run attached to the terminal for job schedulers.
-
-### Reanalysis and unit tests
+## Running tests
 
 ```bash
 source code/config.sh
-python3 code/preprocess.py plan SUB01
 image_python -m unittest discover -s code/tests -v
-code/process_subject.sh --foreground --reuse-preproc --reuse-qc SUB01
 ```
 
 ## Safeguards and modeling notes
@@ -110,9 +176,9 @@ PC_HOST=processing-host PC_DERIV=/path/to/derivatives code/sync_from_pc.sh SUB01
 
 Omit subject labels to sync all subjects present under `PC_DERIV`. Set `PC_USER` if the SSH username differs from the local user, and `LOCAL_PROJECT` to target a different local directory.
 
-## Native macOS viewer and Brainsight 2.3.12 export
+## Native macOS viewer and Brainsight 2.6b export
 
-`viewer/` contains the native macOS SwiftUI/SceneKit 3D and slice viewer (`fMRIViewer`) and the Python backend (`viewer/engine/`) that builds offline Brainsight 2.3.12 research drafts (native `.bsproj` drafts when the local v17 template is installed, or `--images-only` NIfTI/QC bundles). See [viewer/README.md](viewer/README.md), [viewer/docs/brainsight.md](viewer/docs/brainsight.md), and [viewer/docs/engine_contract.md](viewer/docs/engine_contract.md).
+`viewer/` contains the native macOS SwiftUI/SceneKit 3D and slice viewer (`fMRIViewer`) and the Python backend (`viewer/engine/`) that exports offline Brainsight bundles (`--images-only` NIfTI/ROI/`grid.tsv`/`plan.json` bundles for Brainsight 2.6b, plus a legacy v17 `.bsproj` writer pending migration to 2.6b). See [viewer/README.md](viewer/README.md), [viewer/docs/brainsight.md](viewer/docs/brainsight.md), and [viewer/docs/engine_contract.md](viewer/docs/engine_contract.md).
 
 From the repository root on macOS (macOS 14+, Swift 6, Python 3.12+):
 
@@ -120,6 +186,7 @@ From the repository root on macOS (macOS 14+, Swift 6, Python 3.12+):
 viewer/scripts/setup_venv.sh
 viewer/scripts/build_app.sh            # builds viewer/dist/fMRIViewer.app (pass --install for /Applications)
 (cd viewer && PYTHONPATH=engine .venv/bin/python -m unittest discover -s tests -v)
+viewer/app/Checks/run.sh
 ```
 
-Keep all participant T1w scans, surfaces, caches, and Brainsight drafts private on approved systems outside version control. Brainsight drafts are experimental offline research files; independently verify orientation, landmarks, and registration in Brainsight 2.3.12 before any navigation use.
+Keep all participant T1w scans, surfaces, caches, and Brainsight exports private on approved systems outside version control. Brainsight exports are experimental offline research files; independently verify orientation, landmarks, trajectories, and physical registration in Brainsight 2.6b before any navigation use.

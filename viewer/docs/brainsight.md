@@ -6,12 +6,25 @@ Use the analysis Mac to prepare a private export folder and matching ZIP. Native
 
 ## Choose the export
 
-In `fMRIViewer`, select the participant and anatomical session, review the slices and cortex, then switch to TMS mode. Review every target, grid and trajectory. Verify all four image landmarks or clear them for later placement. Choose **Export Project…**, a destination and the export format.
+In `fMRIViewer`, select the participant and anatomical session, review the slices and cortex, then switch to TMS mode. Review every target, grid and trajectory. Verify all four image landmarks or clear them for later placement. Then choose **Export Project…**. The viewer checks the whole plan first. If a target, grid or landmark still needs attention, it reports the problem and goes no further. Otherwise the **Export Project** sheet opens. It shows the export format, a summary of the plan (the number of targets, the landmark status and any control targets) and the functional maps to include. Choose **Choose Folder & Export…** to pick the destination folder and start the export, or **Cancel** to return to the plan.
 
-- **Brainsight 2.6b draft and images** includes `DRAFT.bsproj`, embedded 3D reconstructions when available and `Relink.command`. Native creation requires macOS, Swift on `PATH` and `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v21.bsproj`. Review the reported reconstruction names and all export warnings.
-- **Images only** (`--images-only` on the CLI) works without Brainsight. It also remains available on a Mac capable of writing a native project. To import, create a project in Brainsight 2.6b, load the exported T1w as anatomical and add the matching maps and binary masks using header registration. Check positions against the QC sheets, `grid.tsv` and `plan.json`. This option includes no project or embedded surfaces.
+- **Brainsight 2.6b draft and images** includes `DRAFT.bsproj`, embedded 3D reconstructions when available and `Relink.command`. Native creation requires macOS, Swift on `PATH` and `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v21.bsproj`. The sheet selects this format by default when the Mac can write a native project. Review the reported reconstruction names and all export warnings.
+- **Images only** (`--images-only` on the CLI) works without Brainsight. It also remains available on a Mac capable of writing a native project. When the Mac cannot write a native project, the sheet offers only this format and says why, for example `No Brainsight 2.6b template` or `Swift unavailable`. To import, create a project in Brainsight 2.6b, load the exported T1w as anatomical and add the matching maps and binary masks using header registration. Check positions against the QC sheets, `grid.tsv` and `plan.json`. This option includes no project or embedded surfaces.
 
 Both participant bundles include the 1 mm scanner RAS+ T1w, functional and atlas NIfTI overlays, binary ROI masks, `atlas.tsv`, `grid.tsv`, `plan.json`, QC images, `READ-ME.txt` and `SHA256SUMS`. Keep them together. The ZIP is unencrypted. The T1 and Skin contain identifiable facial anatomy and bookmarks can contain local paths. Keep all copies on approved systems outside version control.
+
+### Choose the functional maps
+
+Every export includes the map that each target was placed on, with its thresholded overlay and ROI mask. In the **Functional overlays** part of the sheet you can add more task and resting-state maps of the same participant. They can then be compared in Brainsight without a second export.
+
+- The checklist shows every map of the loaded participant, grouped by task, with the resting-state seeds last. A map that a target already uses is checked, cannot be unchecked and carries a **Target** badge, so you can see what is included automatically. A task contrast that has surface data but no native volume is greyed out and marked **No volume**, because only a volume can become a Brainsight overlay.
+- **Target maps only** removes every extra map. **All task** adds every task map. **All rest** adds every resting-state map and appears only when the participant has resting-state seeds.
+- **Export all available overlays** includes every map that can be exported. While it is on, every row is shown checked and locked. The checkbox stays on for later exports and other participants until you turn it off or quit the app. The individual map choices are different: they are cleared whenever another participant or session loads, so a map chosen for one participant is never requested for another.
+- The line under the checklist counts the maps, for example `4 functional maps selected (1 target + 3 extra)` or `All 34 functional maps will be exported`. When the export includes extra maps, the sheet also estimates their size. Each map is written as an uncompressed 32-bit floating-point NIfTI on the 1 mm working grid. That is 4 bytes for every voxel of the exported T1w plus a 352-byte header, or about 43.5 MB for a 192 × 244 × 232 grid. The ZIP copy is compressed with deflate.
+
+Each extra map is exported at the default display cutoff, z ≥ 3.1 for task maps and r ≥ 0.3 for resting-state maps, and its display range runs from that cutoff to the map’s maximum. The file name is the participant prefix, then `extra_` and a two-digit number in export order, then the map key, for example `sub-DEMO_extra_01_almsemanticvisual_language_gt_control.nii`. If no voxel of a map reaches the cutoff, the map is saved as a review file without a live overlay, and an export warning names it. With **Export all available overlays** on, a resting-state seed that cannot be loaded is skipped and named in an export warning. A map that you checked yourself, and any task map, stops the export with an error if it cannot be loaded. The result sheet reports how many live functional overlays were written, for example `5 functional maps · 9 overlays in total with the atlas and ROI masks`. The total also counts the atlas and the ROI masks. The number on the options sheet counts maps and the result counts live overlays, so the two can differ: a map saved as a review file and a skipped resting-state seed are not counted, and a map that targets use at two different cutoffs gets one overlay for each cutoff.
+
+For a batch export, add `--overlay KEY` once for each extra map, or `--all-overlays`, to the planner command described in [Tk and batch planning](#tk-and-batch-planning). For an export through the engine, set `extra_overlays` or `include_all_overlays` in the request, as described in the [engine contract](engine_contract.md#export).
 
 ## Review the 3D surfaces and functional overlays
 
@@ -27,9 +40,11 @@ In Core Data each mesh is a persistent `Isosurface` with `ZTYPE=2` and a nil sou
 
 The anatomical T1w has `transparentBelowMin=1` and `transparentAboveMax=1` in its `DataSetProperty`. With both flags set, a blended FreeSurfer surface shows its uniform cortex colour (`CORTEX_COLOUR` in the writer) underneath the functional overlays. The anatomical display window spans the full T1w intensity range from its minimum to its maximum, so no voxel falls outside the window and the 2D MPR slices look the same as Brainsight’s default display. Paint ROIs start hidden in **Targets** and **Session Perform**, and you can turn each one on when you need it.
 
+**Extra functional maps.** The draft turns on only the first functional map, which is normally the map of the first target. Every [extra map](#choose-the-functional-maps) starts unchecked in **Inspector → Overlays**. Each map is its own volume overlay, linked to every 2D MPR view and to the 3D views of both FreeSurfer surfaces. Turning a map on therefore updates the 2D MRI slices and, with **Blend in overlays** on, the colours of the single **FreeSurfer Midthickness** and **FreeSurfer Pial** reconstructions at the same time. The draft never adds a mesh for a map, so an export with many maps still has exactly the three reconstructions in the table above. Turn on one map at a time when you compare them, because maps that are on together are drawn over each other in the same colour scale and are hard to tell apart. If no target map has a live overlay, because none reached its cutoff, the first extra map starts on instead, and the export warns about it.
+
 1. In **Targets**, choose **FreeSurfer Midthickness** in a 3D view. To control visibility, use the view selector’s **Customize… → Reconstructions** list. Hide Skin and Pial while assessing Midthickness.
 2. Check **Blend in overlays** for that surface. In **Inspector → Overlays**, enable one functional volume and check its threshold, colour scale and opacity. The draft enables the first functional map by default. A separate reconstruction window may start with overlays hidden. The paint ROIs start hidden. Turn on one ROI when you want to compare it with the map, and keep the atlas and the other ROIs hidden while you judge the functional signal.
-3. Toggle the map off and on. Switch between the task z and projected resting-state r maps when both are available. Compare the changing surface colours with the same locations in the slices. Repeat the task z check on **FreeSurfer Pial**. Judge projected resting-state r maps on Midthickness, because they can drop to zero at the target vertices on Pial (explained below). Select **Skin** separately and verify that it stays unblended.
+3. Toggle the map off and on. Switch between the task z and projected resting-state r maps when both are available, and turn on each extra map in turn. Compare the changing surface colours with the same locations in the slices. Repeat the task z check on **FreeSurfer Pial**. Judge projected resting-state r maps on Midthickness, because they can drop to zero at the target vertices on Pial (explained below). Select **Skin** separately and verify that it stays unblended.
 4. Repeat the checks in **Session Perform** during an offline rehearsal. The navigator creates session views when a session is opened. Check the available reconstructions, target locations and overlay controls there, then save a working copy, close it and repeat after reopening.
 
 For the corresponding controls, see the Brainsight 2.6b user manual in the app’s Help menu, figures 9-9 and 9-10 and chapters 13, 15 and 16.
@@ -38,7 +53,7 @@ For the corresponding controls, see the Brainsight 2.6b user manual in the app�
 
 ## Offline checks on the analysis Mac
 
-First create two complementary synthetic studies. The **geometry phantom** tests image axes, markers and grid indexing. The **surface demo** supplies bilateral cortical geometry, Skin and task and rest maps. Use a new private destination. Run these commands from `viewer/` with the vendor template installed.
+First create two complementary synthetic studies. The **geometry phantom** tests image axes, markers and grid indexing. The **surface demo** supplies bilateral cortical geometry, Skin and task and rest maps. Its export below adds the demo’s second task map as an extra overlay, which starts unchecked in Brainsight. Use a new private destination. Run these commands from `viewer/` with the vendor template installed.
 
 ```bash
 ./scripts/setup_venv.sh
@@ -48,7 +63,7 @@ python=.venv/bin/python
 "$python" engine/brainsight_surface.py demo --out "$work/demo"
 "$python" engine/brainsight_surface.py export \
   --root "$work/demo/derivatives" --subject DEMO --anat-session ses-01 \
-  --request '{"targets":[{"name":"Task","key":"production/sprod_gt_evsem","region":"L-precentral","size":1},{"name":"FC","key":"rest/55b_L","region":"L-precentral","size":1}]}' \
+  --request '{"targets":[{"name":"Task","key":"production/sprod_gt_evsem","region":"L-precentral","size":1},{"name":"FC","key":"rest/55b_L","region":"L-precentral","size":1}],"extra_overlays":["almsemanticvisual/language_gt_control"]}' \
   --out "$work/surface-test"
 
 for folder in "$work/geometry-test" "$work/surface-test"; do
@@ -114,6 +129,8 @@ engine/Brainsight.command SUB01 --derivatives ../derivatives \
 - Select **Anatomy only**, identify each landmark on the skin in three planes and click **Record**. Use **Show** to review a point. Place all four or leave them for the navigator. **Build research draft** writes under `derivatives/brainsight/sub-<ID>/<timestamp>/` by default. It does not open the navigator.
 
 The batch example selects a largest-component peak for each requested parcel. Add `--images-only` to omit the native draft or `--reuse-landmarks path/to/plan.json` to reuse a reviewed set. Supply `--anat-session ses-01` only if it is the correct reference.
+
+To export more functional maps than the targets use, add `--overlay KEY` once for each extra map, for example `--overlay almsemanticvisual/language_gt_control --overlay rest/55b_L`. Add `--all-overlays` instead to include every task map that has a native volume and every resting-state seed. Both options need `--region`, and an unknown key stops the export with an error. The extra maps start unchecked in the draft, as described in [Extra functional maps](#review-the-3d-surfaces-and-functional-overlays). `--list` prints the map keys that can become overlays, followed by the parcel names.
 
 ## Landmarks and interpretation
 

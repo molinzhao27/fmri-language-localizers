@@ -129,10 +129,33 @@ class WorkerTests(unittest.TestCase):
             self.assertIs(reply["has_v21_template"], template)
             self.assertIs(reply["can_build_native"], template and sys.platform == "darwin" and bool(shutil.which("swift")))
 
+    def test_worker_rejects_bad_overlay_options_before_retrying_same_output(self):
+        folder = self.tmp / "overlay-retry"
+        request = {"targets": [{"key": plan.DEFAULT_MAP, "region": "L-precentral", "size": 1}]}
+        args = dict(self.args, out=str(folder), images_only=True)
+        for options, reason in (
+            ({"include_all_overlays": "false"}, "include_all_overlays must be boolean"),
+            ({"include_all_overlays": 1}, "include_all_overlays must be boolean"),
+            ({"extra_overlays": None}, "extra_overlays must be a list"),
+            ({"extra_overlays": ["rest/missing"], "include_all_overlays": True}, "rest/missing"),
+            ({"extra_overlays": ["missing/map"]}, "missing/map"),
+            ({"extra_overlays": [{"key": FC, "threshold": 1.01}]}, "Rest FC threshold"),
+        ):
+            with self.subTest(options=options):
+                error = self.worker.run("export", dict(args, request={**request, **options}), error=True)
+                self.assertIn(reason, error)
+                self.assertFalse(folder.exists())
+                self.assertFalse(folder.with_suffix(".zip").exists())
+        request["extra_overlays"] = [plan.DEFAULT_MAP, FC, FC]
+        report = self.worker.run("export", dict(args, request=request))
+        self.assertEqual(report["summary"]["functional_overlays"], 2)
+        raw = json.loads((folder / "plan.json").read_text())
+        self.assertEqual([m["key"] for m in raw["maps"]], [plan.DEFAULT_MAP, FC])
+
     @unittest.skipUnless(sys.platform == "darwin" and v21.TEMPLATE.is_file() and shutil.which("swift"),
                          "requires the Mac v21 template and Swift")
     def test_native_worker_export_matches_gifti_skin_and_functional_overlays(self):
-        request = {"t1_sha256": self.load["t1_sha256"], "targets": [
+        request = {"t1_sha256": self.load["t1_sha256"], "include_all_overlays": True, "targets": [
             {"name": "Task", "key": plan.DEFAULT_MAP, "region": "L-precentral", "size": 3, "spacing": 6.,
              "curved": True, "trajectory": True, "angle": 35.},
             {"name": "FC", "key": FC, "region": "L-precentral", "size": 1},
@@ -147,7 +170,22 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([m["kind"] for m in raw["reconstructions"]], ["cortex_midthickness", "cortex_pial", "skin"])
         self.assertEqual(report["warnings"], raw["warnings"])
         self.assertTrue(any("seed mask" in warning for warning in report["warnings"]))
-        self.assertEqual([o["kind"] for o in raw["overlays"]], ["atlas", "z", "roi", "r", "roi"])
+        self.assertEqual([o["kind"] for o in raw["overlays"]], ["atlas", "z", "roi", "r", "roi", "z"])
+        self.assertEqual([m["key"] for m in raw["maps"]],
+                         [plan.DEFAULT_MAP, FC, "almsemanticvisual/language_gt_control"])
+        self.assertEqual([m.get("extra", False) for m in raw["maps"]], [False, False, True])
+        self.assertEqual((report["summary"]["functional_overlays"], report["summary"]["overlays"]), (3, 6))
+        self.assertEqual(v21.validate(folder)["overlays"], 4)  # three functional maps plus aparc
+        instructions = (folder / "READ-ME.txt").read_text()
+        for phrase in ("Extra overlays start unchecked", "Overlays Inspector", "2D MRI slices",
+                       "FreeSurfer Midthickness", "FreeSurfer Pial"):
+            self.assertIn(phrase, instructions)
+        app = Path("/Applications/Brainsight.app")
+        if (app / "Contents/Resources/BSProjectDocument.momd/BSProjectDocument21.mom").is_file():
+            check = subprocess.run(["swift", ROOT / "tests/check_brainsight_model.swift", app, folder],
+                                   capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            self.assertIn("v21 schema, 74 entity hashes and all entity counts match", check.stdout)
         self.assertEqual({p.suffix for p in folder.iterdir()} & {".gii", ".bin", ".vtk", ".stl"}, set())
         images = self.worker.run("export", dict(self.args, request=request, out=str(self.tmp / "same images"),
                                                 images_only=True))
@@ -194,7 +232,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual((row["ZNAME"], row["ZLASTKNOWNDISPLAYNAME"]), (overlay["name"], overlay["file"]))
                 self.assertEqual((row["Z_ENT"], row["ZREGISTRATIONTYPE"]), (28, 1))
                 self.assertEqual((row["low"], row["high"]), (overlay["min"], overlay["max"]))
-                self.assertEqual(row["ZVISIBILITY"], int(overlay["kind"] == "z"))
+                self.assertEqual(row["ZVISIBILITY"], int(overlay["name"] == raw["overlays"][1]["name"]))
                 lut = plistlib.loads(row["ZLOOKUPTABLE"])["$objects"]
                 expected = "atlas" if overlay["kind"] == "atlas" else "hot"
                 self.assertEqual(lut[lut[1]["com.rogue-research.uuid"].data], f"com.rogue-research.{expected}Lut")
@@ -203,8 +241,8 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM ZSCENE").fetchone()[0], 38)
         transfer = audit.check_transfer(folder)
         self.assertEqual((transfer["tables_checked"], transfer["resolved_files"], transfer["reconstructions"]),
-                         (64, 4, 3))
-        self.assertEqual((transfer["overlays"], transfer["rois"], transfer["grid_nodes"]), (3, 2, 9))
+                         (64, 5, 3))
+        self.assertEqual((transfer["overlays"], transfer["rois"], transfer["grid_nodes"]), (4, 2, 9))
         self.assertEqual(transfer["archive_sha256"], plan.sha(Path(report["zip"])))
         self.assertFalse((folder / "LOCAL-DRAFT.bsproj").exists())
 

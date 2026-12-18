@@ -267,6 +267,46 @@ class BrainsightDraft(unittest.TestCase):
                 expected = self.project.grids[0].ras + offset @ self.project.grids[0].axes
                 np.testing.assert_allclose(actual[:3, 3], expected, atol=1e-8)
 
+    def test_one_five_and_many_functional_layers_link_every_ordinary_scene(self):
+        meshes = self.add_meshes()
+        previous = 1
+        for count in (1, 5, 37):
+            with self.subTest(functional_overlays=count):
+                for i in range(previous, count):
+                    name = f"extra_{i:02d}_map"
+                    kind, lo, hi = ("r", .3, .75) if i % 2 else ("z", 3.1, 6.)
+                    self.plan["overlays"].append({"name": name, "file": name + ".nii", "kind": kind,
+                                                  "min": lo, "max": hi})
+                    self.image(name + ".nii", np.where(self.mask, hi, -.25).astype(np.float32))
+                previous = count
+                plan = bs._load_plan(self.folder)
+                path = self.folder / f"draft-{count}.bsproj"
+                bookmarks = write_fixture(path, plan, meshes)
+                self.assertEqual(check_fixture(path, plan, bookmarks)["overlays"], count + 1)
+                with closing(bs._open_readonly(path)) as db:
+                    scenes = list(db.execute("SELECT * FROM ZSCENE WHERE ZHASALLUSEROVERLAYS=1"))
+                    self.assertEqual(len(scenes), 30)
+                    self.assertEqual(sum(s["ZINTERFACEGROUP"] == "scene.interfacegroup.2DMPR" for s in scenes), 9)
+                    for mesh in ("FreeSurfer Midthickness", "FreeSurfer Pial"):
+                        self.assertEqual(sum(s["ZNAME"] == mesh and s["ZDIMENSION"] == 3 for s in scenes), 3)
+                    links = {}
+                    for pk, scene in db.execute("SELECT * FROM Z_22SCENESWEAK"):
+                        links.setdefault(pk, set()).add(scene)
+                    rows = list(db.execute(
+                        "SELECT d.Z_PK, d.ZNAME, d.ZLAYER, p.ZVISIBILITY, p.ZOPACITY, p.ZLOOKUPTABLE, "
+                        "p.ZTRANSPARENTBELOWMIN, p.ZTRANSPARENTABOVEMAX FROM ZDATASET d "
+                        "JOIN ZACTORPROPERTY p ON p.Z_PK=d.ZDEFAULTPROPERTY "
+                        "WHERE d.ZTYPE=1 AND d.ZNAME!='Atlas' ORDER BY d.ZLAYER"))
+                    self.assertEqual(len(rows), count)
+                    self.assertEqual([r["ZVISIBILITY"] for r in rows], [1] + [0] * (count - 1))
+                    self.assertEqual([(r["ZLAYER"], r["ZNAME"]) for r in rows],
+                                     [(i, o.name) for i, o in enumerate(plan.overlays, 1) if o.kind in ("z", "r")])
+                    for row in rows:
+                        self.assertEqual(links[row["Z_PK"]], {s["Z_PK"] for s in scenes})
+                        self.assertEqual((row["ZOPACITY"], row["ZTRANSPARENTBELOWMIN"],
+                                          row["ZTRANSPARENTABOVEMAX"]), (.65, 1, 0))
+                        self.assertEqual(row["ZLOOKUPTABLE"], bs._builtin_lut("hot"))
+
     def test_validate_requires_complete_images_and_real_mesh_provenance(self):
         self.write_store(self.add_meshes())
         for change, reason in (
@@ -594,6 +634,25 @@ class BrainsightDraft(unittest.TestCase):
             db.execute("UPDATE Z_METADATA SET Z_PLIST=?", (plistlib.dumps(metadata, fmt=plistlib.FMT_BINARY),))
         with self.assertRaisesRegex(ValueError, "model checksum or entity hashes"):
             bs.validate(self.folder)
+
+    def test_largest_mesh_component_drops_internal_skin_pockets(self):
+        import brainsight_cortex as bc
+
+        skin = self.add_meshes()[-1]
+        outer_v, outer_f, outer_n = skin.verts, skin.faces, skin.normals
+        # Reversed small internal tetrahedron (negative signed volume, like a Surface Nets air pocket).
+        pocket_v = np.array([[0., 0., 0.], [2., 0., 0.], [0., 2., 0.], [0., 0., 2.]], dtype=np.float64)
+        pocket_f = np.array([[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]], dtype=np.int64)
+        pocket_n = np.tile(np.array([[0., 0., -1.]], dtype=np.float64), (4, 1))
+        verts = np.vstack([outer_v, pocket_v])
+        faces = np.vstack([outer_f, pocket_f + len(outer_v)])
+        normals = np.vstack([outer_n, pocket_n])
+        kept_v, kept_f, kept_n = bc._largest_mesh_component(verts, faces, normals)
+        self.assertEqual(len(kept_v), len(outer_v))
+        self.assertEqual(len(kept_f), len(outer_f))
+        self.assertTrue(np.allclose(kept_v, outer_v))
+        self.assertTrue(np.allclose(kept_n, outer_n))
+        bs._mesh_buffers(bs.Mesh("Skin", "skin", kept_v, kept_f, kept_n), np.eye(4))
 
 
 if __name__ == "__main__":

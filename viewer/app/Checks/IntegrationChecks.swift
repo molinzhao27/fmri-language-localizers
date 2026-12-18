@@ -322,7 +322,20 @@ func checkIntegration(_ root: URL) async throws {
                    bent.gridPoints.contains { abs(simd_dot($0.ras.vector - base.ras.vector, axes[2].vector)) > 0.1 } &&
                    bent.gridPoints.contains { $0.axes?[2] != bent.axes[2] }, "Curved 5×5 shape and diverging normals")
     }
+    // The demo has one functional map that no target uses. Target, unknown and
+    // leftover keys in the selection must reduce to exactly that map.
+    let leftover = state.exportableOverlays.map(\.key).filter { !state.targetOverlayKeys.contains($0) }
+    try expect(leftover == ["almsemanticvisual/language_gt_control"], "Demo map that no target uses · \(leftover)")
+    let exportable = state.exportableOverlays.count
+    state.selectedExtraOverlays = Set(leftover + [key, "rest/55b_L", "missing/map"])
     let payload = try state.makePayload()
+    try expect(payload.extra_overlays == leftover && !payload.include_all_overlays,
+               "Target or unknown keys reached the export request · \(payload.extra_overlays)")
+    state.exportAllOverlays = true
+    let everything = try state.makePayload()
+    state.exportAllOverlays = false
+    try expect(everything.include_all_overlays && everything.extra_overlays.isEmpty &&
+               everything.targets.map(\.name) == payload.targets.map(\.name), "Export all must send no explicit keys")
     try expect(payload.landmarks.count == 4 && payload.targets.last?.vertex == vertex &&
                payload.targets.allSatisfy { $0.map_hash != nil }, "Export provenance")
     try expect(payload.targets.map(\.curved) == [false, true, true] && payload.targets.allSatisfy(\.trajectory) &&
@@ -355,13 +368,18 @@ func checkIntegration(_ root: URL) async throws {
                    grid.nodes.map(\.depthMM) == target.pick.gridPoints.map(\.depthMM), "Exported node trajectories changed")
     }
     print("Images-only export", result.summary.targets, "targets,", result.summary.grids, "grids,", result.summary.landmarks, "verified landmarks")
+    var native: ExportResponse?
     if state.loaded?.nativeExport == true {
+        // The same request as the images-only export, so their overlays must match.
         let project = try await bridge.exportProject(study, payload: payload, out: root.appendingPathComponent("native"), imagesOnly: false)
         try checkNativeExport(project, matching: plan, landmarks: payload.landmarks)
+        native = project
         print("Brainsight 2.6b draft and three embedded demo reconstructions passed")
     } else {
         print("Brainsight 2.6b native export unavailable (v21) · verified images-only fallback")
     }
+    // Export while this study's cache still holds the request file. Checked with the other extra map assertions below.
+    let all = try await bridge.exportProject(study, payload: everything, out: root.appendingPathComponent("all-overlays"), imagesOnly: true)
     state.setTMSMode(false)
     try expect(!state.canExport && state.targets.count == 3 && state.surface == .cortex && state.viewMode == .surface3D,
                "Viewer mode hid planning without losing the plan")
@@ -375,6 +393,14 @@ func checkIntegration(_ root: URL) async throws {
     state.armLandmark(name)
     state.placeLandmark(at: proposed)
     try expect(!state.canExport, "Partial landmarks refused")
+    // Loading a study drops the extra map choice. "Export all" stays as a preference.
+    try expect(!state.selectedExtraOverlays.isEmpty, "Selection before reload")
+    state.exportAllOverlays = true
+    state.load(StudySelection(root: study.root, options: state.subjects, id: study.id))
+    try await settle(state, "study reload")
+    try expect(state.selectedExtraOverlays.isEmpty && state.exportAllOverlays && state.targets.isEmpty &&
+               !state.showExportOptionsSheet, "The extra map choice survived a study load")
+    state.exportAllOverlays = false
     let auto = AppState(bridge: bridge, cache: root.appendingPathComponent("automatic"))
     auto.warmUp(defaultRoots: [empty, study.root])
     try await settle(auto, "automatic default loading")
@@ -382,8 +408,37 @@ func checkIntegration(_ root: URL) async throws {
                "Startup did not skip empty roots and load the demo")
     auto.closeStudy()
     print("Automatic discovery and clean empty state passed")
+    // Everything above also passes with an engine that ignores the extra map fields.
+    try checkFunctionalOverlays(explicit: payload, result: result, plan: plan, native: native, all: all, exportable: exportable)
     await bridge.worker.stop()
     if state.loaded?.viewer != nil { try await checkExtendedViewer(root, source: study.root, install: install) }
+}
+
+// Needs an engine that reads extra_overlays and include_all_overlays and reports summary.functional_overlays.
+// Functional maps are the z and r overlays in plan.json. The atlas and ROI masks are not counted.
+private func checkFunctionalOverlays(explicit: ExportRequestPayload, result: ExportResponse, plan: ExportedPlan,
+                                     native: ExportResponse?, all: ExportResponse, exportable: Int) throws {
+    func functional(_ plan: ExportedPlan) -> [ExportedPlan.Overlay] {
+        plan.overlays.filter { $0.kind == "z" || $0.kind == "r" }.sorted { $0.file < $1.file }
+    }
+    let maps = functional(plan)
+    let reported = result.summary.functionalOverlays.map(String.init) ?? "missing"
+    try expect(result.summary.functionalOverlays == maps.count,
+               "Images-only summary.functional_overlays is \(reported), but plan.json has \(maps.count) z and r overlays")
+    let targetMaps = Set(explicit.targets.map { "\($0.key) \($0.threshold)" }).count
+    try expect(maps.count == targetMaps + explicit.extra_overlays.count,
+               "Expected \(targetMaps) target maps and \(explicit.extra_overlays.count) extra map, found \(maps.map(\.name))")
+    if let native {
+        try expect(native.summary.functionalOverlays == maps.count, "Native summary.functional_overlays differs from images only")
+    }
+    let saved = URL(fileURLWithPath: all.folder).appendingPathComponent("plan.json")
+    let allPlan = try JSONDecoder().decode(ExportedPlan.self, from: Data(contentsOf: saved))
+    try expect(all.summary.functionalOverlays == functional(allPlan).count && functional(allPlan).count == exportable,
+               "Export all must write each of the \(exportable) demo maps once · \(functional(allPlan).map(\.name))")
+    // The explicit extra is the only demo map no target uses, so both requests describe the same bundle.
+    try expect(functional(allPlan) == maps && allPlan.images == plan.images,
+               "Export all and the explicit extra map produced different overlays or images")
+    print("Extra functional maps passed ·", maps.count, "maps with one explicit extra and the same with export all")
 }
 
 func comparePoints(_ local: [GridPoint], _ remote: [GridPoint]) throws {

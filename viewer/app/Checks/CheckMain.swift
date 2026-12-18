@@ -34,6 +34,7 @@ struct CheckMain {
             try bytes([Float(5), 5, 5]).write(to: ov)
             let texcoords = try mesh.texcoords(overlayPath: ov.path)
             try checkContracts(root, mesh: mesh, descriptor: descriptor)
+            try checkExportOptions()
             try checkSurfaceBoundaries(root, mesh: mesh, descriptor: descriptor)
             try await checkStaleRequests()
             try await checkWorker(root)

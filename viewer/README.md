@@ -16,10 +16,12 @@ The app uses the local Python environment and bundles the engine. For native exp
 
 ## Export from TMS mode
 
-Choose **Export Project…** after reviewing targets and either verifying all four landmarks or clearing them. Select the destination and export format.
+Choose **Export Project…** after reviewing targets and either verifying all four landmarks or clearing them. The **Export Project** sheet then shows the export format, a summary of the plan and the functional maps to include. **Choose Folder & Export…** asks for the destination folder and starts the export.
 
-- **Brainsight 2.6b draft and images** adds `DRAFT.bsproj` and `Relink.command`. The export sheet lists the embedded reconstructions when reported. Check all warnings, especially any missing surfaces or disagreement between a surface statistic and the volume.
+- **Brainsight 2.6b draft and images** adds `DRAFT.bsproj` and `Relink.command`. The result sheet lists the embedded reconstructions when reported. Check all warnings, especially any missing surfaces or disagreement between a surface statistic and the volume.
 - **Images only** (`--images-only`) creates a bundle for manual header registration. This remains selectable when the native writer is available. A failed native export reports an error.
+
+Every export includes the map of each target. Under **Functional overlays** you can add the participant’s other task and resting-state maps. Check them one by one, use **Target maps only**, **All task** or **All rest**, or check **Export all available overlays** to include every map. Maps that targets use stay checked and carry a **Target** badge. The sheet counts the maps and estimates the added size: each map is an uncompressed NIfTI of about 4 bytes per T1w voxel. The individual choices are cleared when another participant or session loads. Extra maps start unchecked in Brainsight 2.6b’s **Inspector → Overlays**. Turning one on updates the 2D MRI slices and the blended FreeSurfer Midthickness and FreeSurfer Pial surfaces live, without adding meshes. The result sheet reports how many functional maps were written. Batch exports use `--overlay KEY`, repeated for each map, or `--all-overlays`. See [Choose the functional maps](docs/brainsight.md#choose-the-functional-maps).
 
 Both modes include the 1 mm RAS+ T1w, functional NIfTI overlays, binary ROIs, `atlas.tsv`, `grid.tsv`, `plan.json`, QC sheets and checksums. Oblique, flipped or non-1 mm input is resampled in the same scanner coordinate system. In native drafts the meshes are embedded. Only the anatomical and non-ROI overlay NIfTIs need relinking.
 
@@ -33,7 +35,7 @@ When the source anatomy supports them, three independent 3D reconstructions are 
 
 ## Synthetic checks
 
-Run from `viewer/`. The app checks with `--integration` exercise the demo study, images-only export and, when available, native export with both cortical surfaces and Skin.
+Run from `viewer/`. The app checks with `--integration` exercise the demo study, images-only export and, when available, native export with both cortical surfaces and Skin. Both exports include the demo’s one map that no target uses as an extra overlay, and a further images-only export checks that **Export all available overlays** writes the same maps.
 
 ```bash
 PYTHONPATH=engine .venv/bin/python -m unittest discover -s tests -v

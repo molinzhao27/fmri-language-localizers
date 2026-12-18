@@ -1,4 +1,4 @@
-// Pre-export validation and Brainsight project export flow on AppState.
+// Pre-export validation, export options and the Brainsight project export flow on AppState.
 
 import AppKit
 
@@ -10,20 +10,116 @@ extension AppState {
         !targets.contains { $0.isEditing || running.contains(.grid($0.id)) }
     }
 
-    private var exportMode: String {
+    var exportMode: String {
         guard let loaded, loaded.hasV21Template else { return "Images only · No Brainsight 2.6b template" }
         if loaded.nativeExport { return "Brainsight 2.6b draft and images" }
         return loaded.canBuildNative == false ? "Images only · Swift unavailable" : "Images only · Native export unavailable"
     }
 
-    private var exportDetails: String {
-        let controls = targets.filter(\.allowBelowThreshold).map(\.name)
-        let status = verifiedCount == 4 ? "4 verified landmarks" : "No landmarks"
-        let overridden = controls.isEmpty ? "" : "\nControl targets · " + controls.joined(separator: ", ")
-        return "\(targets.count) targets · \(status)\(overridden)"
+    var exportPlanLine: String {
+        Self.plural(targets.count, "target") + " · " + (verifiedCount == 4 ? "4 verified landmarks" : "No landmarks")
+    }
+
+    var exportControlTargets: [String] { targets.filter(\.allowBelowThreshold).map(\.name) }
+
+    var exportDetails: String {
+        let controls = exportControlTargets
+        return exportPlanLine + (controls.isEmpty ? "" : "\nControl targets · " + controls.joined(separator: ", "))
     }
 
     var exportSummary: String { "\(exportMode)\n\(exportDetails)" }
+
+    // MARK: Functional overlays
+
+    // Functional maps the loaded study can export, in the order the load response lists them.
+    var exportableOverlays: [ContrastItem] {
+        loaded?.tasks.flatMap(\.contrasts).filter(\.exportsVolume) ?? []
+    }
+
+    // Maps the placed targets use. The engine always exports these.
+    var targetOverlayKeys: Set<String> { Set(targets.map(\.key)) }
+
+    // The extra keys a request may carry: selected, available for this study and unused by any target.
+    var extraOverlayKeys: [String] {
+        Self.extraOverlayKeys(selectedExtraOverlays, available: exportableOverlays.map(\.key), targets: targetOverlayKeys)
+    }
+
+    // Keeps load order and drops unknown, duplicate and target keys, so a stale
+    // selection from another study can never reach the engine.
+    nonisolated static func extraOverlayKeys(_ selected: Set<String>, available: [String], targets: Set<String>) -> [String] {
+        var seen = Set<String>()
+        return available.filter { selected.contains($0) && !targets.contains($0) && seen.insert($0).inserted }
+    }
+
+    // Maps the export adds beyond the target maps under the current choice.
+    var exportExtraMapCount: Int {
+        exportAllOverlays ? exportableOverlays.filter { !targetOverlayKeys.contains($0.key) }.count : extraOverlayKeys.count
+    }
+
+    var exportOverlayCountText: String {
+        Self.overlayCountText(all: exportAllOverlays, available: exportableOverlays.count,
+                              targets: targetOverlayKeys.count, extra: extraOverlayKeys.count)
+    }
+
+    // For example "4 functional maps selected (1 target + 3 extra)" or "All 34 functional maps will be exported".
+    nonisolated static func overlayCountText(all: Bool, available: Int, targets: Int, extra: Int) -> String {
+        if all { return "All \(plural(available, "functional map")) will be exported" }
+        return "\(plural(targets + extra, "functional map")) selected (\(targets) target + \(extra) extra)"
+    }
+
+    var exportFootprintText: String? {
+        guard exportExtraMapCount > 0, let bytes = Self.mapBytes(shape: loaded?.t1Shape ?? []) else { return nil }
+        return Self.footprintText(mapBytes: bytes, extra: exportExtraMapCount)
+    }
+
+    // One exported map is an uncompressed float32 NIfTI on the 1 mm working grid, after a 352-byte header.
+    nonisolated static func mapBytes(shape: [Int]) -> Int64? {
+        guard shape.count == 3, shape.allSatisfy({ $0 > 0 }) else { return nil }
+        return 352 + 4 * shape.reduce(Int64(1)) { $0 * Int64($1) }
+    }
+
+    nonisolated static func footprintText(mapBytes: Int64, extra: Int) -> String {
+        let each = ByteCountFormatter.string(fromByteCount: mapBytes, countStyle: .file)
+        let total = ByteCountFormatter.string(fromByteCount: mapBytes * Int64(extra), countStyle: .file)
+        let verb = extra == 1 ? "adds" : "add"
+        return "About \(each) of uncompressed NIfTI per map. \(plural(extra, "extra map")) \(verb) about \(total) to the export folder."
+    }
+
+    // Two lines for the export result, for example
+    // "3 targets · 2 grids · 4 landmarks" and "5 functional maps · 9 overlays in total with the atlas and ROI masks".
+    nonisolated static func resultSummaryText(_ summary: ExportResponse.Summary) -> String {
+        let plan = "\(plural(summary.targets, "target")) · \(plural(summary.grids, "grid")) · \(plural(summary.landmarks, "landmark"))"
+        guard let functional = summary.functionalOverlays else {
+            return "\(plan) · \(plural(summary.overlays ?? 0, "overlay"))"
+        }
+        let maps = plural(functional, "functional map")
+        guard let total = summary.overlays else { return "\(plan)\n\(maps)" }
+        return "\(plan)\n\(maps) · \(total) \(total == 1 ? "overlay" : "overlays") in total with the atlas and ROI masks"
+    }
+
+    private nonisolated static func plural(_ value: Int, _ noun: String) -> String {
+        "\(value) \(noun)\(value == 1 ? "" : "s")"
+    }
+
+    func setExtraOverlay(_ key: String, selected: Bool) {
+        if selected { selectedExtraOverlays.insert(key) } else { selectedExtraOverlays.remove(key) }
+    }
+
+    // Quick choice that adds every exportable map of one kind ("task" or "rest") as an extra.
+    func selectAllOverlays(kind: String) {
+        let keys = exportableOverlays.filter { $0.kind == kind && !targetOverlayKeys.contains($0.key) }.map(\.key)
+        selectedExtraOverlays.formUnion(keys)
+    }
+
+    // Map keys belong to one study, so a newly loaded study starts with the target maps alone.
+    func resetExportOptions() {
+        selectedExtraOverlays = []
+        pendingExportImagesOnly = false
+        exportOptionsConfirmed = false
+        showExportOptionsSheet = false
+    }
+
+    // MARK: Export
 
     // Re-validates every target, grid bound, and landmark set before handing off to the engine.
     func makePayload() throws -> ExportRequestPayload {
@@ -52,7 +148,10 @@ extension AppState {
                 throw PlanningError("\(prefix) · \(error.localizedDescription)")
             }
         }
-        return ExportRequestPayload(t1_sha256: loaded.t1Sha256, targets: targets.map(\.payload), landmarks: marks)
+        // With every map requested the engine decides the list, so no extra keys are sent.
+        return ExportRequestPayload(t1_sha256: loaded.t1Sha256, targets: targets.map(\.payload), landmarks: marks,
+                                    extra_overlays: exportAllOverlays ? [] : extraOverlayKeys,
+                                    include_all_overlays: exportAllOverlays)
     }
 
     // Finds a free output folder name that avoids clobbering an existing folder or .zip.
@@ -77,31 +176,53 @@ extension AppState {
         return mismatch + " The targets still count as unexported. Check or delete the folder before using it: \(result.folder)"
     }
 
-    // Prompts for a destination folder and runs the export in a one-shot engine process.
+    // Validates the plan first, so a plan that cannot export fails before the options sheet opens.
     func exportProject() {
+        guard tmsMode, let loaded, !isBusy, !showExportOptionsSheet else { return }
+        do {
+            _ = try makePayload()
+            pendingExportImagesOnly = !loaded.nativeExport
+            exportOptionsConfirmed = false
+            showExportOptionsSheet = true
+        } catch {
+            panelError = PanelError(title: "Export failed", message: error.localizedDescription)
+        }
+    }
+
+    // "Choose Folder & Export…" closes the options sheet. The folder prompt follows once it is gone.
+    func confirmExportOptions() {
+        exportOptionsConfirmed = true
+        showExportOptionsSheet = false
+    }
+
+    // The sheet's onDismiss runs after both Cancel and confirmation.
+    func exportOptionsDismissed() {
+        guard exportOptionsConfirmed else { return }
+        exportOptionsConfirmed = false
+        // Open the folder prompt from the main run loop after the sheet has closed. A modal panel started
+        // inside a main-actor task holds the main dispatch queue, so main-actor work and the blocks AppKit
+        // queues there would wait until the panel closed.
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated { self?.chooseFolderAndExport() }
+        }
+    }
+
+    // Prompts for a destination folder and runs the export in a one-shot engine process.
+    func chooseFolderAndExport() {
         guard tmsMode, let study, let loaded, !isBusy else { return }
         do {
+            // Rebuild the request from the current plan and overlay choice.
             let payload = try makePayload()
+            let imagesOnly = !loaded.nativeExport || pendingExportImagesOnly
             let panel = NSOpenPanel()
             panel.canChooseFiles = false
             panel.canChooseDirectories = true
             panel.canCreateDirectories = true
             panel.allowsMultipleSelection = false
-            let format = NSPopUpButton(frame: .zero, pullsDown: false)
-            if loaded.nativeExport {
-                format.addItems(withTitles: [exportMode, "Images only"])
-                format.setAccessibilityLabel("Export format")
-                format.sizeToFit()
-                panel.accessoryView = format
-                panel.isAccessoryViewDisclosed = true
-                panel.message = exportDetails
-                panel.prompt = "Export"
-            } else {
-                panel.message = exportSummary
-                panel.prompt = "Export Images Only"
-            }
+            let format = imagesOnly && loaded.nativeExport ? "Images only" : exportMode
+            panel.message = [format, exportDetails, exportOverlayCountText].joined(separator: "\n")
+            panel.prompt = imagesOnly ? "Export Images Only" : "Export"
             guard panel.runModal() == .OK, let parent = panel.url else { return }
-            let imagesOnly = !loaded.nativeExport || format.indexOfSelectedItem == 1
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.dateFormat = "yyyyMMdd_HHmmss"

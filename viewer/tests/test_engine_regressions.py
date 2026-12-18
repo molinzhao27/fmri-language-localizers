@@ -293,6 +293,57 @@ class EngineRegressions(unittest.TestCase):
         self.assertFalse(folder.exists())
         self.assertFalse(folder.with_suffix(".zip").exists())
 
+    def test_extra_inputs_are_rehashed_even_without_target_or_native_surface_dependencies(self):
+        root = self.copy_data()
+        study = plan.Study("DEMO", root, "ses-01")
+        study.select(TASK)
+        item = study.draft("L-precentral", 3.1, size=1)
+        self.assertNotIn("display_hash", item)
+        task = "almsemanticvisual/language_gt_control"
+        folder = plan.export(study, [item], [], self.tmp / "extra-inputs", native=False,
+                             extra_overlays=[{"key": task, "threshold": 4.}], include_all_overlays=True)
+        raw = json.loads((folder / "plan.json").read_text())
+        self.assertEqual([(m["key"], m["threshold"]) for m in raw["maps"]], [(TASK, 3.1), (task, 4.), (FC, .3)])
+        expected = set(study.inputs)
+        for path in study.maps.values():
+            expected.update([path, *sources.run_files(path)])
+        pair = study.rest_seeds["55b_L"]
+        expected.update([*pair, cortex.seed_mask_path(study)])
+        expected.update(sources.find_surface_file(root, "DEMO", h, kind, "ses-01")
+                        for h in "LR" for kind in ("pial", "midthickness"))
+        self.assertEqual(raw["sources"], {study.source_key(p): plan.sha(p) for p in expected})
+        # All three volumes are warm. A changed source must still invalidate the
+        # export, including a surface consumed only by the extra FC projection.
+        mid = sources.find_surface_file(root, "DEMO", "R", "midthickness", "ses-01")
+        for path in (mid, pair[0], study.maps[task], sources.run_files(study.maps[task])[0]):
+            with self.subTest(file=path.name):
+                out = self.tmp / "stale-extra"
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(original + b" ")
+                    with self.assertRaisesRegex(ValueError, "Source files changed"):
+                        plan.export(study, [item], [], out, native=False, extra_overlays=[task, FC])
+                finally:
+                    path.write_bytes(original)
+                self.assertFalse(out.exists())
+                self.assertFalse(out.with_suffix(".zip").exists())
+
+    def test_unprojectable_fc_is_reported_in_all_mode_and_rejected_if_selected(self):
+        root = self.copy_data()
+        sources.find_surface_file(root, "DEMO", "R", "midthickness", "ses-01").unlink()
+        study = plan.Study("DEMO", root, "ses-01")
+        item = study.for_map(TASK).draft("L-precentral", 3.1, size=1)
+        out = self.tmp / "missing-mid"
+        with self.assertRaisesRegex(ValueError, "Extra overlay rest/55b_L.*missing native R"):
+            plan.export(study, [item], [], out, native=False, extra_overlays=[FC])
+        self.assertFalse(out.exists())
+        self.assertFalse(out.with_suffix(".zip").exists())
+        plan.export(study, [item], [], out, native=False, include_all_overlays=True)
+        raw = json.loads((out / "plan.json").read_text())
+        self.assertEqual({m["key"] for m in raw["maps"]}, set(study.maps))
+        self.assertTrue(any(FC in w and "missing native R midthickness" in w for w in raw["warnings"]))
+        self.assertEqual([o.kind for o in v21._load_plan(out).overlays], ["atlas", "z", "roi", "z"])
+
     @unittest.skipUnless(sys.platform == "darwin" and v21.TEMPLATE.is_file() and shutil.which("swift"),
                          "requires the Mac v21 template and Swift")
     def test_partial_native_exports_report_omissions_and_keep_skin(self):
@@ -515,6 +566,10 @@ class EngineRegressions(unittest.TestCase):
         partial = plan.Study("DEMO", root)
         self.assertNotIn(TASK, partial.maps)
         self.assertIn(TASK, partial.surface_maps)
+        self.assertNotIn(TASK, plan.overlay_keys(partial))
+        item = partial.for_map("almsemanticvisual/language_gt_control").draft("L-parstriangularis", 3.1, size=1)
+        with self.assertRaisesRegex(ValueError, "unavailable map key"):
+            plan.export(partial, [item], [], self.tmp / "surface-only", native=False, extra_overlays=[TASK])
         with self.assertRaisesRegex(ValueError, "matching native volume"):
             partial.select(TASK)
         # A GLS volume with only a legacy surface must sample the GLS volume.

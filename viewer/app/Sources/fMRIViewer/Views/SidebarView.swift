@@ -38,7 +38,7 @@ struct SidebarView: View {
     }
 }
 
-private struct Heading: View {
+struct Heading: View {
     let title: String
     var body: some View {
         Text(title.uppercased()).tracking(0.45)

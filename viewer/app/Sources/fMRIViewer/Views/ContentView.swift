@@ -56,6 +56,10 @@ struct ContentView: View {
                 Button(choice.id.label) { state.load(choice) }
             }
         }
+        // Confirming the options closes this sheet. The folder prompt opens from onDismiss.
+        .sheet(isPresented: $state.showExportOptionsSheet, onDismiss: { state.exportOptionsDismissed() }) {
+            ExportOptionsSheet().environment(state)
+        }
         .sheet(isPresented: $state.showExportSheet) {
             if let result = state.exportResult { ExportResultSheet(result: result) }
         }
@@ -348,8 +352,9 @@ private struct ExportResultSheet: View {
             Text(result.hasBsproj ? "Exported Brainsight 2.6b draft (.bsproj)" : "Exported images only")
                 .font(.headline)
             let summary = result.summary
-            Text("\(summary.targets) targets · \(summary.grids) grids · \(summary.landmarks) landmarks · \(summary.overlays ?? 0) overlays")
+            Text(AppState.resultSummaryText(summary))
                 .monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
             if result.hasBsproj, let names = result.reconstructions {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Embedded reconstructions (\(names.count))").fontWeight(.medium)

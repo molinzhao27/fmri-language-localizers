@@ -3,9 +3,13 @@
 import errno
 import json
 import plistlib
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -64,6 +68,11 @@ class PlanningTests(unittest.TestCase):
         s = bp.Study("X", self.root)
         s.select(bp.DEFAULT_MAP)
         return s
+
+    def add_contrast(self, contrast, factor=1.):
+        path = self.path.with_name(self.path.name.replace("sprod_gt_evsem", contrast))
+        nib.save(nib.Nifti1Image(self.zdata * factor, self.zaff), path)
+        return "production/" + contrast
 
     def write_shell(self, kind, offset, scale=1.):
         """Put a small closed shell at a known displacement from the left cortical block."""
@@ -183,6 +192,103 @@ class PlanningTests(unittest.TestCase):
         self.meta.write_text('{"SkullStripped":true}')
         with self.assertRaisesRegex(ValueError, "full-head"):
             self.study()
+
+    def test_extra_maps_keep_target_windows_and_deduplicate_by_key(self):
+        # Identical sanitized/truncated suffixes must still yield separate image files.
+        first, second = [self.add_contrast("a" * 80 + suffix) for suffix in ("x", "y")]
+        s = self.study()
+        items = [s.draft("L-precentral", cutoff, size=1) for cutoff in (3.1, 4.)]
+        extras = [{"key": bp.DEFAULT_MAP, "threshold": 1.}, {"key": second, "threshold": 7.},
+                  first, {"key": second, "threshold": 2.}, first]
+        out = bp.export(s, items, [], self.root / "selected", native=False, extra_overlays=extras)
+        raw = json.loads((out / "plan.json").read_text())
+        self.assertEqual([(m["key"], m["threshold"], m.get("extra")) for m in raw["maps"]],
+                         [(bp.DEFAULT_MAP, 3.1, None), (bp.DEFAULT_MAP, 4., None),
+                          (second, 7., True), (first, 3.1, True)])
+        self.assertEqual(len(raw["targets"]), 2)
+        self.assertEqual([o["kind"] for o in raw["overlays"]], ["atlas", "z", "roi", "z", "roi", "z", "z"])
+        checked = v21._load_plan(out)
+        extra, other = checked.overlays[-2:]
+        self.assertTrue(extra.name.startswith("extra_01_"))
+        self.assertTrue(other.name.startswith("extra_02_"))
+        self.assertNotEqual(extra.path, other.path)
+        self.assertEqual((extra.low, extra.high), (np.nextafter(7., 0.), 7.))
+        self.assertEqual(s.key, bp.DEFAULT_MAP)
+        for key in (first, second):
+            self.assertEqual(raw["sources"][s.source_key(s.maps[key])], bp.sha(s.maps[key]))
+
+    def test_all_overlays_preserves_review_only_maps_and_explicit_cutoffs(self):
+        weak = self.add_contrast("weak", .25)
+        strong = self.add_contrast("strong")
+        s = self.study()
+        item = s.draft("L-precentral", 8., size=1, allow_below_threshold=True)
+        out = bp.export(s, [item], [], self.root / "review", native=False, include_all_overlays=True,
+                        extra_overlays=[weak, {"key": strong, "threshold": 5.}, bp.DEFAULT_MAP])
+        raw = json.loads((out / "plan.json").read_text())
+        self.assertEqual([m["key"] for m in raw["maps"]], [bp.DEFAULT_MAP, strong, weak])
+        self.assertEqual([m["threshold"] for m in raw["maps"]], [8., 5., 3.1])
+        self.assertEqual([o.kind for o in v21._load_plan(out).overlays], ["atlas", "roi", "z"])
+        review = raw["maps"][-1]
+        self.assertIs(review["extra"], True)
+        file = review["review_file"]
+        self.assertEqual(raw["images"][file], bp.sha(out / file))
+        np.testing.assert_array_equal(nib.load(out / file).dataobj, s.volume(weak).data)
+        self.assertTrue(any(weak in w and file in w and "without a live overlay" in w for w in raw["warnings"]))
+
+    @unittest.skipUnless(sys.platform == "darwin" and v21.TEMPLATE.is_file() and shutil.which("swift"),
+                         "requires the Mac v21 template and Swift")
+    def test_review_only_targets_identify_the_first_live_extra_in_native_draft(self):
+        first, second = self.add_contrast("first"), self.add_contrast("second")
+        s = self.study()
+        item = s.draft("L-precentral", 8., size=1, allow_below_threshold=True)
+        out = bp.export(s, [item], [], self.root / "native-review", extra_overlays=[first, second])
+        self.assertEqual(v21.validate(out)["overlays"], 3)
+        raw = json.loads((out / "plan.json").read_text())
+        with closing(v21._open_readonly(out / v21.DRAFT)) as db:
+            visible = [name for name, in db.execute(
+                "SELECT d.ZNAME FROM ZDATASET d JOIN ZACTORPROPERTY p ON p.Z_PK=d.ZDEFAULTPROPERTY "
+                "WHERE d.ZTYPE=1 AND p.ZVISIBILITY=1")]
+        self.assertEqual(visible, ["extra_01_production_first"])
+        warning = f"All target maps are review-only. Extra overlay {visible[0]} starts enabled."
+        self.assertIn(warning, raw["warnings"])
+        self.assertIn(warning, (out / "READ-ME.txt").read_text())
+
+    def test_extra_overlay_validation_precedes_publication_even_for_duplicates(self):
+        s = self.study()
+        item = s.draft("L-precentral", 3.1, size=1)
+        out = self.root / "invalid"
+        invalid = [None, {}, bp.DEFAULT_MAP, [None], [[]], [True], [1], [""], ["   "], ["other/map"],
+                   ["rest/missing"], [{}], [{"key": ["bad"]}], [{"key": bp.DEFAULT_MAP, "typo": 1}]]
+        invalid.extend([bp.DEFAULT_MAP, {"key": bp.DEFAULT_MAP, "threshold": v}]
+                       for v in (0, -1, True, "3", float("nan"), float("inf")))
+        for overlays in invalid:
+            with self.subTest(overlays=overlays), self.assertRaisesRegex(ValueError, "extra_overlays|Extra overlay"):
+                bp.export(s, [item], [], out, native=False, extra_overlays=overlays, include_all_overlays=True)
+        for flag in (0, 1, "false", None, [], {}):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "include_all_overlays must be boolean"):
+                bp.export(s, [item], [], out, native=False, include_all_overlays=flag)
+        self.assertFalse(out.exists())
+        self.assertFalse(out.with_suffix(".zip").exists())
+
+    def test_batch_cli_repeated_overlay_and_all_overlays_without_rest(self):
+        first, second = self.add_contrast("aaa"), self.add_contrast("bbb")
+        for name, options, keys in (
+            ("selected", ["--overlay", second, "--overlay", bp.DEFAULT_MAP,
+                          "--overlay", first, "--overlay", second], [second, first]),
+            ("all", ["--all-overlays"], [first, second]),
+        ):
+            with self.subTest(mode=name):
+                out = self.root / name
+                run = subprocess.run([sys.executable, bp.__file__, "X", "--derivatives", str(self.root),
+                                      "--region", "L-precentral", "--threshold", "5", "--size", "1",
+                                      "--images-only", "--out", str(out), *options],
+                                     capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(Path(run.stdout.strip()), out.resolve())
+                raw = json.loads((out / "plan.json").read_text())
+                self.assertEqual([m["key"] for m in raw["maps"]], [bp.DEFAULT_MAP, *keys])
+                self.assertEqual([m["threshold"] for m in raw["maps"]], [5., *([3.1] * len(keys))])
+                self.assertTrue(out.with_suffix(".zip").is_file())
 
     def test_shifted_or_template_map(self):
         affine = self.zaff.copy()

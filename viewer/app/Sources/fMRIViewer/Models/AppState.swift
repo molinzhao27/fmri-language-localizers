@@ -90,6 +90,13 @@ final class AppState {
     var panelError: PanelError?
     var exportResult: ExportResponse?
     var showExportSheet = false
+    // Export options sheet. The extra map choice belongs to the loaded study.
+    // "Export all available overlays" persists across exports and studies.
+    var showExportOptionsSheet = false
+    var pendingExportImagesOnly = false
+    var exportAllOverlays = false
+    var selectedExtraOverlays = Set<String>()
+    @ObservationIgnored var exportOptionsConfirmed = false
 
     private(set) var running = Set<Channel>()
     @ObservationIgnored private var counter = 0
@@ -326,6 +333,7 @@ final class AppState {
             checkNote = nil
             checkError = nil
             landmarksChecked = false
+            resetExportOptions()
             triggerCamera(.overview)
             let warnings = (result.response.warnings ?? []) + [result.meshes.skinError].compactMap { $0 }
             if !warnings.isEmpty { report(warnings.joined(separator: " · "), in: .study) }

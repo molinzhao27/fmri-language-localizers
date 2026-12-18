@@ -26,7 +26,7 @@ if str(ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(ENGINE_DIR))
 
 import brainsight_plan as bp
-from brainsight_plan import DEFAULT_MAP, LANDMARKS, NAMES, Study, require
+from brainsight_plan import DEFAULT_MAP, LANDMARKS, NAMES, TASK_LABELS, Study, require
 import brainsight_catalog as catalog
 import brainsight_cortex as cortex
 # Keep the original bridge helper imports available to older Python callers.
@@ -44,19 +44,6 @@ from brainsight_sources import (
 )
 from brainsight_v21 import TEMPLATE as V21_TEMPLATE
 from brainsight_trajectory import _compute_depth_mm as _compute_depth_mm
-
-TASK_LABELS = {
-    "production": "Production",
-    "almsemanticvisual": "ALM Semantic",
-    "almrhymevisual": "ALM Rhyme",
-    "almsentencecompletion": "ALM Sentence Completion",
-    "almwordgeneration": "ALM Word Generation",
-    "readinglocalizer": "Reading",
-    "auditorylocalizer": "Auditory",
-    "syllableseq": "Syllable Seq",
-    "syllablesequence": "Syllable Seq",
-    "rest": "Rest FC",
-}
 
 CONTRAST_TOKEN_LABELS = {
     "sprod": "Sentence Prod",
@@ -256,20 +243,19 @@ def cmd_discover(args):
 
 def _task_list(study):
     grouped = {}
-    for key in sorted(study.models):
+    for key in bp.ordered_task_keys(study.models):
         task, contrast = key.split("/", 1)
         grouped.setdefault(task, []).append({
             "key": key, "label": _human_contrast_label(contrast), "kind": "task",
             "has_volume": key in study.maps, "model": study.models[key],
-            "unit": "z", "default_threshold": 3.1,
+            "unit": "z", "default_threshold": bp.DEFAULT_THRESHOLD,
         })
-    preferred = [task for task in TASK_LABELS if task in grouped]
-    tasks = [{"id": task, "label": _human_task_label(task), "contrasts": grouped[task]}
-             for task in preferred + sorted(set(grouped) - set(preferred))]
+    tasks = [{"id": task, "label": _human_task_label(task), "contrasts": contrasts}
+             for task, contrasts in grouped.items()]
     if study.rest_seeds:
         tasks.append({"id": "rest", "label": "Rest FC", "contrasts": [
             {"key": f"rest/{name}", "label": name.replace("_", " "), "kind": "rest",
-             "has_volume": False, "model": "rest_fc", "unit": "r", "default_threshold": .3}
+             "has_volume": False, "model": "rest_fc", "unit": "r", "default_threshold": bp.DEFAULT_REST_THRESHOLD}
             for name in sorted(study.rest_seeds)]})
     return tasks
 
@@ -343,7 +329,7 @@ def cmd_overlay(args):
         vmin, vmax = cortex.myelin(study)[1]
     elif version == "rest":
         # Legacy planning clients consume .3 here. The viewer uses viewer.rest.threshold.
-        kind, unit, model, threshold = "rest", "r", "rest_fc", .3
+        kind, unit, model, threshold = "rest", "r", "rest_fc", bp.DEFAULT_REST_THRESHOLD
         vmin, vmax = -catalog.REST_VMAX, catalog.REST_VMAX
     else:
         kind, unit, threshold = "task", "z", catalog.THRESHOLD
@@ -414,13 +400,6 @@ def cmd_inspect(args):
     return result
 
 
-def _threshold(key, threshold):
-    if threshold is None:
-        threshold = .3 if key.startswith("rest/") else 3.1
-    bp.validate_threshold(key, threshold)
-    return float(threshold)
-
-
 def _vertex(h, index):
     if isinstance(index, str):
         if ":" in index:
@@ -436,7 +415,7 @@ def _vertex(h, index):
 def cmd_pick(args):
     base = _study(args)
     key = args.map
-    threshold = _threshold(key, args.threshold)
+    threshold = bp.planning_threshold(key, args.threshold)
     curved, trajectory = getattr(args, "curved", False), getattr(args, "trajectory", False)
     bp.validate_grid(args.size, args.spacing, args.angle, curved, trajectory)
     study = base.for_map(key)
@@ -554,7 +533,7 @@ def cmd_slices(args):
     if key and not show_overlay:
         require(key in base.surface_maps, f"Unknown map {key}")
         warnings.append("No matching native volume. Showing anatomy only.")
-    threshold = _threshold(key, args.threshold) if key else None
+    threshold = bp.planning_threshold(key, args.threshold) if key else None
     study = base.for_map(key) if show_overlay else base
     ijk = study.voxel(args.ras)
     ras = study.ras(ijk)
@@ -671,7 +650,7 @@ def _draft_target(study, entry):
     require(isinstance(key, str) and key, "Specify the original map key for each target")
     require(entry.get("map", key) == key, "Conflicting map and key")
     view = study.for_map(key)
-    threshold = _threshold(key, entry.get("threshold"))
+    threshold = bp.planning_threshold(key, entry.get("threshold"))
     size = entry.get("size", 3)
     spacing = entry.get("spacing", 10.)
     angle = entry.get("angle", entry.get("coil_angle", 0.))
@@ -743,14 +722,17 @@ def cmd_export(args):
             candidate = out.with_name(out.name + f"_{i}")
             i += 1
         out = candidate
-    folder = bp.export(study, items, marks, out, native=not args.images_only)
+    folder = bp.export(study, items, marks, out, native=not args.images_only,
+                       extra_overlays=req.get("extra_overlays", []),
+                       include_all_overlays=req.get("include_all_overlays", False))
     plan = json.loads((folder / "plan.json").read_text())
     overridden = [t["name"] for t, item in zip(plan["targets"], items) if item.get("allow_below_threshold")]
     return {"folder": str(folder), "zip": str(folder.with_name(folder.name + ".zip")),
             "has_bsproj": (folder / "DRAFT.bsproj").is_file(), "warnings": plan["warnings"],
             "reconstructions": [r["name"] for r in plan.get("reconstructions", [])],
-            "summary": {"subject": study.subject, "overrides": overridden, **{
-                name: len(plan[name]) for name in ("targets", "grids", "landmarks", "overlays")}}}
+            "summary": {"subject": study.subject, "overrides": overridden,
+                        "functional_overlays": sum(o["kind"] in ("z", "r") for o in plan["overlays"]),
+                        **{name: len(plan[name]) for name in ("targets", "grids", "landmarks", "overlays")}}}
 
 
 

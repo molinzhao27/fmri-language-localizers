@@ -8,6 +8,7 @@ The Brainsight 2.6b writer takes native scanner RAS+ coordinates and a
 from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass
+from functools import wraps
 import argparse
 import errno
 import hashlib
@@ -26,6 +27,7 @@ from nibabel.affines import apply_affine
 from scipy import ndimage as ndi
 
 import brainsight_sources as src
+from brainsight_catalog import THRESHOLD as DEFAULT_THRESHOLD
 from brainsight_v21 import GRID_ATOL
 from brainsight_trajectory import (
     CorticalEnvelope, _compute_depth_mm, axes_from_normal as trajectory_axes,
@@ -35,6 +37,21 @@ from brainsight_trajectory import (
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DERIV = Path(os.environ.get("BRAINSIGHT_DERIVATIVES", ROOT.parent / "fmri/derivatives")).expanduser()
 DEFAULT_MAP = "production/sprod_gt_evsem"
+# The planning cutoff differs from the web viewer's resting-state display default.
+DEFAULT_REST_THRESHOLD = .3
+# Shared order of the planning menu and the batch export catalog.
+TASK_LABELS = {
+    "production": "Production",
+    "almsemanticvisual": "ALM Semantic",
+    "almrhymevisual": "ALM Rhyme",
+    "almsentencecompletion": "ALM Sentence Completion",
+    "almwordgeneration": "ALM Word Generation",
+    "readinglocalizer": "Reading",
+    "auditorylocalizer": "Auditory",
+    "syllableseq": "Syllable Seq",
+    "syllablesequence": "Syllable Seq",
+    "rest": "Rest FC",
+}
 LANDMARKS = ("Nasion", "Nose tip", "Left notch above tragus", "Right notch above tragus")
 # FreeSurferColorLUT, aparc cortical labels. 1004/2004 are corpus callosum.
 PARCELS = [
@@ -165,6 +182,54 @@ def validate_threshold(key, threshold):
     require(finite_number(threshold) and threshold > 0, "Use a positive display threshold")
     if key.startswith("rest/"):
         require(threshold <= 1.0, "Rest FC threshold must be in (0, 1]")
+
+
+def planning_threshold(key, threshold=None):
+    if threshold is None:
+        return DEFAULT_REST_THRESHOLD if key.startswith("rest/") else DEFAULT_THRESHOLD
+    validate_threshold(key, threshold)
+    return float(threshold)
+
+
+def ordered_task_keys(keys):
+    order = {task: i for i, task in enumerate(TASK_LABELS)}
+
+    def sort_key(key):
+        task, contrast = key.split("/", 1)
+        return order.get(task, len(order)), task, contrast
+
+    return sorted(keys, key=sort_key)
+
+
+def overlay_keys(study):
+    """Only pooled task volumes and bilateral FC pairs can become live overlays."""
+    return [*ordered_task_keys(study.maps), *("rest/" + seed for seed in sorted(study.rest_seeds))]
+
+
+def _extra_maps(study, extra_overlays, include_all_overlays):
+    """Validate every entry, keeping the first occurrence of each map key."""
+    require(type(include_all_overlays) is bool, "include_all_overlays must be boolean")
+    require(isinstance(extra_overlays, (list, tuple)), "extra_overlays must be a list of map keys or objects")
+    if not extra_overlays and not include_all_overlays:
+        return []
+    available = {key: planning_threshold(key) for key in overlay_keys(study)}
+    requested = {}
+    for i, entry in enumerate(extra_overlays, 1):
+        label = f"Extra overlay {i}"
+        if isinstance(entry, dict):
+            require(entry.keys() <= {"key", "threshold"}, f"{label}: expected only key and threshold")
+            key, threshold = entry.get("key"), entry.get("threshold")
+        else:
+            key, threshold = entry, None
+        require(isinstance(key, str) and key.strip(), f"{label}: expected a non-empty map key")
+        require(key in available, f"{label}: unknown or unavailable map key {key!r} for sub-{study.subject}")
+        try:
+            requested.setdefault(key, planning_threshold(key, threshold))
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError(f"{label} ({key}): invalid threshold. {exc}") from exc
+    # In all mode, explicit selections override cutoffs without reordering the catalog.
+    keys = available if include_all_overlays else requested
+    return [(key, requested.get(key, available[key]), key not in requested) for key in keys]
 
 
 def axes_from_normal(normal, angle=0.0, *, coil_angle=None):
@@ -728,9 +793,19 @@ def package(folder):
     return dest
 
 
-# Validate inputs, write the draft bundle and optional .bsproj, checksum, and zip atomically.
-def export(study, items, landmarks, out, native=True):
+def _legacy_native_argument(function):
+    """The Tk picker and older Python callers still pass native as a fifth positional argument."""
+    @wraps(function)
+    def compatible(study, items, landmarks, out, native=True, **options):
+        return function(study, items, landmarks, out, native=native, **options)
+    return compatible
+
+
+@_legacy_native_argument
+def export(study, items, landmarks, out, *, native=True, extra_overlays=(), include_all_overlays=False):
+    """Validate inputs and publish a checked draft and transfer archive."""
     require(items, "Choose a cortical region and add a candidate first")
+    extras = _extra_maps(study, extra_overlays, include_all_overlays)
     if landmarks:
         from brainsight_head import validate_landmarks
         report = validate_landmarks(study, landmarks)
@@ -746,7 +821,7 @@ def export(study, items, landmarks, out, native=True):
     require(not dest.is_symlink() and not dest.exists(), "Transfer archive already exists")
     out.mkdir(mode=0o700, parents=True)
     try:
-        meshes = _write(study, items, landmarks, out, native)
+        meshes = _write(study, items, landmarks, out, native, extras=extras)
         if native:
             from brainsight_v21 import build
             build(out, meshes=meshes)
@@ -762,7 +837,7 @@ def export(study, items, landmarks, out, native=True):
 
 
 # Write NIfTI volumes, QC images, grid.tsv, plan.json, and READ-ME.txt into the new draft folder.
-def _write(study, items, landmarks, out, native=False):
+def _write(study, items, landmarks, out, native=False, *, extras=()):
     from brainsight_picker import grid_png, review_png, landmark_png
     sub = "sub-" + study.subject
     anatomy = sub + "_T1w.nii"
@@ -796,6 +871,37 @@ def _write(study, items, landmarks, out, native=False):
         save_nii(out / file, array, study.ref)
         plan["overlays"].append({"file": file, "name": name, "kind": kind, "min": lo, "max": hi})
 
+    def track_inputs(view, item=None):
+        sources.update(view.map_files)
+        expected.update(view.map_hash)
+        if view.map_info["map_kind"] == "rest" or (item is not None and "display_hash" in item):
+            from brainsight_cortex import display_files
+            files = display_files(view, view.key)
+            display_hash = view.hashes(files)
+            if item is not None:
+                require(item.get("display_hash") == display_hash, "Stale surface inputs")
+            sources.update(files)
+            expected.update(display_hash)
+
+    def write_map(view, name, threshold, *, extra=False):
+        record = {**view.map_info, "threshold": threshold}
+        if extra:
+            record["extra"] = True
+        unit = record["unit"]
+        if view.maximum < threshold:
+            # Preserve the source values without letting the navigator clamp
+            # the cutoff and display subthreshold voxels.
+            record["review_file"] = f"{sub}_{name}.nii"
+            save_nii(out / record["review_file"], view.z, study.ref)
+            plan["warnings"].append(
+                f"{view.key}: no voxels reach {unit} ≥ {threshold:g}. "
+                f"Saved {record['review_file']} for review without a live overlay.")
+        else:
+            # Moving down one float64 step at the peak cannot include another float32 voxel.
+            low = threshold if threshold < view.maximum else float(np.nextafter(view.maximum, 0.))
+            overlay(name, view.z, unit, low, view.maximum)
+        plan["maps"].append(record)
+
     atlas = np.zeros(study.labels.shape, np.uint8)
     lines = ["index\tFreeSurfer_ID\tparcel"]
     lut = np.zeros(2036, np.uint8)
@@ -818,8 +924,6 @@ def _write(study, items, landmarks, out, native=False):
         p = view.voxel(item["ras"])
         require(item["map_hash"] == view.map_hash and item["t1_sha256"] == study.refhash,
                 "Stale map or T1. Reload.")
-        expected.update(item["map_hash"])
-        sources.update(view.map_files)
         rest = view.map_info["map_kind"] == "rest"
         require(item["map_kind"] == view.map_info["map_kind"], "Inconsistent map type")
         if region == "custom":
@@ -843,13 +947,7 @@ def _write(study, items, landmarks, out, native=False):
         require(item.get("allow_below_threshold") is True or
                 (study.cortex[p] and float(view.z[p]) >= threshold and item["value"] >= threshold),
                 "Click within the highlighted functional ROI")
-        if rest or "display_hash" in item:
-            from brainsight_cortex import display_files
-            files = display_files(view, key)
-            sources.update(files)
-            display_hash = view.hashes(files)
-            require(item.get("display_hash") == display_hash, "Stale surface inputs")
-            expected.update(display_hash)
+        track_inputs(view, item)
         if rest:
             from brainsight_cortex import overlay as surface_values
             vals = surface_values(view, key)[0 if item["hemisphere"] == "L" else 1]
@@ -861,22 +959,7 @@ def _write(study, items, landmarks, out, native=False):
         ident = f"{n:02d}_" + (_sanitize_name(item.get("name")) or region)
         review_png(view, item, out / f"review_{ident}.png")
         if (key, threshold) not in done:
-            name = f"{n:02d}_" + _sanitize_name(key)
-            record = {**view.map_info, "threshold": threshold}
-            if view.maximum < threshold:
-                # Preserve the source values for review without letting the
-                # navigator clamp the cutoff and display subthreshold voxels.
-                record["review_file"] = f"{sub}_{name}.nii"
-                save_nii(out / record["review_file"], view.z, study.ref)
-                plan["warnings"].append(
-                    f"{key}: no voxels reach {item['unit']} ≥ {threshold:g}. "
-                    f"Saved {record['review_file']} for review without a live overlay.")
-            else:
-                # A cutoff equal to the peak includes only that peak. Moving
-                # down one float64 step cannot include another float32 voxel.
-                low = threshold if threshold < view.maximum else float(np.nextafter(view.maximum, 0.))
-                overlay(name, view.z, item["unit"], low, view.maximum)
-            plan["maps"].append(record)
+            write_map(view, f"{n:02d}_" + _sanitize_name(key), threshold)
             done.add((key, threshold))
         if region == "custom" and (key, threshold) in custom_rois:
             roi_name = custom_rois[key, threshold]
@@ -927,11 +1010,34 @@ def _write(study, items, landmarks, out, native=False):
             write_target(n, item)
         except (ValueError, OSError, KeyError, IndexError, TypeError) as exc:
             raise ValueError(f"Target {n} ({item.get('name') or item['region']}): {exc}") from exc
+    # A target may use several cutoffs. Never add its key again as an extra,
+    # even if it only produced a review image.
+    target_keys = {key for key, _ in done}
+    index = 0
+    for key, threshold, automatic in extras:
+        if key in target_keys:
+            continue
+        try:
+            view = study.for_map(key)
+        except (ValueError, OSError, nib.filebasedimages.ImageFileError) as exc:
+            if automatic and key.startswith("rest/"):
+                plan["warnings"].append(f"Skipped unavailable resting-state overlay {key}: {exc}")
+                continue
+            raise ValueError(f"Extra overlay {key}: {exc}") from exc
+        track_inputs(view)
+        index += 1
+        write_map(view, f"extra_{index:02d}_" + _sanitize_name(key), threshold, extra=True)
     (out / "grid.tsv").write_text("\n".join(nodes) + "\n")
     meshes = []
     if native:
         from brainsight_cortex import export_reconstructions
         from brainsight_v21 import reconstruction_metadata
+        # v21 enables the first live functional map, even when every target is review-only.
+        primary = next((o["name"] for o in plan["overlays"] if o["kind"] in ("z", "r")), "")
+        extra_note = "Extra overlays start unchecked"
+        if primary.startswith("extra_"):
+            plan["warnings"].append(f"All target maps are review-only. Extra overlay {primary} starts enabled.")
+            extra_note = "Other extra overlays start unchecked"
         meshes, surface_files, warnings = export_reconstructions(study)
         plan["reconstructions"] = reconstruction_metadata(meshes, nib.load(out / anatomy))
         plan["warnings"].extend(warnings)
@@ -957,7 +1063,10 @@ is recommended for live functional overlays, especially projected resting-state
 r maps. Sampling at the CSF boundary on FreeSurfer Pial can give values near
 zero. Use FreeSurfer Pial for anatomical detail when available.
 The first available functional overlay starts enabled. Paint ROIs start hidden.
-Toggle them on as needed. The separate reconstruction viewer can start with overlays hidden.
+{extra_note} in Brainsight's Overlays Inspector. Toggling
+them updates both 2D MRI slices and the 3D FreeSurfer Midthickness and
+FreeSurfer Pial surfaces when included and blending is enabled.
+The separate reconstruction viewer can start with overlays hidden.
 Brainsight samples volume overlays. Values can differ from the viewer's vertex data.
 When included, Skin is a separate scalp surface with blending off. Verify alignment before use."""
     (out / "READ-ME.txt").write_text(f"""RESEARCH DRAFT  |  {sub}  |  Brainsight 2.6b
@@ -997,6 +1106,10 @@ def main():
         "--anat-session", help="Only if the selected T1 is the GLM reference, e.g. ses-01"
     )
     parser.add_argument("--map", default=DEFAULT_MAP, help="task/contrast or rest/seed")
+    parser.add_argument("--overlay", action="append", default=[], metavar="KEY",
+                        help="Include a task/contrast or rest/seed overlay with --region. Repeat for more.")
+    parser.add_argument("--all-overlays", action="store_true",
+                        help="Include all available task and resting-state overlays with --region")
     parser.add_argument("--list", action="store_true", help="List available maps and parcel names")
     parser.add_argument("--region", action="append", help="Repeat to batch draft largest-component peaks")
     parser.add_argument("--threshold", type=float, help="Defaults to z=3.1 or r=0.3")
@@ -1008,13 +1121,12 @@ def main():
     args = parser.parse_args()
     study = Study(args.subject, args.derivatives, args.anat_session)
     if args.list:
-        keys = [*study.maps, *("rest/" + name for name in study.rest_seeds)]
-        print("\n".join(sorted(keys)), "\n", ", ".join(study.parcels))
+        print("\n".join(overlay_keys(study)), "\n", ", ".join(study.parcels))
         return
+    if (args.overlay or args.all_overlays) and not args.region:
+        parser.error("--overlay and --all-overlays require a batch export with --region")
     marks = restore(study, args.reuse_landmarks) if args.reuse_landmarks else {}
-    if args.threshold is None:
-        args.threshold = .3 if args.map.startswith("rest/") else 3.1
-    validate_threshold(args.map, args.threshold)
+    args.threshold = planning_threshold(args.map, args.threshold)
     study.select(args.map)
     if args.region:
         require(args.out, "Supply --out with --region")
@@ -1022,7 +1134,8 @@ def main():
             study.draft(r, args.threshold, spacing=args.spacing, size=args.size) for r in args.region
         ]
         confirmed = [{"name": k, "ras": v, "verified": True, "source": "manual"} for k, v in marks.items()]
-        print(export(study, items, confirmed, args.out, not args.images_only))
+        print(export(study, items, confirmed, args.out, native=not args.images_only,
+                     extra_overlays=args.overlay, include_all_overlays=args.all_overlays))
     else:
         from brainsight_picker import run
 

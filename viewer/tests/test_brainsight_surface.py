@@ -530,6 +530,7 @@ class SurfaceBridgeTests(unittest.TestCase):
         self.assertEqual(res["summary"]["targets"], 3)
         self.assertEqual(res["summary"]["grids"], 1)
         self.assertEqual(res["summary"]["landmarks"], 4)
+        self.assertEqual(res["summary"]["functional_overlays"], 1)
         self.assertTrue(Path(res["zip"]).is_file())
 
         with zipfile.ZipFile(res["zip"]) as zf:
@@ -545,6 +546,45 @@ class SurfaceBridgeTests(unittest.TestCase):
         self.assertTrue((out_dir / "grid_01_SpeechMotor_55b.png").is_file())
         self.assertTrue((out_dir / "review_02_Ctrl_RSTG.png").is_file())
         self.assertTrue((out_dir / "review_03_CustomSite.png").is_file())
+
+    def test_export_selected_task_and_rest_keys_and_live_summary(self):
+        task = "almsemanticvisual/language_gt_control"
+        rest = "rest/55b_L"
+        request = {"subject": "DEMO", "anat_session": "ses-01", "landmarks": [],
+                   "targets": [{"key": bp.DEFAULT_MAP, "region": "L-precentral", "size": 1}],
+                   "extra_overlays": [rest, {"key": bp.DEFAULT_MAP, "threshold": 7.},
+                                      {"key": task, "threshold": None}, {"key": rest, "threshold": .7}],
+                   "include_all_overlays": False}
+        out = self.tmp / "selected"
+        result = _run_json(SURFACE_CLI, "export", "--root", str(self.demo_root), "--subject", "DEMO",
+                           "--request", json.dumps(request), "--out", str(out), "--images-only")
+        self.assertEqual(result["summary"], {"subject": "DEMO", "targets": 1, "overrides": [], "grids": 0,
+                                             "landmarks": 0, "overlays": 5, "functional_overlays": 3})
+        raw = json.loads((out / "plan.json").read_text())
+        self.assertEqual([(m["key"], m["threshold"]) for m in raw["maps"]],
+                         [(bp.DEFAULT_MAP, 3.1), (rest, .3), (task, 3.1)])
+        self.assertEqual([o["kind"] for o in raw["overlays"]], ["atlas", "z", "roi", "r", "z"])
+        self.assertEqual([o["name"] for o in raw["overlays"][-2:]],
+                         ["extra_01_rest_55b_L", "extra_02_almsemanticvisual_language_gt_control"])
+        self.assertEqual(len(raw["selection"]), 1)
+        study = bp.Study("DEMO", self.deriv)
+        for overlay, key in zip(raw["overlays"][-2:], (rest, task), strict=True):
+            np.testing.assert_array_equal(nib.load(out / overlay["file"]).dataobj, study.volume(key).data)
+        self.assertEqual(len(v21._load_plan(out).overlays), 5)
+
+    def test_export_review_only_extra_is_not_counted_as_live(self):
+        request = {"targets": [{"key": bp.DEFAULT_MAP, "region": "L-precentral", "size": 1}],
+                   "extra_overlays": [{"key": "rest/55b_L", "threshold": 1.}]}
+        out = self.tmp / "review-only"
+        result = _run_json(SURFACE_CLI, "export", "--root", str(self.demo_root), "--subject", "DEMO",
+                           "--request", json.dumps(request), "--out", str(out), "--images-only")
+        self.assertEqual((result["summary"]["functional_overlays"], result["summary"]["overlays"]), (1, 3))
+        raw = json.loads((out / "plan.json").read_text())
+        extra = raw["maps"][-1]
+        self.assertEqual((extra["unit"], extra["threshold"], extra["extra"]), ("r", 1., True))
+        self.assertIn(extra["review_file"], raw["images"])
+        self.assertTrue(any("rest/55b_L" in w and "without a live overlay" in w for w in result["warnings"]))
+        self.assertEqual([o.kind for o in v21._load_plan(out).overlays], ["atlas", "z", "roi"])
 
     def test_08_pack_roundtrip(self):
         # Put an unrelated file in derivatives that should NOT be copied by pack

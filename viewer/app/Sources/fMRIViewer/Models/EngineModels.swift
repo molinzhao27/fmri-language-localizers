@@ -80,6 +80,8 @@ struct ContrastItem: Decodable, Identifiable, Sendable {
     let model: String?
 
     var id: String { key }
+    // A task map needs its native volume. A rest map is projected into the T1 grid at export.
+    var exportsVolume: Bool { kind == "rest" || hasVolume }
     var displayName: String {
         guard let model, !model.isEmpty else { return label }
         let tag: String
@@ -468,10 +470,23 @@ struct ExportTargetPayload: Encodable, Sendable {
     let vertex: Int?
 }
 
+// extra_overlays lists the map keys to export beyond those the targets use. With
+// include_all_overlays the list stays empty and the engine exports every available map.
 struct ExportRequestPayload: Encodable, Sendable {
     let t1_sha256: String
     let targets: [ExportTargetPayload]
     let landmarks: [LandmarkDTO]
+    let extra_overlays: [String]
+    let include_all_overlays: Bool
+
+    init(t1_sha256: String, targets: [ExportTargetPayload], landmarks: [LandmarkDTO],
+         extra_overlays: [String] = [], include_all_overlays: Bool = false) {
+        self.t1_sha256 = t1_sha256
+        self.targets = targets
+        self.landmarks = landmarks
+        self.extra_overlays = extra_overlays
+        self.include_all_overlays = include_all_overlays
+    }
 }
 
 struct ExportResponse: Decodable, Sendable {
@@ -482,12 +497,20 @@ struct ExportResponse: Decodable, Sendable {
     let summary: Summary
     let warnings: [String]?
 
+    // overlays counts every exported overlay, including the atlas and ROI masks.
+    // functionalOverlays counts the task and rest maps alone. Older engines omit it.
     struct Summary: Decodable, Sendable {
         let targets: Int
         let grids: Int
         let landmarks: Int
         let overlays: Int?
+        let functionalOverlays: Int?
         let overrides: [String]?
+
+        enum CodingKeys: String, CodingKey {
+            case targets, grids, landmarks, overlays, overrides
+            case functionalOverlays = "functional_overlays"
+        }
     }
 
     enum CodingKeys: String, CodingKey {

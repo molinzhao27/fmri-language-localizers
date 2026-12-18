@@ -1064,9 +1064,11 @@ def _write_store(db, template, plan, bookmarks, meshes=()):
                          NAME=f'{grid.name} ({x + 1},{y + 1})', CREATIONDATE=store.date, PARENT=parent,
                          **{'58_PARENT': store.entity('RectangularGrid')},
                          POSITION=_transform(_translation(offset)), TRANSFORM=_transform(adjustment))
-    for name, ras in plan.landmarks.items():
+    for index, (name, ras) in enumerate(plan.landmarks.items()):
         prop = store.next_pk.get('ZACTORPROPERTY', 1)
-        landmark = store.insert('LandmarkActor', TYPE=0, SHAPE=0, DEFAULTPROPERTY=prop, CREATIONDATE=store.date,
+        # Distinct monotonic timestamps give Brainsight's Registration list deterministic order.
+        landmark = store.insert('LandmarkActor', TYPE=0, SHAPE=0, DEFAULTPROPERTY=prop,
+                                CREATIONDATE=store.date + index,
                                 SIZE2D=5., SIZE3D=5., NAME=name, COLOUR=_colour_archive((1., 1., 0.)),
                                 LOCATION=_point(nib.affines.apply_affine(to_internal, ras)))
         store.actor('LandmarkProperty', DEFAULTLANDMARKACTOR=landmark)

@@ -42,7 +42,7 @@ from brainsight_sources import (
     find_surface_file as _find_surface_file, find_rest_seeds as _find_rest_seeds,
     find_surface_task_maps as _find_surface_task_maps,
 )
-from brainsight_v17 import TEMPLATE as V17_TEMPLATE
+from brainsight_v21 import TEMPLATE as V21_TEMPLATE
 from brainsight_trajectory import _compute_depth_mm as _compute_depth_mm
 
 TASK_LABELS = {
@@ -85,8 +85,8 @@ RADIOLOGICAL_VIEWS = (
 )
 
 
-def _has_v17_template() -> bool:
-    return bool(V17_TEMPLATE.is_file())
+def _has_v21_template() -> bool:
+    return bool(V21_TEMPLATE.is_file())
 
 
 def _human_task_label(task_id: str) -> str:
@@ -113,8 +113,8 @@ def _pretty_phrase(text: str) -> str:
 
 
 def _capabilities():
-    template = _has_v17_template()
-    return {"has_v17_template": template, "can_build_native": bool(
+    template = _has_v21_template()
+    return {"has_v21_template": template, "can_build_native": bool(
         template and sys.platform == "darwin" and shutil.which("swift"))}
 
 
@@ -129,7 +129,7 @@ def _digest(obj):
 
 
 def _map_hash(study, key):
-    """Opaque Swift token. plan.json retains the per-file SHA-256s separately."""
+    """Bind the Swift token to the same mesh, cortex mask and metric hashes as the draft."""
     files = cortex.display_files(study, key)
     return _digest([key, study.inputs_hash, study.map_hash, study.hashes(files)])
 
@@ -282,7 +282,7 @@ def _cortex_info(study, h, mesh, cache):
         if (path.parent.parent == cache and not any(p.is_symlink() for p in stamp)
                 and stamp == sources.fingerprint(stamp)):
             return descriptor
-    data = _mesh_data(mesh, mesh.shading(study, h), mesh.labels)
+    data = _mesh_data(mesh, mesh.shading(), mesh.labels)
     flags = cortex.vertex_flags(study, h).tobytes()
     tag = hashlib.sha256(data)
     tag.update(flags)
@@ -697,11 +697,12 @@ def _draft_target(study, entry):
     elif entry.get("ras") is not None and vertex is None and entry.get("map_hash") is not None:
         require(np.allclose(site["ras"], bp.as_ras(ras), rtol=0, atol=1e-4),
                 "Target coordinate shifted during export; re-pick the target.")
+    source_digest = _map_hash(view, key)
     if entry.get("map_hash") is not None:
-        require(entry["map_hash"] == _map_hash(view, key), "Source files changed. Reload.")
+        require(entry["map_hash"] == source_digest, "Source files changed. Reload.")
     item = view.draft(site["region"], threshold, site["ijk"], spacing, size, angle,
                       allow, entry.get("name"), site, curved=curved, trajectory=trajectory)
-    item["source_digest"] = _map_hash(view, key)
+    item["source_digest"] = source_digest
     if auto:
         item["selection"] = "region vertex peak" if key.startswith("rest/") else "largest component peak"
     return item
@@ -747,6 +748,7 @@ def cmd_export(args):
     overridden = [t["name"] for t, item in zip(plan["targets"], items) if item.get("allow_below_threshold")]
     return {"folder": str(folder), "zip": str(folder.with_name(folder.name + ".zip")),
             "has_bsproj": (folder / "DRAFT.bsproj").is_file(), "warnings": plan["warnings"],
+            "reconstructions": [r["name"] for r in plan.get("reconstructions", [])],
             "summary": {"subject": study.subject, "overrides": overridden, **{
                 name: len(plan[name]) for name in ("targets", "grids", "landmarks", "overlays")}}}
 

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -22,7 +23,7 @@ import brainsight_phantom as phantom
 import brainsight_plan as plan
 import brainsight_sources as sources
 import brainsight_surface as bridge
-import brainsight_v17 as v17
+import brainsight_v21 as v21
 
 FC = "rest/55b_L"
 TASK = plan.DEFAULT_MAP
@@ -68,7 +69,7 @@ class EngineRegressions(unittest.TestCase):
         folder = Path(result["folder"])
         return folder, json.loads((folder / "plan.json").read_text()), result
 
-    def test_fc_peak_clicked_vertex_grid_projection_and_v17(self):
+    def test_fc_peak_clicked_vertex_grid_projection_and_v21(self):
         peak = self.pick(FC, peak_in_region="L-precentral", size=5, spacing=6., angle=37.)
         self.assertEqual(peak["unit"], "r")
         self.assertEqual(peak["map_kind"], "rest")
@@ -124,7 +125,7 @@ class EngineRegressions(unittest.TestCase):
         roi = next(o for o in raw["overlays"] if o["kind"] == "roi")
         np.testing.assert_array_equal(np.asarray(nib.load(folder / roi["file"]).dataobj),
                                       (self.study.labels == 1024) & (data >= .3))
-        proj = v17._load_plan(folder)
+        proj = v21._load_plan(folder)
         grid = proj.grids[0]
         np.testing.assert_allclose(grid.axes, peak["axes"])
         self.assertEqual(grid.size, 5)
@@ -172,6 +173,148 @@ class EngineRegressions(unittest.TestCase):
         save_shape(pair[0], [0., .5])
         with self.assertRaisesRegex(ValueError, "vertex count"):
             bridge.cmd_overlay(args(root, cache=self.tmp / "mismatch", map=FC))
+
+    def test_missing_seed_mask_warns_at_pick_and_export(self):
+        root = self.copy_data()
+        (root / "rest/sub-DEMO/sub-DEMO_seed_masks.npz").unlink()
+        pick = bridge.Worker().run("pick", dict(self.common, root=str(root), map=FC,
+                                                peak_in_region="L-precentral", size=1))
+        warning = ("Seed membership is unknown because the seed mask file is missing; "
+                   "the peak may lie inside the seed.")
+        self.assertIsNone(pick["in_seed"])
+        self.assertIn(warning, pick["warnings"])
+        folder, raw, report = self.export([target(pick)], root=root)
+        self.assertIn(warning, raw["selection"][0]["warnings"])
+        self.assertIn(warning, " ".join(report["warnings"]))
+        self.assertIn(warning, (folder / "READ-ME.txt").read_text())
+
+    def test_narrow_and_empty_rest_windows_preserve_signed_map_and_threshold(self):
+        peak = self.pick(FC, peak_in_region="L-precentral")
+        volume = self.study.volume(FC)
+        narrow = volume.maximum - .0001
+        folder, raw, report = self.export([
+            target(peak, threshold=narrow, allow_below_threshold=True),
+            target(peak, threshold=1., allow_below_threshold=True),
+        ])
+        checked = v21._load_plan(folder)
+        live, = [o for o in checked.overlays if o.kind == "r"]
+        self.assertEqual((live.low, live.high), (narrow, volume.maximum))
+        self.assertEqual([m["threshold"] for m in raw["maps"]], [narrow, 1.])
+        review = folder / raw["maps"][1]["review_file"]
+        self.assertEqual(plan.sha(live.path), plan.sha(review))
+        self.assertLess(np.min(nib.load(review).dataobj), 0.)
+        self.assertTrue(any("without a live overlay" in w for w in report["warnings"]))
+
+    def test_volume_task_pick_with_unilateral_pial_and_bilateral_metrics(self):
+        root = self.copy_data()
+        # Both statistics still exist, but the right geometry is missing.
+        for h in "LR":
+            save_shape(root / f"firstlevel/sub-DEMO/surface/production/sprod_gt_evsem_stat-z_hemi-{h}.shape.gii",
+                       np.full(len(cortex.hemisphere(self.study, h).mid), 2.))
+        sources.find_surface_file(root, "DEMO", "R", "pial", "ses-01").unlink()
+        w = bridge.Worker()
+        kw = dict(self.common, root=str(root), map=TASK, size=1)
+        peak = w.run("pick", dict(kw, peak_in_region="L-precentral"))
+        self.assertIn(TASK, w.study.surface_maps)
+        self.assertTrue(peak["volume_in_roi"])
+        self.assertIsNone(peak["surface_value"])
+        self.assertEqual(peak["value"], peak["z_volume"])
+        self.assertNotIn("R", w.study.hemispheres)
+        clicked = w.run("pick", dict(kw, ras=peak["ras"]))
+        self.assertEqual(clicked["value"], peak["value"])
+        self.assertEqual(clicked["map_hash"], peak["map_hash"])
+        _, raw, _ = self.export([target(peak)], root=root)
+        self.assertEqual(raw["selection"][0]["source_digest"], peak["map_hash"])
+        self.assertIsNone(raw["selection"][0]["surface_value"])
+        # An explicit vertex comparison and a rest projection both need the native pair.
+        with self.assertRaisesRegex(ValueError, "missing native R pial"):
+            w.run("pick", dict(kw, hemisphere="L", vertex=peak["surface_vertex"]))
+        with self.assertRaisesRegex(ValueError, "missing native R pial"):
+            w.run("pick", dict(kw, map=FC, peak_in_region="L-precentral"))
+
+    def test_cortex_mask_is_bound_to_cold_selection_meshes_and_final_rehash(self):
+        root = self.copy_data()
+        pial = sources.find_surface_file(root, "DEMO", "L", "pial", "ses-01")
+        mask = pial.with_name(pial.name.replace("pial.surf.gii", "desc-cortex_mask.label.gii"))
+        data = np.ones(len(cortex.hemisphere(self.study, "L").mid), dtype=np.int32)
+        gii = nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(data, intent="NIFTI_INTENT_LABEL")])
+        nib.save(gii, mask)
+        kw = dict(self.common, root=str(root), map=TASK, size=1, peak_in_region="L-precentral")
+        worker = bridge.Worker()
+        picked = worker.run("pick", kw)
+        study = worker.study
+        self.assertIn(mask, study.hemispheres["L"].files)
+        key, original = study.source_key(mask), plan.sha(mask)
+        entry = target(picked)
+        item = bridge._draft_target(study, entry)
+        self.assertEqual(item["display_hash"][key], original)
+        folder = self.tmp / "mask-provenance"
+        folder.mkdir()
+        plan._write(study, [item], [], folder, native=True)
+        raw = json.loads((folder / "plan.json").read_text())
+        self.assertEqual(raw["sources"][key], original)
+        self.assertEqual(raw["selection"][0]["display_hash"][key], original)
+        checked = v21._load_plan(folder)
+        cortical = [m for m in checked.reconstructions if m["kind"].startswith("cortex_")]
+        self.assertEqual([m["sources"][key] for m in cortical], [original, original])
+        raw["reconstructions"][0]["sources"].pop(key)
+        with self.assertRaisesRegex(ValueError, "missing or ambiguous L cortex mask"):
+            v21._reconstructions(raw)
+
+        gii.darrays[0].data[0] = 0
+        nib.save(gii, mask)
+        fresh = bridge.Worker().run("pick", kw)
+        self.assertNotEqual(picked["map_hash"], fresh["map_hash"])
+        with self.assertRaisesRegex(ValueError, "Source files changed"):
+            self.export([entry], root=root)
+        # A warm Study has cached the original digest. The final disk read must
+        # independently detect the change even without the worker's file stamps.
+        out = self.tmp / "stale-mask"
+        with self.assertRaisesRegex(ValueError, "Source files changed"):
+            plan.export(study, [item], [], out, native=False)
+        self.assertFalse(out.exists())
+        self.assertFalse(out.with_suffix(".zip").exists())
+
+    def test_native_batch_rehashes_surface_inputs_before_publication(self):
+        root = self.copy_data()
+        study = plan.Study("DEMO", root, "ses-01")
+        study.select(TASK)
+        item = study.draft("L-precentral", 3.1, size=1)
+        self.assertNotIn("display_hash", item)
+        cortex.hemisphere(study, "R")
+        path = sources.find_surface_file(root, "DEMO", "R", "midthickness", "ses-01")
+        gii = nib.load(path)
+        gii.darrays[0].data[0, 0] += .125
+        nib.save(gii, path)
+        folder = self.tmp / "stale cortex"
+        with patch.object(v21, "build") as writer, self.assertRaisesRegex(ValueError, "Source files changed"):
+            plan.export(study, [item], [], folder, native=True)
+        writer.assert_not_called()
+        self.assertFalse(folder.exists())
+        self.assertFalse(folder.with_suffix(".zip").exists())
+
+    @unittest.skipUnless(sys.platform == "darwin" and v21.TEMPLATE.is_file() and shutil.which("swift"),
+                         "requires the Mac v21 template and Swift")
+    def test_partial_native_exports_report_omissions_and_keep_skin(self):
+        root = self.copy_data()
+        request = {"targets": [{"key": TASK, "region": "L-precentral", "size": 1}]}
+        for missing, expected, warning in (
+            ("midthickness", ["FreeSurfer Pial", "Skin"], "Missing measured midthickness or white surface for R"),
+            ("pial", ["Skin"], "Missing native pial surface for R"),
+        ):
+            with self.subTest(missing=missing):
+                sources.find_surface_file(root, "DEMO", "R", missing, "ses-01").unlink()
+                folder = self.tmp / ("without-" + missing)
+                report = bridge.cmd_export(args(root, request=request, out=folder, images_only=False))
+                raw = json.loads((folder / "plan.json").read_text())
+                self.assertEqual(report["reconstructions"], expected)
+                self.assertEqual([r["name"] for r in raw["reconstructions"]], expected)
+                self.assertEqual(report["warnings"], raw["warnings"])
+                self.assertIn(warning, " ".join(report["warnings"]))
+                self.assertIn(warning, (folder / "READ-ME.txt").read_text())
+                counts = v21.validate(folder)
+                self.assertEqual((counts["reconstructions"], counts["overlays"], counts["rois"]),
+                                 (len(expected), 2, 1))
 
     def test_no_silent_substitution_or_override(self):
         for key in ("rest/missing", "unknown/map", None):
@@ -491,7 +634,11 @@ class EngineRegressions(unittest.TestCase):
         folder = self.tmp / "asymmetric"
         result = phantom.phantom(folder, native=False)
         self.assertEqual(result["grid_nodes"], 18)
-        proj = v17._load_plan(folder)
+        proj = v21._load_plan(folder)
+        stats = next(o for o in proj.overlays if o.kind == "z")
+        self.assertEqual((stats.low, stats.high), (3., 7.))
+        self.assertEqual(np.max(nib.load(stats.path).dataobj), 8.)
+        self.assertEqual(next(o.low for o in proj.overlays if o.kind == "atlas"), .5)
         grid = proj.grids[1]
         np.testing.assert_allclose(grid.axes, plan.axes_from_normal([-.8, 0, .6]))
         anatomy = nib.load(proj.anatomy)

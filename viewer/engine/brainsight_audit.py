@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Offline checks for a synthetic Brainsight 2.3.12 capture and trusted local exports."""
+"""Offline checks for a synthetic Brainsight 2.6b capture and trusted local exports."""
 
 import argparse
 from contextlib import closing
+from itertools import zip_longest
 import json
 from pathlib import Path
 import shutil
@@ -18,7 +19,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 
 from brainsight_plan import require, sha
-import brainsight_v17 as bs
+import brainsight_v21 as bs
 
 
 # Display regression tolerance in pixels at the capture's native resolution.
@@ -104,18 +105,32 @@ def check_capture(folder, capture):
 
 
 def compare_stores(master, local):
-    """Require the same schema and row values except for replacement file bookmarks."""
+    """Compare every row except replacement bookmarks, streaming large v21 archives."""
     with closing(bs._open_readonly(master)) as a, closing(bs._open_readonly(local)) as b:
         schema = "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
         require(list(a.execute(schema)) == list(b.execute(schema)), "Relink changed schema")
         tables = [row[1] for row in a.execute(schema) if row[0] == "table"]
         for name in tables:
             quoted = '"' + name.replace('"', '""') + '"'
-            sql = f"SELECT * FROM {quoted} ORDER BY rowid"
-            if name == "ZFILEREFERENCE":
-                cols = [c[1] for c in a.execute(f"PRAGMA table_info({quoted})") if c[1] != "ZBOOKMARK"]
-                sql = f"SELECT {','.join(cols)} FROM {quoted} ORDER BY rowid"
-            require(list(a.execute(sql)) == list(b.execute(sql)), f"Relink changed data in {name}")
+            columns = [c[1] for c in a.execute(f"PRAGMA table_info({quoted})")
+                       if (name, c[1]) != ("ZFILEREFERENCE", "ZBOOKMARK")]
+            blobs = [c for c in columns if c in ("ZMESH", "ZSTRUCTUREDGRID1")]
+            fields = ["rowid"]
+            for col in columns:
+                ident = '"' + col.replace('"', '""') + '"'
+                fields.append(f"length({ident}) AS {ident}" if col in blobs else ident)
+            sql = f"SELECT {','.join(fields)} FROM {quoted} ORDER BY rowid"
+            reason = f"Relink changed data in {name}"
+            for before, after in zip_longest(a.execute(sql), b.execute(sql)):
+                require(before == after, reason)
+                for col in blobs:
+                    if before[col] is None:
+                        continue
+                    with a.blobopen(name, col, before[0], readonly=True) as left, \
+                            b.blobopen(name, col, after[0], readonly=True) as right:
+                        while chunk := left.read(1024 * 1024):
+                            require(chunk == right.read(len(chunk)), reason)
+                        require(not right.read(1), reason)
         return len(tables)
 
 

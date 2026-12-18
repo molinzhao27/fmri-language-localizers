@@ -1,10 +1,11 @@
 """Real line protocol, cache invalidation, latency and the Swift decoding boundary."""
 from argparse import Namespace
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import plistlib
 import select
 import shutil
 import statistics
@@ -16,10 +17,18 @@ import unittest
 from unittest.mock import patch
 
 import nibabel as nib
+import numpy as np
 
+import brainsight_audit as audit
 import brainsight_plan as plan
 import brainsight_surface as bridge
 import brainsight_sources as sources
+import brainsight_v21 as v21
+
+if __package__:
+    from .test_brainsight_v21 import decode_rrmesh
+else:
+    from test_brainsight_v21 import decode_rrmesh
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "app/Sources/fMRIViewer/Models"
@@ -112,6 +121,92 @@ class WorkerTests(unittest.TestCase):
             bridge.serve(request, stream)
         self.assertEqual(json.loads(stream.getvalue()), {"id": "test", "ok": True, "result": {"test": 1}})
         self.assertIn("diagnostic", stderr.getvalue())
+
+    def test_worker_discovery_and_load_agree_on_native_export(self):
+        discovery = self.worker.run("discover", {"root": str(self.root)})
+        template = v21.TEMPLATE.is_file()
+        for reply in (discovery, self.load):
+            self.assertIs(reply["has_v21_template"], template)
+            self.assertIs(reply["can_build_native"], template and sys.platform == "darwin" and bool(shutil.which("swift")))
+
+    @unittest.skipUnless(sys.platform == "darwin" and v21.TEMPLATE.is_file() and shutil.which("swift"),
+                         "requires the Mac v21 template and Swift")
+    def test_native_worker_export_matches_gifti_skin_and_functional_overlays(self):
+        request = {"t1_sha256": self.load["t1_sha256"], "targets": [
+            {"name": "Task", "key": plan.DEFAULT_MAP, "region": "L-precentral", "size": 3, "spacing": 6.,
+             "curved": True, "trajectory": True, "angle": 35.},
+            {"name": "FC", "key": FC, "region": "L-precentral", "size": 1},
+        ]}
+        folder = self.tmp / "native worker export"
+        report = self.worker.run("export", dict(self.args, request=request, out=str(folder), images_only=False))
+        names = ["FreeSurfer Midthickness", "FreeSurfer Pial", "Skin"]
+        self.assertIs(report["has_bsproj"], True)
+        self.assertEqual(report["reconstructions"], names)
+        raw = json.loads((folder / "plan.json").read_text())
+        self.assertEqual([m["name"] for m in raw["reconstructions"]], names)
+        self.assertEqual([m["kind"] for m in raw["reconstructions"]], ["cortex_midthickness", "cortex_pial", "skin"])
+        self.assertEqual(report["warnings"], raw["warnings"])
+        self.assertTrue(any("seed mask" in warning for warning in report["warnings"]))
+        self.assertEqual([o["kind"] for o in raw["overlays"]], ["atlas", "z", "roi", "r", "roi"])
+        self.assertEqual({p.suffix for p in folder.iterdir()} & {".gii", ".bin", ".vtk", ".stl"}, set())
+        images = self.worker.run("export", dict(self.args, request=request, out=str(self.tmp / "same images"),
+                                                images_only=True))
+        self.assertEqual(images["reconstructions"], [])
+        image_plan = json.loads((Path(images["folder"]) / "plan.json").read_text())
+        for key in ("images", "overlays", "targets", "grids", "selection"):
+            self.assertEqual(raw[key], image_plan[key], key)
+        project = v21._load_plan(folder)
+        with closing(v21._open_readonly(folder / v21.DRAFT)) as db:
+            rows = db.execute("SELECT * FROM ZRECONSTRUCTION ORDER BY Z_PK")
+            for row, meta in zip(rows, project.reconstructions, strict=True):
+                self.assertEqual((row["ZNAME"], row["Z_ENT"], row["ZTYPE"]), (meta["name"], 48, 2))
+                self.assertEqual(row["ZSHOULDBLEND"], int(meta["kind"] != "skin"))
+                self.assertTrue(meta["sources"].items() <= raw["sources"].items())
+                self.assertIn(self.load["t1_sha256"], meta["sources"].values())
+                verts, faces, normals = decode_rrmesh(self, row["ZMESH"], meta, project.world)
+                if meta["kind"] == "skin":
+                    self.assertEqual(meta["hemispheres"], {})
+                    desc = self.load["skin"]
+                    n, f = desc["n_verts"], desc["n_faces"]
+                    blob = Path(desc["path"]).read_bytes()
+                    expected = np.frombuffer(blob, "<f4", 3*n, 8).reshape(n, 3)
+                    self.assertEqual(np.linalg.norm(verts - expected, axis=1).max(), 0.0)
+                    np.testing.assert_array_equal(faces, np.frombuffer(blob, "<u4", 3*f, 8 + 24*n).reshape(f, 3))
+                    np.testing.assert_allclose(normals, np.frombuffer(blob, "<f4", 3*n, 8 + 12*n).reshape(n, 3),
+                                               rtol=0, atol=1e-7)
+                    continue
+                kind = meta["kind"].removeprefix("cortex_")
+                for h in "LR":
+                    part = meta["hemispheres"][h]
+                    self.assertEqual(part["method"], kind)
+                    path = sources.find_surface_file(self.root, "DEMO", h, kind, "ses-01")
+                    self.assertEqual(meta["sources"][path.relative_to(self.root).as_posix()], plan.sha(path))
+                    coords, triangles = nib.load(path).darrays
+                    first, end = part["vertex_range"]
+                    self.assertEqual(np.linalg.norm(verts[first:end] - coords.data, axis=1).max(), 0.0)
+                    np.testing.assert_array_equal(faces[slice(*part["face_range"])] - first, triangles.data)
+
+            users = db.execute("SELECT d.*, p.ZVISIBILITY, p.ZTHRESHOLDMIN AS low, p.ZTHRESHOLDMAX AS high, "
+                               "p.ZLOOKUPTABLE, f.ZLASTKNOWNDISPLAYNAME FROM ZDATASET d "
+                               "JOIN ZACTORPROPERTY p ON p.Z_PK=d.ZDEFAULTPROPERTY "
+                               "JOIN ZFILEREFERENCE f ON f.ZDATASET=d.Z_PK WHERE d.ZTYPE=1 ORDER BY d.ZLAYER")
+            for row, overlay in zip(users, (o for o in raw["overlays"] if o["kind"] != "roi"), strict=True):
+                self.assertEqual((row["ZNAME"], row["ZLASTKNOWNDISPLAYNAME"]), (overlay["name"], overlay["file"]))
+                self.assertEqual((row["Z_ENT"], row["ZREGISTRATIONTYPE"]), (28, 1))
+                self.assertEqual((row["low"], row["high"]), (overlay["min"], overlay["max"]))
+                self.assertEqual(row["ZVISIBILITY"], int(overlay["kind"] == "z"))
+                lut = plistlib.loads(row["ZLOOKUPTABLE"])["$objects"]
+                expected = "atlas" if overlay["kind"] == "atlas" else "hot"
+                self.assertEqual(lut[lut[1]["com.rogue-research.uuid"].data], f"com.rogue-research.{expected}Lut")
+                np.testing.assert_array_equal(v21._read_transform(row["ZCACHEDWORLDTRANSFORM"]), project.world)
+                np.testing.assert_array_equal(v21._read_transform(row["ZREGISTRATIONTRANSFORM"]), np.eye(4))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ZSCENE").fetchone()[0], 38)
+        transfer = audit.check_transfer(folder)
+        self.assertEqual((transfer["tables_checked"], transfer["resolved_files"], transfer["reconstructions"]),
+                         (64, 4, 3))
+        self.assertEqual((transfer["overlays"], transfer["rois"], transfer["grid_nodes"]), (3, 2, 9))
+        self.assertEqual(transfer["archive_sha256"], plan.sha(Path(report["zip"])))
+        self.assertFalse((folder / "LOCAL-DRAFT.bsproj").exists())
 
     def test_repeat_end_to_end_latency(self):
         def measure(cmd, args, limit):
@@ -222,6 +317,8 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(self.check["can_export"])
         report = self.worker.run("export", dict(self.args, request=req, images_only=True,
                                                 out=str(self.tmp / "swift_export")))
+        self.assertEqual(report["reconstructions"], [])
+        self.assertFalse(report["has_bsproj"])
         folder = Path(report["folder"])
         raw = json.loads((folder / "plan.json").read_text())
         self.assertEqual(report["summary"]["landmarks"], 4)

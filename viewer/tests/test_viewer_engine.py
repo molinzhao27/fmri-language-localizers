@@ -18,11 +18,15 @@ import nibabel as nib
 import numpy as np
 
 import brainsight_catalog as catalog
+import brainsight_cortex as cortex
+import brainsight_plan as plan
 import brainsight_sources as sources
 import brainsight_surface as bridge
+import brainsight_v21 as v21
 
 ROOT = Path(__file__).resolve().parents[2]
-PIPELINE = ROOT / ".venv/bin/python"
+# Worktrees may use a separate analysis environment for the two Nilearn checks.
+PIPELINE = Path(os.environ.get("FMRI_ANALYSIS_PYTHON", ROOT / ".venv/bin/python"))
 KEY = "production/sprod_gt_evsem"
 VERSIONS = ["block", "blockVolume", "runT", "smoothed", "surface", "unsmoothed"]
 SEED = "rest/55b_L"
@@ -111,6 +115,56 @@ class ViewerTests(unittest.TestCase):
 
     def inspect(self, vertex, key=KEY, h="L", sign=1):
         return self.worker.run("inspect", dict(self.common, hemisphere=h, vertex=vertex, map=key, sign=sign))
+
+    def test_native_surfaces_exclude_display_fallbacks(self):
+        for kind in ("midthickness", "white"):
+            (self.anat / f"sub-X_ses-02_hemi-R_{kind}.surf.gii").unlink()
+        study = plan.Study("X", self.deriv)
+        right = cortex.hemisphere(study, "R")
+        self.assertTrue(right.native)
+        self.assertFalse(right.measured_mid)
+        meshes, _, warnings = cortex.export_reconstructions(study)
+        self.assertEqual([m.name for m in meshes], ["FreeSurfer Pial"])
+        self.assertRegex(" ".join(warnings), "Midthickness omitted.*Missing measured.*for R")
+        self.assertTrue(any("Skin reconstruction unavailable" in w for w in warnings))
+        (self.anat / "sub-X_ses-02_hemi-R_pial.surf.gii").unlink()
+        study = plan.Study("X", self.deriv)
+        # Exercise a warm viewer that has already generated its surrogate.
+        self.assertFalse(cortex.hemisphere(study, "R").native)
+        meshes, files, warnings = cortex.export_reconstructions(study)
+        self.assertEqual(meshes, [])
+        self.assertFalse(any("_hemi-R_" in f.name for f in files))
+        self.assertRegex(" ".join(warnings), "Midthickness and FreeSurfer Pial omitted.*native pial surface for R")
+
+    def test_native_midthickness_uses_measured_or_pial_white_average(self):
+        # Move the supplied left mid away from the midpoint to distinguish the two paths.
+        path = self.anat / "sub-X_ses-02_hemi-L_midthickness.surf.gii"
+        gii = nib.load(path)
+        gii.darrays[0].data[:, 2] += .25
+        nib.save(gii, path)
+        (self.anat / "sub-X_ses-02_hemi-R_midthickness.surf.gii").unlink()
+        study = plan.Study("X", self.deriv)
+        meshes, files, warnings = cortex.export_reconstructions(study)
+        self.assertEqual([m.name for m in meshes], ["FreeSurfer Midthickness", "FreeSurfer Pial"])
+        self.assertFalse(any("FreeSurfer" in warning for warning in warnings))
+        mid, pial = meshes
+        for side, method, start in (("L", "midthickness", 0), ("R", "pial_white_average", 8)):
+            self.assertEqual(mid.hemispheres[side]["method"], method)
+            self.assertEqual(pial.hemispheres[side]["method"], "pial")
+            self.assertEqual(mid.hemispheres[side]["vertex_range"], [start, start + 8])
+            source = self.anat / f"sub-X_ses-02_hemi-{side}_white.surf.gii"
+            self.assertIn(source, files)
+            self.assertEqual(mid.sources[study.source_key(source)], plan.sha(source))
+            white = nib.load(source).darrays[0].data
+            average = (pial.verts[start:start + 8] + white) / 2
+            expected = gii.darrays[0].data if side == "L" else average
+            np.testing.assert_array_equal(mid.verts[start:start + 8], expected)
+        metadata = v21.reconstruction_metadata(meshes, study.ref)
+        manifest = {"subject": "X", "sources": mid.sources, "t1_sha256": study.refhash, "reconstructions": metadata}
+        self.assertEqual(v21._reconstructions(manifest), metadata)
+        metadata[0]["hemispheres"]["R"]["method"] = "midthickness"
+        with self.assertRaisesRegex(ValueError, "inconsistent R measurement method"):
+            v21._reconstructions(manifest)
 
     def test_catalog_and_defaults(self):
         for h in "LR":

@@ -1,20 +1,25 @@
 """Regression checks for offline display measurements and the Mac transfer workflow."""
 
+from contextlib import closing
 from pathlib import Path
+import plistlib
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 
+import nibabel as nib
 import numpy as np
+from PIL import Image
 
 import brainsight_audit as audit
 from brainsight_phantom import phantom
 from brainsight_plan import DEFAULT_DERIV, sha
 
 TEST_ROOT = DEFAULT_DERIV / "brainsight"
-CAPTURE = TEST_ROOT / "geometry-opening.png"
+CAPTURE = TEST_ROOT / "geometry-opening-v21.png"
 
 
 class DisplayTests(unittest.TestCase):
@@ -31,59 +36,138 @@ class DisplayTests(unittest.TestCase):
             with self.subTest(points=points), self.assertRaises(ValueError):
                 audit.match(sites, points)
 
-    @unittest.skipUnless(CAPTURE.exists(), "requires saved 2.3.12 screenshot")
-    def test_saved_opening(self):
-        result = audit.check_capture(TEST_ROOT / "geometry-test", CAPTURE)
+    def check_opening(self, folder, path):
+        result = audit.check_capture(folder, path)
         self.assertEqual(result["views"]["transverse"]["locations"], 9)
         self.assertEqual(result["views"]["coronal"]["locations"], 1)
         for view in result["views"].values():
             self.assertLess(view["max_px"], 1.0)
+            self.assertLess(view["crosshair_error_px"], 1.0)
+
+    def test_synthetic_opening_measurement(self):
+        # A pixel fixture for the detector, independent of any navigator capture.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "geometry"
+            phantom(folder, native=False)
+            image = nib.load(folder / "test_anatomy.nii")
+            data = np.asarray(image.dataobj)
+            view = np.zeros((1200, 1800, 3), np.uint8)
+            grid = [(-31 + 8*i - 6*j, 17 + 6*i + 8*j) for i in (-1, 0, 1) for j in (-1, 0, 1)]
+            for column, (section, axes, sites) in enumerate((
+                (data[72, :, :], [1, 2], []), (data[:, 96, :], [0, 2], [(24, -16)]),
+                (data[:, :, 72], [0, 1], grid),
+            )):
+                body = (section[::-1, ::-1].T > 0).repeat(3, 0).repeat(3, 1)
+                height, width = body.shape
+                left = 600 * column + 5
+                panel = view[5:5 + height, left:left + width]
+                panel[body] = 25
+                panel[height // 2, :] = panel[:, width // 2] = (0, 255, 0)
+                y, x = np.ogrid[:height, :width]
+                for site in sites:
+                    i, j = np.array(site) - image.affine[axes, 3]
+                    px, py = width - 2 - 3*i, height - 2 - 3*j
+                    panel[(x - px)**2 + (y - py)**2 <= 25] = (255, 0, 0)
+            path = folder / "synthetic.png"
+            Image.fromarray(view).save(path)
+            self.check_opening(folder, path)
+
+    @unittest.skipUnless(CAPTURE.is_file(), "requires a fresh Brainsight 2.6b Targets screenshot")
+    def test_saved_opening(self):
+        self.check_opening(TEST_ROOT / "geometry-test", CAPTURE)
 
 
 class TransferTests(unittest.TestCase):
+    def check_phantom_alignment(self, folder, store):
+        # Decode the transferred poles independently using the known phantom origin.
+        with closing(sqlite3.connect(store)) as db:
+            (blob, blend), = db.execute("SELECT ZMESH, ZSHOULDBLEND FROM ZRECONSTRUCTION WHERE Z_ENT=48 AND ZTYPE=2")
+        self.assertEqual(blend, 1)
+        archive = plistlib.loads(blob)
+        objects = archive["$objects"]
+        header = objects[archive["$top"]["root"].data]
+        points = np.frombuffer(objects[header["points"].data], "<f8").reshape(-1, 3)
+        ras = [72., 73., -59.] + points * [-1., -1., 1.]
+        poles = np.array([[-31., 17., 13.], [24., -23., -16.]])
+        for pole in poles:
+            self.assertEqual(np.count_nonzero(np.all(ras == pole, axis=1)), 1)
+        for name, values in (("test_anatomy", [1000, 1000]), ("TestAtlas", [1, 2]),
+                             ("TestZ", [5, 8]), ("LeftSphere", [1, 0])):
+            image = nib.load(folder / (name + ".nii"))
+            voxels = nib.affines.apply_affine(np.linalg.inv(image.affine), poles)
+            np.testing.assert_array_equal(voxels, voxels.astype(int))
+            np.testing.assert_array_equal(np.asarray(image.dataobj)[tuple(voxels.astype(int).T)], values)
+
     def test_only_bookmark_changes_are_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
             a, b = [Path(tmp).resolve() / name for name in ("orig", "moved")]
             for path in (a, b):
-                with sqlite3.connect(path) as db:
-                    db.execute("CREATE TABLE ZFILEREFERENCE(Z_PK INTEGER PRIMARY KEY, ZBOOKMARK BLOB, ZNAME TEXT)")
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("CREATE TABLE ZFILEREFERENCE(Z_PK INTEGER PRIMARY KEY, ZBOOKMARK BLOB, "
+                               "ZLASTKNOWNDISPLAYNAME TEXT)")
                     db.execute("INSERT INTO ZFILEREFERENCE VALUES(1, ?, 'image')", (path.name.encode(),))
-                db.close()
             self.assertEqual(audit.compare_stores(a, b), 1)
-            with sqlite3.connect(b) as db:
-                db.execute("UPDATE ZFILEREFERENCE SET ZNAME='different'")
-            db.close()
+            with closing(sqlite3.connect(b)) as db, db:
+                db.execute("UPDATE ZFILEREFERENCE SET ZLASTKNOWNDISPLAYNAME='different'")
             with self.assertRaisesRegex(ValueError, "changed data"):
                 audit.compare_stores(a, b)
 
-    @unittest.skipUnless(sys.platform == "darwin" and audit.bs.TEMPLATE.is_file(), "requires Mac v17 template")
+    def test_same_length_mesh_and_paint_edits_beyond_first_chunk_are_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original, local = Path(tmp) / "original", Path(tmp) / "local"
+            fields = (("ZRECONSTRUCTION", "ZMESH"), ("ZDATASET", "ZSTRUCTUREDGRID1"))
+            with closing(sqlite3.connect(original)) as db, db:
+                for table, field in fields:
+                    db.execute(f"CREATE TABLE {table}(Z_PK INTEGER PRIMARY KEY, {field} BLOB)")
+                    db.execute(f"INSERT INTO {table} VALUES(1, zeroblob(?))", (1024 * 1024 + 17,))
+            for table, field in fields:
+                shutil.copyfile(original, local)
+                self.assertEqual(audit.compare_stores(original, local), 2)
+                with closing(sqlite3.connect(local)) as db, db, db.blobopen(table, field, 1) as blob:
+                    blob.seek(-1, 2)
+                    blob.write(b"x")
+                with self.subTest(table=table), self.assertRaisesRegex(ValueError, f"changed data in {table}"):
+                    audit.compare_stores(original, local)
+
+    @unittest.skipUnless(sys.platform == "darwin" and audit.bs.TEMPLATE.is_file() and shutil.which("swift"),
+                         "requires the Mac v21 template and Swift")
     def test_transfer_and_relink_refusals(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve() / "transfer test"
-            phantom(folder)
+            expected = phantom(folder, embedded=True)
             report = audit.check_transfer(folder)
             self.assertEqual(report["resolved_files"], 3)
             self.assertEqual(report["grid_nodes"], 18)
+            self.assertEqual(report["reconstructions"], 1)
+            self.assertEqual(report["tables_checked"], 64)
             local = folder / "LOCAL-DRAFT.bsproj"
             self.assertFalse(local.exists())
+            master_hash = sha(folder / "DRAFT.bsproj")
             moved = Path(tmp).resolve() / "moved copy"
             folder.rename(moved)
             with self.assertRaisesRegex(RuntimeError, "resolve"):
                 audit.bs.validate(moved)
             subprocess.run(["/bin/bash", str(moved / "Relink.command")], capture_output=True, check=True, timeout=120)
-            self.assertEqual(audit.bs.validate(moved, "LOCAL-DRAFT.bsproj")["grid_nodes"], 18)
-            (moved / "LOCAL-DRAFT.bsproj").unlink()
+            relinked = moved / local.name
+            self.assertEqual(audit.bs.validate(moved, relinked.name), expected)
+            self.assertEqual(audit.compare_stores(moved / "DRAFT.bsproj", relinked), 64)
+            self.check_phantom_alignment(moved, relinked)
+            with closing(sqlite3.connect(relinked)) as db, db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM ZFILEREFERENCE").fetchone()[0], 3)
+                db.execute("UPDATE ZRECONSTRUCTION SET ZMESH=zeroblob(length(ZMESH)) WHERE Z_ENT=48")
+            with self.assertRaisesRegex(ValueError, "changed data in ZRECONSTRUCTION"):
+                audit.compare_stores(moved / "DRAFT.bsproj", relinked)
+            relinked.unlink()
             moved.rename(folder)
             command = ["/bin/bash", str(folder / "Relink.command")]
-            master_hash = sha(folder / "DRAFT.bsproj")
             with (folder / "TestZ.nii").open("ab") as stream:
                 stream.write(b"extra bytes")
-            failure = subprocess.run(command, capture_output=True, timeout=20)
+            failure = subprocess.run(command, capture_output=True, timeout=20, check=False)
             self.assertNotEqual(failure.returncode, 0)
             self.assertIn(b"TestZ.nii: FAILED", failure.stdout)
             self.assertFalse(local.exists())
             local.write_bytes(b"existing project")
-            refusal = subprocess.run(command, capture_output=True, timeout=20)
+            refusal = subprocess.run(command, capture_output=True, timeout=20, check=False)
             self.assertNotEqual(refusal.returncode, 0)
             self.assertIn(b"already exists", refusal.stdout)
             self.assertEqual(local.read_bytes(), b"existing project")

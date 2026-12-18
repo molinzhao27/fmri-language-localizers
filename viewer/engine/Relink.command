@@ -1,6 +1,7 @@
 #!/bin/bash
-# Optional offline helper for a transferred, unmodified Brainsight 2.3.12 bundle.
-# Writes a new copy, changing only the file-reference bookmarks. No GUI actions.
+# Optional offline helper for a transferred, unmodified Brainsight 2.6b bundle.
+# Only anatomy and user overlays have file bookmarks. Embedded surfaces and
+# paint segmentations stay byte-for-byte intact in the new copy.
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
@@ -12,7 +13,7 @@ fi
 # Verify every transferred file against SHA256SUMS before touching the database.
 shasum -a 256 -c SHA256SUMS
 if ! xcode-select -p >/dev/null 2>&1; then
-    echo "No Swift tools here. Use Brainsight 2.3.12 and locate the matching .nii files manually."
+    echo "No Swift tools here. Use Brainsight 2.6b and locate the matching .nii files manually."
     exit 1
 fi
 # Stage a temporary SQLite copy and rewrite only ZFILEREFERENCE.ZBOOKMARK via Foundation.
@@ -29,7 +30,9 @@ struct Plan: Decodable {
 }
 let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).resolvingSymlinksInPath()
 let plan = try JSONDecoder().decode(Plan.self, from: Data(contentsOf:root.appendingPathComponent("plan.json")))
-var expected = Set([plan.anatomy]+plan.overlays.filter { $0.kind != "roi" }.map { $0.file })
+let linked = [plan.anatomy] + plan.overlays.filter { $0.kind != "roi" }.map { $0.file }
+var expected = Set(linked)
+guard expected.count == linked.count else { exit(1) }
 var updates = ["BEGIN IMMEDIATE;"]
 while let line = readLine() {
     let pair = line.components(separatedBy:"|")
@@ -37,8 +40,10 @@ while let line = readLine() {
     let url = root.appendingPathComponent(pair[1]).resolvingSymlinksInPath()
     guard url.lastPathComponent == pair[1], url.pathExtension == "nii",
           url.deletingLastPathComponent().path == root.path,
-          FileManager.default.fileExists(atPath:url.path) else { exit(1) }
-    let data = try url.bookmarkData()
+          try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { exit(1) }
+    let data = try url.bookmarkData(options: [],
+        includingResourceValuesForKeys: [.nameKey, .localizedNameKey, .parentDirectoryURLKey, .volumeURLKey],
+        relativeTo: nil)
     var stale = false
     let resolved = try URL(resolvingBookmarkData:data, options:[.withoutUI,.withoutMounting],
                            relativeTo:nil, bookmarkDataIsStale:&stale)
@@ -55,12 +60,16 @@ if ! swift "$tmp/relink.swift" < "$tmp/refs" > "$tmp/update.sql"; then
 fi
 sqlite3 -batch -bail "$tmp/local.sqlite" < "$tmp/update.sql"
 [[ "$(sqlite3 -batch -bail "$tmp/local.sqlite" 'PRAGMA integrity_check')" == ok ]]
-# Publish atomically via hard link, falling back to noclobber copy if links are unsupported.
-if ! ln "$tmp/local.sqlite" LOCAL-DRAFT.bsproj 2>/dev/null; then
-    if [[ -e LOCAL-DRAFT.bsproj || -L LOCAL-DRAFT.bsproj ]]; then
-        echo "LOCAL-DRAFT.bsproj already exists. It will not be changed." >&2
-        exit 1
-    fi
-    ( set -o noclobber; cat "$tmp/local.sqlite" > LOCAL-DRAFT.bsproj )
+# Both system calls publish a complete file and refuse an existing destination,
+# even if another process creates it between the initial check and publication.
+if ! swift -e '
+import Darwin
+let source = CommandLine.arguments[1], destination = "LOCAL-DRAFT.bsproj"
+if link(source, destination) != 0 && renamex_np(source, destination, UInt32(RENAME_EXCL)) != 0 {
+    perror(destination)
+    exit(1)
+}' "$tmp/local.sqlite"; then
+    echo "Could not publish LOCAL-DRAFT.bsproj without overwriting an existing file." >&2
+    exit 1
 fi
-echo "Created LOCAL-DRAFT.bsproj. Open it in Brainsight 2.3.12. Verify image geometry before use."
+echo "Created LOCAL-DRAFT.bsproj. Open it in Brainsight 2.6b. Verify image geometry before use."

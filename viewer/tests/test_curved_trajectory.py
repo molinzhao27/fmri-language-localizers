@@ -5,6 +5,7 @@ from copy import copy, deepcopy
 import csv
 import json
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -17,7 +18,12 @@ import numpy as np
 import brainsight_plan as bp
 import brainsight_surface as bridge
 import brainsight_trajectory as geom
-import brainsight_v17 as bs
+import brainsight_v21 as bs
+
+if __package__:
+    from .test_brainsight_v21 import check_fixture, write_fixture
+else:
+    from test_brainsight_v21 import check_fixture, write_fixture
 
 
 def sphere(root):
@@ -41,47 +47,6 @@ def sphere(root):
     values = (brain * 5).astype(np.float32)
     bp.save_nii(task / "sub-X_task-production_contrast-sprod_gt_evsem_stat-z.nii.gz",
                 values, nib.Nifti1Image(values, affine))
-
-
-def minimal_template():
-    """Only the SQLite columns needed by an anatomy and targets. No vendor files."""
-    db = sqlite3.connect(":memory:")
-    db.row_factory = sqlite3.Row
-    db.executescript("""
-        CREATE TABLE Z_METADATA(Z_VERSION,Z_UUID,Z_PLIST);
-        CREATE TABLE Z_PRIMARYKEY(Z_ENT,Z_NAME,Z_SUPER,Z_MAX);
-        CREATE TABLE Z_MODELCACHE(Z_CONTENT);
-        CREATE TABLE Z_20SCENESWEAK(dataset,scene);
-        CREATE TABLE Z_56SCENESWEAK(target,scene);
-    """)
-    db.execute("INSERT INTO Z_METADATA VALUES (1,'test',?)", (bs._plist({
-        "com.rogue-research.xcdatamodel-version": 17,
-        "NSStoreModelVersionIdentifiers": ["BSProjectDocument17"]}),))
-    columns = {
-        "PROJECT": "HEADTYPE ANATOMICAL",
-        "DATASET": """TYPE LAYER PROJECT DEFAULTPROPERTY NAME ACTUALORIENTATION SCANNERORIENTATION
-            CACHEDSIZEX CACHEDSIZEY CACHEDSIZEZ CACHEDSPACINGX CACHEDSPACINGY CACHEDSPACINGZ CACHEDWORLDTRANSFORM""",
-        "ACTORPROPERTY": """VISIBILITY OPACITY DEFAULTDATASET 20_DEFAULTDATASET USEMODIFIEDSTRUCTUREDGRID
-            THRESHOLDMIN THRESHOLDMAX LOOKUPTABLE DEFAULTTARGETACTOR 56_DEFAULTTARGETACTOR""",
-        "FILEREFERENCE": "DATASET 24_DATASET LASTKNOWNDISPLAYNAME BOOKMARK",
-        "WORLDTRANSFORM": "TYPE DATASET 20_DATASET TRANSFORM",
-        "SCENE": """UUID NAME HASANATOMICAL HASALLSAMPLES DIMENSION SESSION CREATIONDATE HASALLTARGETS""",
-        "TARGETNODE": """NAME TYPE ISLEAF ANNOTATIONTYPE POSITION DEFAULTPROPERTY CREATIONDATE MARKERSHAPE
-            TRAJECTORYSHAPE CHAMBERSHAPE SIZE2D SIZE3D COLOUR CHAMBERHEIGHT CHAMBERLENGTH CHAMBEROFFSET
-            CHAMBEROUTERDIAMETER CHAMBERWIDTH SIZEX SIZEY SPACINGX SPACINGY CURVATURE NODETWIST NAMINGSCHEME
-            ENABLED INDEXX INDEXY PARENT 51_PARENT TRANSFORM""",
-        "LANDMARK": "", "SESSION": "", "SAMPLE": "", "ATLASSPACE": "", "RECONSTRUCTION": "",
-    }
-    for table, fields in columns.items():
-        extra = "".join(",Z" + field for field in fields.split())
-        db.execute(f"CREATE TABLE Z{table}(Z_PK,Z_ENT,Z_OPT{extra})")
-    entities = [*bs.TABLES, "Project", "FileReference", "WorldTransform", "Scene",
-                "Session", "Sample", "AtlasSpace", "Reconstruction"]
-    db.executemany("INSERT INTO Z_PRIMARYKEY VALUES (?,?,0,0)", enumerate(entities, 1))
-    for view in ("Sagittal", "Coronal", "Transverse"):
-        db.execute("INSERT INTO ZSCENE (ZUUID,ZHASANATOMICAL,ZHASALLSAMPLES,ZDIMENSION,ZHASALLTARGETS) "
-                   "VALUES (?,1,0,2,1)", ("scene." + view,))
-    return db
 
 
 class CurvedTrajectories(unittest.TestCase):
@@ -243,21 +208,36 @@ class CurvedTrajectories(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve()
             (folder / self.raw["anatomy"]).hardlink_to(self.folder / self.raw["anatomy"])
-            for change in (lambda t, g: t.pop("axes"), lambda t, g: t.update(annotation_type="unknown"),
-                           lambda t, g: t.update(depth_mm=1.), lambda t, g: g.update(curved=False),
-                           lambda t, g: g["nodes"].pop(), lambda t, g: g["nodes"][0].update(i=0),
-                           lambda t, g: g["nodes"][0].update(ras=[500, 0, 0], scalp_ras=None, trajectory_method=None),
-                           lambda t, g: g["nodes"][0]["axes"].reverse(),
-                           lambda t, g: g["nodes"][12].update(axes=np.eye(3).tolist())):
-                raw = deepcopy(self.raw)
-                raw["overlays"] = []
+            anatomy = self.raw["anatomy"]
+            baseline = {**self.raw, "overlays": [], "images": {anatomy: self.raw["images"][anatomy]}}
+            (folder / "plan.json").write_text(json.dumps(baseline))
+            bs._load_plan(folder)
+            for reason, change in (
+                ("Invalid axes", lambda t, g: t.pop("axes")),
+                ("Invalid annotation type", lambda t, g: t.update(annotation_type="unknown")),
+                ("Inconsistent scalp contact", lambda t, g: t.update(depth_mm=1.)),
+                ("Non-planar position", lambda t, g: g.update(curved=False)),
+                ("complete odd grid", lambda t, g: g["nodes"].pop()),
+                ("duplicate grid node index", lambda t, g: g["nodes"][0].update(i=0)),
+                ("outside the anatomical volume",
+                 lambda t, g: g["nodes"][0].update(ras=[500, 0, 0], scalp_ras=None, trajectory_method=None)),
+                ("right-handed", lambda t, g: g["nodes"][0]["axes"].reverse()),
+                ("Grid centre node mismatch",
+                 lambda t, g: g["nodes"][12].update(axes=np.eye(3).tolist(), scalp_ras=None, trajectory_method=None)),
+            ):
+                raw = deepcopy(baseline)
                 change(raw["targets"][0], raw["grids"][0])
                 (folder / "plan.json").write_text(json.dumps(raw))
-                with self.assertRaises(ValueError):
+                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                     bs._load_plan(folder)
 
     def check_geometry(self, path, plan):
         with closing(bs._open_readonly(path)) as db:
+            anatomical, = db.execute("SELECT p.* FROM ZDATASET d JOIN ZACTORPROPERTY p "
+                                     "ON d.ZDEFAULTPROPERTY=p.Z_PK WHERE d.ZTYPE=0")
+            self.assertEqual((anatomical["ZTRANSPARENTBELOWMIN"], anatomical["ZTRANSPARENTABOVEMAX"]), (1, 1))
+            worlds = db.execute("SELECT ZSOURCE,ZTYPE FROM ZWORLDTRANSFORM")
+            self.assertEqual([tuple(row) for row in worlds], [(1, 1)] * 3)
             point, parent = db.execute("SELECT * FROM ZTARGETNODE WHERE ZTYPE IN (1,2) ORDER BY ZTYPE")
             for row in (point, parent):
                 self.assertEqual((row["ZANNOTATIONTYPE"], row["ZTRAJECTORYSHAPE"]), (1, 2))
@@ -265,9 +245,11 @@ class CurvedTrajectories(unittest.TestCase):
                 np.testing.assert_allclose(matrix[:3, :3], np.array(self.pick["axes"]).T, atol=1e-12, rtol=0)
                 np.testing.assert_allclose(matrix[:3, 3], self.pick["ras"], atol=1e-12, rtol=0)
             self.assertEqual((parent["ZNODETWIST"], parent["ZCURVATURE"]), (0., 0.))
+            self.assertEqual(parent["ZNAMINGSCHEME"], 0)
             centre = bs._read_transform(parent["ZPOSITION"])
             rows = db.execute("SELECT * FROM ZTARGETNODE WHERE ZTYPE=4 ORDER BY ZINDEXY,ZINDEXX")
             for row, node in zip(rows, self.pick["grid_points"], strict=True):
+                self.assertEqual(row["ZNAME"], f"{parent['ZNAME']} ({node['i'] + 3},{node['j'] + 3})")
                 flat = bs._read_transform(row["ZPOSITION"])
                 np.testing.assert_array_equal(flat, bs._translation([6*node["i"], 6*node["j"], 0.]))
                 real = centre @ bs._read_transform(row["ZTRANSFORM"]) @ flat
@@ -278,12 +260,9 @@ class CurvedTrajectories(unittest.TestCase):
 
     def test_template_free_sqlite_round_trip_and_tampering(self):
         plan = bs._load_plan(self.folder)
-        plan.overlays.clear()
-        bookmarks = {plan.anatomy: b"book-test"}
         path = self.root / "fixture.sqlite"
-        with closing(minimal_template()) as template, closing(sqlite3.connect(path)) as db, db:
-            bs._write_store(db, template, plan, bookmarks)
-        self.assertEqual(bs._check_store(path, plan, bookmarks)["grid_nodes"], 25)
+        bookmarks = write_fixture(path, plan)
+        self.assertEqual(check_fixture(path, plan, bookmarks)["grid_nodes"], 25)
         self.check_geometry(path, plan)
         for kind, field, value, expected in ((1, "ZANNOTATIONTYPE", 0, "trajectory properties"),
                                               (2, "ZTRAJECTORYSHAPE", 0, "trajectory properties"),
@@ -295,7 +274,7 @@ class CurvedTrajectories(unittest.TestCase):
                 db.execute(f"UPDATE ZTARGETNODE SET {field}=? WHERE Z_PK=?", (value, pk))
                 db.commit()
                 with self.assertRaisesRegex(ValueError, expected):
-                    bs._check_store(path, plan, bookmarks)
+                    check_fixture(path, plan, bookmarks)
                 db.execute(f"UPDATE ZTARGETNODE SET {field}=? WHERE Z_PK=?", (old, pk))
 
     def test_mixed_modes_share_one_store(self):
@@ -306,12 +285,9 @@ class CurvedTrajectories(unittest.TestCase):
         self.worker.run("export", dict(self.common, out=str(folder), images_only=True,
                                        request={"targets": targets}))
         plan = bs._load_plan(folder)
-        plan.overlays.clear()
-        bookmarks = {plan.anatomy: b"book-test"}
         path = folder / "mixed.sqlite"
-        with closing(minimal_template()) as template, closing(sqlite3.connect(path)) as db, db:
-            bs._write_store(db, template, plan, bookmarks)
-        self.assertEqual(bs._check_store(path, plan, bookmarks)["grid_nodes"], 27)
+        bookmarks = write_fixture(path, plan)
+        self.assertEqual(check_fixture(path, plan, bookmarks)["grid_nodes"], 27)
         with closing(bs._open_readonly(path)) as db:
             for kind, expected in ((1, [0, 0, 1, 1]), (2, [0, 0, 1])):
                 rows = db.execute("SELECT ZANNOTATIONTYPE,ZTRAJECTORYSHAPE FROM ZTARGETNODE "
@@ -322,7 +298,8 @@ class CurvedTrajectories(unittest.TestCase):
                 if row["ZNAME"].startswith("GRID_01_"):
                     np.testing.assert_array_equal(bs._read_transform(row["ZTRANSFORM"]), np.eye(4))
 
-    @unittest.skipUnless(sys.platform == "darwin" and bs.TEMPLATE.is_file(), "requires the local Brainsight v17 template")
+    @unittest.skipUnless(sys.platform == "darwin" and bs.TEMPLATE.is_file() and shutil.which("swift"),
+                         "requires the local Brainsight v21 template and Swift")
     def test_live_template(self):
         path = bs.build(self.folder)
         self.assertEqual(bs.validate(self.folder)["grid_nodes"], 25)

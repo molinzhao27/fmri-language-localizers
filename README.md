@@ -25,7 +25,7 @@ Task and contrast definitions live in `TASKS` (`code/firstlevel.py`) and resting
 
 **Native viewer & Brainsight export (`viewer/`):**
 - **OS & toolchain:** macOS 14+ with Xcode Command Line Tools (Swift 6) and Python 3.12+ (`viewer/scripts/setup_venv.sh` installs pinned NumPy, SciPy, Nibabel, and Pillow in `viewer/.venv`).
-- **Brainsight 2.6b (target navigator):** `fMRIViewer` and `--images-only` export bundles (1 mm RAS+ T1w, functional overlays, binary ROI masks, `grid.tsv`, `plan.json`) work without Brainsight installed and can be loaded directly in Brainsight 2.6b. The legacy native `.bsproj` writer (`viewer/engine/brainsight_v17.py`) still targets the older Core Data v17 schema and requires migration/validation for 2.6b before using native `.bsproj` output.
+- Native drafts target **Brainsight 2.6b only**. The Core Data v21 writer (`viewer/engine/brainsight_v21.py`) needs Swift and the vendor template at `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v21.bsproj`. The viewer and **Images only** export (`--images-only`) work without Brainsight installed.
 
 ## How to use the pipeline
 
@@ -112,7 +112,8 @@ Individual steps can also be run on their own (e.g. `code/run_mriqc.sh SUB01`, `
    viewer/scripts/setup_venv.sh
    viewer/scripts/build_app.sh          # builds viewer/dist/fMRIViewer.app (--install for /Applications)
    ```
-3. Launch `fMRIViewer.app`, open `derivatives/`, pick a participant, inspect task/rest/myelin overlays on the 3D cortex and 3-plane slices, and switch to TMS mode to verify anatomical landmarks, preview flat/curved grids or trajectories, and export an `--images-only` bundle (1 mm RAS+ T1w, overlays, binary ROI masks, `grid.tsv`, `plan.json`) for import into Brainsight 2.6b.
+3. Launch `fMRIViewer.app`, open `derivatives/` and select the participant and anatomical session. Review task, resting-state and myelin maps on the 3D cortex and in three slice planes. Switch to TMS mode to review landmarks, targets, flat or curved grids and trajectories.
+4. Choose **Export Project…** and a destination. Select **Brainsight 2.6b draft and images** for a native project or **Images only** for manual import. Check the reported reconstructions and warnings, then follow the [transfer and navigator checks](viewer/docs/brainsight.md) before using a draft.
 
 ## Pipeline steps
 
@@ -180,7 +181,9 @@ Omit subject labels to sync all subjects present under `PC_DERIV`. Set `PC_USER`
 
 ## Native macOS viewer and Brainsight 2.6b export
 
-`viewer/` contains the native macOS SwiftUI/SceneKit 3D and slice viewer (`fMRIViewer`) and the Python backend (`viewer/engine/`) that exports offline Brainsight bundles (`--images-only` NIfTI/ROI/`grid.tsv`/`plan.json` bundles for Brainsight 2.6b, plus a legacy v17 `.bsproj` writer pending migration to 2.6b). See [viewer/README.md](viewer/README.md), [viewer/docs/brainsight.md](viewer/docs/brainsight.md), and [viewer/docs/engine_contract.md](viewer/docs/engine_contract.md).
+Both export modes include the participant’s 1 mm scanner RAS+ T1w, functional NIfTI overlays, binary ROI masks, `grid.tsv`, `plan.json` and QC images. Oblique, flipped and non-1 mm inputs are resampled while preserving scanner coordinates. Native exports add `DRAFT.bsproj` with the available 3D reconstructions and `Relink.command` for the linked images.
+
+In **Targets** and **Session Perform**, select **FreeSurfer Midthickness** first for live volumetric task z or resting-state r maps with **Blend in overlays**. Sampling inside the cortical ribbon reduces dilution by cerebrospinal fluid at the pial boundary. **FreeSurfer Pial** preserves the outer gyral and sulcal contours for anatomical review. **Skin** is a separate, unblended scalp surface. See the [viewer setup](viewer/README.md), [Brainsight workflow](viewer/docs/brainsight.md) and [engine contract](viewer/docs/engine_contract.md).
 
 From the repository root on macOS (macOS 14+, Swift 6, Python 3.12+):
 
@@ -191,4 +194,4 @@ viewer/scripts/build_app.sh            # builds viewer/dist/fMRIViewer.app (pass
 viewer/app/Checks/run.sh
 ```
 
-Keep all participant T1w scans, surfaces, caches, and Brainsight exports private on approved systems outside version control. Brainsight exports are experimental offline research files; independently verify orientation, landmarks, trajectories, and physical registration in Brainsight 2.6b before any navigation use.
+Keep all participant T1w scans, surfaces, caches and Brainsight exports private on approved systems outside version control. **Offline research drafts only.** Local checks cover the schema, installed Core Data v21 model and transfer. Before stimulation, the lab must still validate opening, orientation, overlay blending, Session Perform, save/reopen, landmarks, trajectories and physical tracker registration on the Brainsight 2.6b navigator.

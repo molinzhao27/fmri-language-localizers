@@ -1,89 +1,124 @@
-# Brainsight research exports (target: Brainsight 2.6b)
+# Brainsight 2.6b research exports
 
-> **Version status:** The lab now targets **Brainsight 2.6b**. Use **`--images-only`** exports (1 mm RAS+ T1w, functional overlay NIfTIs, binary ROI masks, `grid.tsv`, `plan.json`, and QC sheets) and load the images in Brainsight 2.6b using header registration. The experimental native `.bsproj` writer (`engine/brainsight_v17.py`) still writes the legacy Core Data v17 format originally built for Brainsight 2.3 and has not yet been updated for or validated on Brainsight 2.6b.
+Use the analysis Mac to prepare a private export folder and matching ZIP. Native drafts target **Brainsight 2.6b (Core Data v21)** only. The writer (`engine/brainsight_v21.py`) takes only the storage schema, the Core Data model tables and the model version metadata from the vendor’s `MNIICBM152-v21.bsproj` template. It drops the template’s saved window, tab and selected-view settings, then writes its own standard scenes and display properties. The anatomy and coordinates come from the individual participant. No MNI registration is inferred.
 
-Use the analysis Mac to build an export folder and matching ZIP for each participant. Transfer the ZIP on an approved system and extract it on the navigator. The ZIP is unencrypted. Keep the exported files and linked NIfTI volumes together.
+> **Validation boundary.** Local checks cover the file schema, installed `BSProjectDocument21` Core Data model and transfer/relink procedure. Live opening, 3D display, overlay blending, **Session Perform**, saving and reopening, and physical tracker registration still require independent validation on the Brainsight 2.6b navigator before stimulation. These experimental research drafts have no vendor certification and create no stimulation session, device commands or stimulation parameters.
 
-**Experimental file writer.** The optional native `.bsproj` path (`brainsight_v17.py`) builds a version 17 Core Data store from a legacy template and has no vendor certification. A successful write, matching hashes and a database round trip cannot establish correct display, accurate physical registration or field delivery. Do not use any exported files for navigation until the lab has independently validated the workflow on Brainsight 2.6b. This is an offline research tool for study design. It creates no stimulation session or device commands.
+## Choose the export
 
-## First check the format
+In `fMRIViewer`, select the participant and anatomical session, review the slices and cortex, then switch to TMS mode. Review every target, grid and trajectory. Verify all four image landmarks or clear them for later placement. Choose **Export Project…**, a destination and the export format.
 
-1. Start with the **synthetic test** folder. Copy the whole folder, check the hashes and retain an untouched master. In Terminal inside a fresh copy, run `shasum -a 256 -c SHA256SUMS` before opening the project. A subsequent save may change the project hash.
-2. For `--images-only` bundles on **Brainsight 2.6b**, create a new project in Brainsight 2.6b, load the exported T1 as anatomical and the matching maps and binary masks as overlays using header registration, then verify coordinates against `grid.tsv` and `plan.json`. (For legacy v17 `.bsproj` drafts, `Relink.command` rewrites bookmarks into `LOCAL-DRAFT.bsproj`; native `.bsproj` loading/conversion in Brainsight 2.6b has not yet been validated.)
-3. Follow `CHECK-FIRST.txt`. Inspect the two differently shaped objects, overlays, ROI, four landmarks and all nine grid points with the NIfTI scanner coordinate system selected. Check each point in all three planes. The sphere should be on the participant's left and the cube on the right, regardless of display convention. Verify the numbers against the file. Save a copy, close and reopen it. A blank view, wrong side, swapped axes, wrong point type, conversion prompt, incorrect node spacing or missing content is a failed test. Stop and use the source images for investigation.
-4. For a real dataset, compare a manually created reference project in the same software with the generated draft. Verify the image origin, orientation, landmarks, overlays, masks and points at widely separated locations. Record the software build and discrepancies. Revalidate after any change to the writer, input convention, templates or Brainsight version. A file test does not test the tracker or head registration.
+- **Brainsight 2.6b draft and images** includes `DRAFT.bsproj`, embedded 3D reconstructions when available and `Relink.command`. Native creation requires macOS, Swift on `PATH` and `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v21.bsproj`. Review the reported reconstruction names and all export warnings.
+- **Images only** (`--images-only` on the CLI) works without Brainsight. It also remains available on a Mac capable of writing a native project. To import, create a project in Brainsight 2.6b, load the exported T1w as anatomical and add the matching maps and binary masks using header registration. Check positions against the QC sheets, `grid.tsv` and `plan.json`. This option includes no project or embedded surfaces.
 
-Validation on **Brainsight 2.6b** (synthetic geometry, real anatomy, physical registration, and tracker accuracy) remains to be performed on the navigator. Treat any display mismatch or crash as a failed workflow validation.
+Both participant bundles include the 1 mm scanner RAS+ T1w, functional and atlas NIfTI overlays, binary ROI masks, `atlas.tsv`, `grid.tsv`, `plan.json`, QC images, `READ-ME.txt` and `SHA256SUMS`. Keep them together. The ZIP is unencrypted. The T1 and Skin contain identifiable facial anatomy and bookmarks can contain local paths. Keep all copies on approved systems outside version control.
 
-## Choose regions on this Mac
+## Review the 3D surfaces and functional overlays
 
-Double-click **viewer/engine/Brainsight.command** in Finder and enter the participant code, for example `SUB01`. Alternatively run the following from `viewer/`.
+The native writer embeds up to three independently selectable reconstructions. No external mesh import or surface recomputation is needed.
 
-```sh
-cd viewer
-engine/Brainsight.command SUB01
-```
+| Reconstruction | Source and intended use | Blend in overlays |
+|---|---|---|
+| **FreeSurfer Midthickness** | Bilateral native midthickness, or the midpoint of matched pial and white vertices. Use first for functional maps. Sampling inside the cortical ribbon reduces partial-volume dilution by cerebrospinal fluid at the pial boundary. Projected resting-state r maps are designed for this surface. | On (`shouldBlend=1`) |
+| **FreeSurfer Pial** | Bilateral outer cortical surface. Use for full gyral and sulcal anatomy and comparison with the T1w. Volume signal can be weaker at this boundary, and a projected resting-state r map can drop to zero at the target vertices. | On (`shouldBlend=1`) |
+| **Skin** | Scalp reconstructed from the full-head T1w and brain mask. Review the outer head and landmark locations separately. | Off (`shouldBlend=0`) |
 
-- Choose a contrast and left or right FreeSurfer parcel. The initial view uses sentence production versus picture judgment. Pictures occur in both conditions. Difficulty, decision, response and other differences can remain. Review contrasts suited to the actual hypothesis and check the participant's task logs and report.
-- **Find cluster** goes to the highest interpolated z in the largest contiguous area meeting the display threshold within that parcel. **Next** cycles through other clusters by size. The parcel edge is cyan. Gold shows the parcel above threshold and orange shows other suprathreshold voxels. Click to move the crosshairs and scroll to change slices. In the axial and coronal views the participant's left is at left. The zoom menu enlarges around the crosshairs.
-- Read the pooled z and per-run values. Review the visit and run identifiers in `plan.json`. Run values are descriptive because the location was selected on the pooled map. A peak can represent visual input, effort or movement. The pilot data involve covert speech and the project's shuffle checks show excess positives. The z threshold of 3.1 is for display only.
-- **Add at crosshairs** records a point within the selected functional ROI. Change contrasts and parcels to add further candidates. Width 1 gives a marker alone. Widths 3 and 5 add square grids. Inspect the count of points inside the ROI. **Remove selected** removes the highlighted entry.
-- To record MRI landmarks, select **Anatomy only**, identify a point on the individual skin surface in the three planes and click **Record**. Use **Show** to review a recorded point. Place the complete set or leave all four for the navigator. **Build research draft** writes under `derivatives/brainsight/sub-<ID>/<timestamp>/`. It does not open the project or change the navigator.
-- **Protect the folder like the raw MRI.** The T1 contains identifiable facial anatomy. Native file references can contain local paths. Keep all drafts on approved systems outside version control. No upload is needed.
+In Core Data each mesh is a persistent `Isosurface` with `ZTYPE=2` and a nil source dataset (`ZDATASET=NULL`). This selects the generic **Surface** window with **Blend in overlays** and no marching-cubes recompute button. Geometry is embedded independently of the maps. Changes to the enabled volumetric overlays drive the surface colours.
 
-## What is automated
+The anatomical T1w has `transparentBelowMin=1` and `transparentAboveMax=1` in its `DataSetProperty`. With both flags set, a blended FreeSurfer surface shows its uniform cortex colour (`CORTEX_COLOUR` in the writer) underneath the functional overlays. The anatomical display window spans the full T1w intensity range from its minimum to its maximum, so no voxel falls outside the window and the 2D MPR slices look the same as Brainsight’s default display. Paint ROIs start hidden in **Targets** and **Session Perform**, and you can turn each one on when you need it.
 
-The input is the full-head fMRIPrep preprocessed T1, its corresponding brain mask and `desc-aparcaseg_dseg`, and the pipeline's pooled native-space volume z maps. Only axis-aligned 1 mm RAS+ T1 images with a scanner sform are accepted. The tool rejects ambiguous anatomy, template coordinates, conflicting qform and sform, nonfinite data and inconsistent labels. A coarse check requires over 80% of nonzero map voxels inside the T1 brain mask and nonzero values over 65% of cortex. These are engineering checks for gross mismatches. They cannot rule out local distortion, small registration errors or a wrong subject with similar anatomy. Confirm the source GLM used exactly this reference T1. Some Nilearn maps lack units. For firstlevel outputs only, the tool interprets these transforms in millimetres, as in the pipeline.
+1. In **Targets**, choose **FreeSurfer Midthickness** in a 3D view. To control visibility, use the view selector’s **Customize… → Reconstructions** list. Hide Skin and Pial while assessing Midthickness.
+2. Check **Blend in overlays** for that surface. In **Inspector → Overlays**, enable one functional volume and check its threshold, colour scale and opacity. The draft enables the first functional map by default. A separate reconstruction window may start with overlays hidden. The paint ROIs start hidden. Turn on one ROI when you want to compare it with the map, and keep the atlas and the other ROIs hidden while you judge the functional signal.
+3. Toggle the map off and on. Switch between the task z and projected resting-state r maps when both are available. Compare the changing surface colours with the same locations in the slices. Repeat the task z check on **FreeSurfer Pial**. Judge projected resting-state r maps on Midthickness, because they can drop to zero at the target vertices on Pial (explained below). Select **Skin** separately and verify that it stays unblended.
+4. Repeat the checks in **Session Perform** during an offline rehearsal. The navigator creates session views when a session is opened. Check the available reconstructions, target locations and overlay controls there, then save a working copy, close it and repeat after reopening.
 
-- Maps are interpolated linearly onto the native T1 grid. This does not add spatial resolution. The atlas uses the participant's native Desikan–Killiany parcellation with compact indices listed in `atlas.tsv`. No MNI registration is inferred. No surface-RAS or template coordinates are substituted.
-- A binary ROI contains **all** parts of one parcel above the selected positive threshold. The marker is one candidate inside that mask. The review PNGs show its location. Inspect coverage, dropout and alignment with anatomy, particularly near lesions and in inferior temporal cortex.
-- The legacy Tk planner uses flat grids centered on the selected voxel and oriented using the local gradient of a brain mask blurred at 9 mm sigma. The axes describe the grid plane only. They are not estimates of a coil pose, field direction or cortical accessibility. A [published language mapping study](https://onlinelibrary.wiley.com/doi/10.1002/hbm.70340) used 1 cm spacing. The default 3 × 3 footprint is a configurable preview choice. It does not imply nine independent stimulation sites or 10 mm targeting precision.
-- The [viewer engine](engine_contract.md#geometry-and-orientation) also supports curved grids and automatic trajectories. Each node has an independent pose. Check the target and scalp contact separately, including the direction of the handle along −Y. A `brain_normal` fallback has no measured scalp contact. These research drafts require independent verification of coil pose, twist and accessibility in Brainsight 2.6b before stimulation.
-- `grid.tsv` gives intended scanner coordinates and interpolated z at each exact node. The label and membership flag use the nearest T1 voxel. Grid PNGs show that nearest voxel and its z. Out-of-ROI nodes remain visible for review. Do not treat them as approved targets. Review adjacent gyri, depth, sulci and field spread with the study team.
-- `plan.json` records source hashes, transforms, thresholds, candidates, run values, landmarks and output image hashes. For Brainsight 2.6b, load the exported T1 as anatomical and the matching maps and binary masks as overlays using header registration, then verify visually against the QC sheets and `grid.tsv`.
+For the corresponding controls, see the Brainsight 2.6b user manual in the app’s Help menu, figures 9-9 and 9-10 and chapters 13, 15 and 16.
 
-## Landmarks and the causal question
+**Interpret the displayed values carefully.** Brainsight blends the volume at the mesh. The viewer can display a native surface GLM, a coverage-normalized sample through the cortical ribbon or the original resting FC vertex. Task volumes are linearly interpolated onto the working T1 grid. For rest, each labelled cortical voxel uses the nearest same-hemisphere midthickness sample less than 3 mm away. Missing, unmapped and non-cortical values become zero. Projected resting-state r maps are therefore designed for **FreeSurfer Midthickness**. The rest volume is zero outside labelled cortical voxels, and Pial vertices sit on the boundary between grey matter and cerebrospinal fluid. As a result, Brainsight can sample zero at the target vertices on **FreeSurfer Pial** even when Midthickness shows the correlation clearly. Preserve surface and volume readouts, signed values and threshold-disagreement warnings. A patch visible on one surface may be weaker or absent on the other.
 
-Rogue Research recommends the nasal bridge, nose tip and the **notch just above each tragus**. Earplugs can deform the tragus itself. See [Selecting Anatomical Landmarks](https://www.rogue-research.com/wp-content/uploads/Brainsight-NIBS-2.5.11.pdf#page=125). A reproducible point on both the MRI and the participant matters more than a plausible automatic estimate. If the scan cuts off a landmark or the anatomy is ambiguous, resolve it with the trained operator. Never invent missing coordinates.
+## Offline checks on the analysis Mac
 
-The tool can reuse image landmarks only when the subject and T1 hash match. The operator must register and verify the actual participant every visit, check independent locations near the regions of interest and recheck after movement. Registration error can be substantial even with neuronavigation, as shown by [Matilainen et al.](https://pubmed.ncbi.nlm.nih.gov/38479018/). The software does not validate the stimulation field. The lab remains responsible for study approval, participant screening, calibration, protocol and safety.
+First create two complementary synthetic studies. The **geometry phantom** tests image axes, markers and grid indexing. The **surface demo** supplies bilateral cortical geometry, Skin and task and rest maps. Use a new private destination. Run these commands from `viewer/` with the vendor template installed.
 
-For a causal claim, define the speech outcome and comparison task in advance, include appropriate control conditions for sensory and nonspecific effects, and test reproducibility on independent data. See the discussion of [control conditions in TMS](https://doi.org/10.1038/s41596-025-01182-4). An fMRI peak alone cannot establish that a location is necessary for speech.
-
-## Rebuild and test
-
-The analysis Mac has a local environment in `viewer/.venv` (via `scripts/setup_venv.sh`). Elsewhere, use Python 3.12+ with Tk, Swift command-line tools on macOS and the locally installed vendor template `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v17.bsproj`. For image export alone use `--images-only`. No Brainsight install is needed for that path.
-
-Run from `viewer/`:
-
-```sh
-cd viewer
+```bash
 ./scripts/setup_venv.sh
-engine/Brainsight.command SUB01 --list
-engine/Brainsight.command SUB01 --map production/sprod_gt_evsem --region L-precentral \
-  --region L-superiortemporal --size 3 --spacing 10 --out ../derivatives/brainsight/new-draft
-.venv/bin/python engine/brainsight_phantom.py ../derivatives/brainsight/new-test
-PYTHONPATH=engine .venv/bin/python -m unittest discover -s tests -v
+work="$(mktemp -d)"
+python=.venv/bin/python
+"$python" engine/brainsight_phantom.py "$work/geometry-test"
+"$python" engine/brainsight_surface.py demo --out "$work/demo"
+"$python" engine/brainsight_surface.py export \
+  --root "$work/demo/derivatives" --subject DEMO --anat-session ses-01 \
+  --request '{"targets":[{"name":"Task","key":"production/sprod_gt_evsem","region":"L-precentral","size":1},{"name":"FC","key":"rest/55b_L","region":"L-precentral","size":1}]}' \
+  --out "$work/surface-test"
+
+for folder in "$work/geometry-test" "$work/surface-test"; do
+  (cd "$folder" && shasum -a 256 -c SHA256SUMS)
+  swift tests/check_brainsight_model.swift /Applications/Brainsight.app "$folder"
+  "$python" engine/brainsight_audit.py "$folder"
+done
 ```
 
-Batch mode uses the peak within the largest six-connected component for each requested parcel. These are mechanical examples for review. Add `--reuse-landmarks path/to/plan.json` to reuse a reviewed set. Use `--anat-session ses-01` only when it really is the reference. Supply `--derivatives /path/to/derivatives` to change the data root.
+To rehearse surface blending on the phantom as well, build a second phantom with `"$python" engine/brainsight_phantom.py "$work/surface-phantom" --embedded` and run the same three checks on it. This adds one synthetic blended surface, `TEST Asymmetric surface`, whose narrow end meets the left sphere and whose wider end meets the right cube. Its `CHECK-FIRST.txt` then includes the surface checks. `--embedded` cannot be combined with `--images-only`.
 
-For a read-only schema and entity count check on legacy v17 `.bsproj` drafts, `tests/check_brainsight_model.swift` inspects a draft against a local `Brainsight.app` bundle. Open only trusted project files.
+Only use trusted projects and helpers. Keep each original folder beside its matching ZIP. Repeat these checks for participant bundles before transfer.
 
-## Recheck a capture or rehearse transfer without desktop access
+- **Store read-back.** `brainsight_v21.py` validates the draft against `plan.json`, including image geometry, poses and embedded mesh data. `tests/check_brainsight_model.swift` independently opens the store read-only against the installed `BSProjectDocument21.mom` and checks entity counts.
+- **Transfer rehearsal.** `brainsight_audit.py` verifies the master, archive contents, hashes and helper, extracts to a temporary path and runs `Relink.command`. It checks that only file bookmarks change, including a comparison of embedded mesh data, and uses Foundation to confirm resolution to the moved files while the originals still exist.
+- **Optional capture check.** Use `"$python" engine/brainsight_audit.py "$work/geometry-test" --capture /path/to/opening.png` only with a fresh full-resolution 2.6b synthetic **Targets** capture in the expected 3 × 2 layout. The check covers the opening coronal and transverse slices only. It cannot assess the lateral grid, 3D blending or tracker accuracy. Establish a new capture baseline for the navigator build and review any layout or display-scale mismatch manually.
 
-Run these commands from `viewer/`. The first reads a saved screenshot of the **synthetic test only**. The other two check trusted local exports on the analysis Mac. Each prints its measurements as JSON and returns a nonzero exit status on failure.
+## Transfer and validate on the navigator
 
-```sh
-cd viewer
-.venv/bin/python engine/brainsight_audit.py ../derivatives/brainsight/geometry-test \
-  --capture ../derivatives/brainsight/geometry-opening.png
-.venv/bin/python engine/brainsight_audit.py ../derivatives/brainsight/geometry-test
-.venv/bin/python engine/brainsight_audit.py ../derivatives/brainsight/sub-SUB01/example-draft
+1. Transfer the matching ZIP on an approved system, extract the whole folder and keep an untouched master. In a fresh working copy, run `shasum -a 256 -c SHA256SUMS` before opening or saving anything. Stop on any mismatch.
+2. For a native export, run `./Relink.command` in the extracted directory on a Mac with Swift, then open `LOCAL-DRAFT.bsproj` in Brainsight 2.6b. The helper writes a new copy and rewrites only the anatomical and non-ROI overlay `.nii` bookmarks. The embedded paint ROIs and meshes stay intact. Without Swift, open a copy of `DRAFT.bsproj` and locate the verified `.nii` files by exact name. Never overwrite the master.
+3. Start with the phantom’s `CHECK-FIRST.txt`. Select NIfTI scanner coordinates in millimetres. Inspect each marker and all four landmark beads in three planes. Check the left sphere at `(−31, 17, 13)` (z = 5, inside the ROI) and right cube at `(24, −23, −16)` (z = 8, outside it), regardless of screen orientation.
+4. Check **both 3×3 grids, 18 nodes in total**, at 10 mm spacing. The first grid’s centre coincides with the left sphere and the other eight nodes hit satellites at S = 13 mm. The tilted left lateral grid is off the opening slices. Its centre is `(−40, 10, −20)`, its +X satellite is `(−40, 0, −20)` and its +Y satellite is `(−34, 10, −12)`. Verify all nine lateral node names, signs and positions. Save a copy and repeat after reopening.
+5. Use the surface demo to run the [3D and overlay checks](#review-the-3d-surfaces-and-functional-overlays). Compare a participant draft against a manually created reference project in the same build, including origin, orientation, widely separated slices, surfaces, overlays, masks, landmarks, targets, grid nodes and trajectory poses. Verify tracker and head registration independently with the trained operator.
+
+Record the software build, inputs and discrepancies. A blank view, conversion prompt, missing content, crash, wrong side, swapped axes, incorrect spacing, pose or unexpected overlay behaviour is a failed check. Stop and investigate against the master and source MRI. Revalidate after any change to the writer, input conventions, template or navigator build.
+
+## Anatomy, coordinates and provenance
+
+Use the full-head fMRIPrep T1w with scanner sform, its matching brain mask, native `desc-aparcaseg_dseg` and the relevant functional maps. Choose the anatomical session used by the source GLM. The engine rejects ambiguous anatomy, template coordinates, conflicting coded qform and sform, nonfinite anatomy and inconsistent labels. Cortical targeting requires the native atlas. A fast preprocessing run that omitted FreeSurfer may support anatomy review only.
+
+**Resampling.** The working and export grid is 1 mm RAS+. Oblique, flipped and non-1 mm T1w inputs are resampled onto a grid covering the original voxel centres, with linear interpolation for intensities and nearest-neighbour sampling for labels and masks. Scanner coordinates in millimetres remain unchanged. Padded corners outside the acquired volume cannot become target nodes. Interpolation adds no spatial resolution.
+
+**Coordinates.** Use the exported T1 affine and shape. The internal-to-scanner transform is `world = affine @ flip`, where `flip` sends `(i,j,k)` to `(nx−1−i, ny−1−j, k)`. The writer uses `to_internal = inv(world)` once for scanner-RAS+ vertices, landmarks and target poses. The loader has already resolved FreeSurfer coordinates. A second flip or source-to-working voxel transform would displace the meshes. The exported NIfTIs carry sform code 1 (scanner), so every image’s `WorldTransform` row uses the NIfTI sform scanner coordinate system, `NIfTI:S:Scanner` (`ZSOURCE=1`, `ZTYPE=1`), and stores `world` as its matrix. Brainsight computes each grid node’s pose in `-[BSGridNode realPosition]` as `parent @ adjustment @ flat @ Rz(nodeTwist)`. This composition order was confirmed against the installed Brainsight 2.6b1 binary. The writer sets node twist to zero and stores each node’s adjustment so that this product equals the planned node pose. See the [matrix and grid-pose convention](engine_contract.md#scanner-ras-to-brainsight-coordinates).
+
+**Source checks.** A coarse task-map check requires over 80% of nonzero voxels inside the brain mask and nonzero signal in over 65% of cortex. These checks cannot rule out local distortion, a small registration error or a different participant with similar anatomy. The pipeline’s first-level Nilearn maps may lack a units flag. For those maps the engine interprets transforms in millimetres. The atlas uses the individual’s native Desikan–Killiany parcellation with compact indices in `atlas.tsv`.
+
+**Missing geometry.** Cortex requires both native pial hemispheres. When measured midthickness and matched white inputs are both unavailable for a hemisphere, only Pial can be exported for cortex. Display-only meshes and approximate inward offsets never substitute for missing native data. The writer reports omissions, including unavailable Skin. Invalid or ambiguously transformed supplied geometry fails validation.
+
+**Review records.** `plan.json` retains source hashes, original and working affines, resampling status, selection and model information, thresholds, run values, landmarks and warnings. Each `reconstructions` entry gives its name, kind, `should_blend`, `scanner_ras` frame, vertex and face counts, hemisphere ranges where applicable, source hashes and two SHA-256 digests. `geometry_sha256` covers the vertex and face counts, the scanner-space coordinates, the unit normals and the triangle indices. `rrmesh_sha256` covers the exact mesh bytes embedded in the project, so it changes if any stored bit changes. The `images` dictionary contains only NIfTI hashes. The [engine contract](engine_contract.md#plan-and-embedded-geometry) describes how to compare the manifest and embedded geometry.
+
+- A binary ROI includes every part of the selected parcel meeting the positive display threshold. Custom selections use all labelled cortex. Inspect the review PNGs for coverage, dropout and alignment, particularly near lesions and in inferior temporal cortex.
+- `grid.tsv` lists exact scanner-space node locations, task z or resting r, and separate volume readouts. Task z is interpolated at the node. Voxel labels and volume membership use the nearest T1 voxel. Inspect out-of-ROI nodes, nearby gyri, sulci, depth and field spread with the study team.
+- In a native draft each grid node is named with explicit one-based column and row numbers, for example `GRID_02_Task (1,1)`. These names match the `brainsight_node` column of `grid.tsv`. If you change a grid’s size in Brainsight, Brainsight regenerates the nodes with its own zero-based names, and they no longer match `grid.tsv`.
+- The [viewer engine](engine_contract.md#geometry-and-orientation) supports curved grids and independent node trajectories. Check the target and scalp contact separately, including the handle direction along −Y. A `brain_normal` fallback has no measured scalp contact. Verify pose, twist and accessibility independently before stimulation.
+
+## Tk and batch planning
+
+With Python 3.12+ and Tk, double-click `viewer/engine/Brainsight.command` and enter the participant code, or run these examples from `viewer/`. Adjust the derivatives path to match the analysis Mac.
+
+```bash
+engine/Brainsight.command SUB01 --derivatives ../derivatives --list
+engine/Brainsight.command SUB01 --derivatives ../derivatives
+engine/Brainsight.command SUB01 --derivatives ../derivatives \
+  --map production/sprod_gt_evsem --region L-precentral --region L-superiortemporal \
+  --size 3 --spacing 10 --out ../derivatives/brainsight/new-draft
 ```
 
-**Capture check.** The reference PNG is the original Brainsight 2.3.12 Targets view of a test build with the same plan and image hashes as the packaged test. It predates the relinking rehearsal. The checker locates the two upper coronal and transverse silhouettes in the six-panel layout. It estimates their centers and scales from the outlines and calculates the expected sites from the bright regions in the synthetic MRI. It then matches the colored dots one-to-one and checks the opening crosshairs. It uses no exported point coordinates. The local maximum dot discrepancies were 0.053 pixels coronal and 0.545 pixels transverse. The 2-pixel cutoff is a display regression check chosen for this capture. The sphere marker and center grid node share one visible location.
+- Choose a contrast and left or right FreeSurfer parcel. The initial view contrasts sentence production with picture judgment. Pictures occur in both conditions. Difficulty, decision, response and other differences can remain. Check the participant’s task logs and report against the hypothesis.
+- **Find cluster** moves to the highest interpolated z in the largest six-connected suprathreshold component in that parcel. **Next** cycles through other components by size. Cyan marks the parcel edge. Gold marks suprathreshold voxels inside it and orange marks those outside. Click to move the crosshairs and scroll to change slices. Use the printed orientation labels. In the Tk axial and coronal views the participant’s left is at left.
+- Review pooled z, per-run values and the visit and run identifiers in `plan.json`. Temporal GLS maps have no per-run z values, so their `run_z` entries are empty. Run values are descriptive because the location was selected on the pooled map. Visual input, effort or movement can contribute to a peak. The pilot data involve covert speech and the project’s shuffle checks show excess positives. The z threshold of 3.1 is for display only.
+- **Add at crosshairs** records a point inside the functional ROI. Width 1 gives a marker alone. Widths 3 and 5 add flat square grids. A brain-mask gradient blurred at 9 mm sigma defines the plane. These axes do not estimate a coil pose or field direction. A [language mapping study](https://onlinelibrary.wiley.com/doi/10.1002/hbm.70340) used 1 cm spacing. The configurable 3×3 preview does not imply nine independent stimulation sites or 10 mm accuracy.
+- Select **Anatomy only**, identify each landmark on the skin in three planes and click **Record**. Use **Show** to review a point. Place all four or leave them for the navigator. **Build research draft** writes under `derivatives/brainsight/sub-<ID>/<timestamp>/` by default. It does not open the navigator.
 
-Keep the opening slices, radiological orientation, default zoom, colors and 3 × 2 layout. Use the original full-resolution PNG. A different display scale, layout or color profile can prevent measurement. Review such results manually. A match only covers 10 visible positions in two slices. It cannot verify other slices, landmark placement, a saved copy or any physical targeting accuracy.
+The batch example selects a largest-component peak for each requested parcel. Add `--images-only` to omit the native draft or `--reuse-landmarks path/to/plan.json` to reuse a reviewed set. Supply `--anat-session ses-01` only if it is the correct reference.
 
-**Transfer check.** Keep the original folder beside its matching ZIP. The checker validates the master, compares the archive against its manifest and the included helper against the local source, then runs that helper on a temporary extracted copy. It compares all SQLite tables except the bookmark field and asks macOS Foundation to resolve each bookmark to the new file while the original is still available. The temporary copy is discarded. A local pass still leaves cross-computer loading, saving and reopening in Brainsight 2.6b to be checked on the navigator. If the navigator cannot resolve a link, stop and verify the image and project against the untouched master before proceeding.
+## Landmarks and interpretation
+
+The Brainsight 2.6b user manual, chapter 14, describes the nasal bridge, nose tip and **notch just above each tragus**. Earplugs can deform the tragus itself. Each landmark must be reproducible on the MRI and participant. If a scan cuts off a landmark or the anatomy is ambiguous, resolve it with the trained operator. Never invent missing coordinates.
+
+The tool reuses image landmarks only when the subject and T1 hash match. The operator must register and verify the participant at every visit, check independent locations near the regions of interest and recheck after movement. Registration error can be substantial even with neuronavigation, as discussed by [Matilainen et al.](https://pubmed.ncbi.nlm.nih.gov/38479018/). The software does not validate the stimulation field. The lab remains responsible for study approval, participant screening, calibration, protocol and safety.
+
+For a causal claim, define the speech outcome and comparison task in advance, include [controls for sensory and nonspecific effects](https://doi.org/10.1038/s41596-025-01182-4) and test reproducibility on independent data. An fMRI peak alone cannot establish that a location is necessary for speech.

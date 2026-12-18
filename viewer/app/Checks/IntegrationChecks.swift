@@ -3,20 +3,90 @@ import Foundation
 import simd
 
 private struct ExportedPlan: Decodable {
-    struct Target: Decodable {
+    struct Target: Decodable, Equatable {
         let annotation_type: String
+        let ras: [Double]
         let axes: [[Double]]
         let scalp_ras: [Double]?
         let depth_mm: Double?
     }
-    struct Grid: Decodable {
+    struct Grid: Decodable, Equatable {
         let curved: Bool
         let nodes: [GridPoint]
     }
-    struct Overlay: Decodable { let kind: String }
+    struct Overlay: Decodable, Equatable {
+        let file, name, kind: String
+        let min, max: Double
+    }
+    struct Landmark: Decodable {
+        let name: String
+        let ras: [Double]
+        let verified: Bool
+    }
+    struct Reconstruction: Decodable {
+        let name, kind, frame, geometry_sha256, rrmesh_sha256: String
+        let should_blend: Bool
+    }
+    let images: [String: String]
+    let reconstructions: [Reconstruction]?
     let overlays: [Overlay]
+    let landmarks: [Landmark]
+    let warnings: [String]
     let targets: [Target]
     let grids: [Grid]
+}
+
+// The engine writes every digest as 64 lowercase hexadecimal characters.
+private func isSHA256(_ value: String) -> Bool {
+    value.utf8.count == 64 && value.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
+}
+
+// Each export must keep the reviewed landmarks in request order, verified and at the coordinates that were sent.
+private func checkLandmarks(_ saved: [ExportedPlan.Landmark], expected: [LandmarkDTO], _ label: String) throws {
+    try expect(saved.map(\.name) == expected.map(\.name), "\(label) plan.json landmark names or count differ from the request")
+    for (mark, sent) in zip(saved, expected) {
+        let ras = sent.ras ?? []
+        try expect(mark.verified && mark.ras.isPoint && ras.isPoint && simd_distance(mark.ras.vector, ras.vector) < 1e-6,
+                   "\(label) plan.json moved landmark \(mark.name) or dropped its verification")
+    }
+}
+
+// The demo provides both hemispheres, measured midthickness and a full-head T1.
+private func checkNativeExport(_ project: ExportResponse, matching imagesOnly: ExportedPlan,
+                               landmarks expected: [LandmarkDTO]) throws {
+    try expect(AppState.exportModeIssue(project, imagesOnly: false) == nil &&
+               AppState.exportModeIssue(project, imagesOnly: true) != nil,
+               "Export mode check must accept the native result and reject it as images only")
+    let folder = URL(fileURLWithPath: project.folder)
+    let draft = folder.appendingPathComponent("DRAFT.bsproj")
+    let file = try draft.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+    try expect(project.hasBsproj && file.isRegularFile == true && (file.fileSize ?? 0) > 0,
+               "Missing or empty Brainsight 2.6b draft")
+    let data = try Data(contentsOf: folder.appendingPathComponent("plan.json"))
+    let plan = try JSONDecoder().decode(ExportedPlan.self, from: data)
+    try expect(plan.targets == imagesOnly.targets && plan.grids == imagesOnly.grids &&
+               !plan.images.isEmpty && plan.images == imagesOnly.images &&
+               plan.images.keys.allSatisfy { $0.hasSuffix(".nii") },
+               "Native export changed target poses, grid nodes or NIfTI images")
+    try expect(plan.overlays == imagesOnly.overlays, "Native export changed overlay files, kinds or display ranges")
+    try expect(project.summary.landmarks == expected.count, "Native export summary landmark count")
+    try checkLandmarks(plan.landmarks, expected: expected, "Native")
+    // Native plans append reconstruction availability warnings after the warnings both formats share.
+    try expect(plan.warnings.starts(with: imagesOnly.warnings) && project.warnings == plan.warnings,
+               "Native warnings differ from the images-only export or from their plan.json")
+    let kinds = ["FreeSurfer Midthickness": "cortex_midthickness", "FreeSurfer Pial": "cortex_pial", "Skin": "skin"]
+    let surfaces = plan.reconstructions ?? []
+    let names = surfaces.map(\.name).sorted()
+    try expect(names == kinds.keys.sorted(), "Incomplete demo reconstructions in plan.json")
+    for surface in surfaces {
+        try expect(surface.kind == kinds[surface.name] && surface.frame == "scanner_ras" &&
+                   surface.should_blend == (surface.kind != "skin") && isSHA256(surface.geometry_sha256) &&
+                   isSHA256(surface.rrmesh_sha256) && surface.geometry_sha256 != surface.rrmesh_sha256,
+                   "Invalid reconstruction metadata or digests for \(surface.name)")
+    }
+    if let reported = project.reconstructions {
+        try expect(reported.sorted() == names, "Exported reconstruction names differ from plan.json")
+    }
 }
 
 @MainActor
@@ -258,16 +328,23 @@ func checkIntegration(_ root: URL) async throws {
     try expect(payload.targets.map(\.curved) == [false, true, true] && payload.targets.allSatisfy(\.trajectory) &&
                payload.targets.map(\.angle) == [90, 105, 35], "Export geometry and coil angles")
     let result = try await bridge.exportProject(study, payload: payload, out: root.appendingPathComponent("export"), imagesOnly: true)
-    try expect(!result.hasBsproj && result.summary.landmarks == 4 && result.summary.grids == 2 &&
+    try expect(!result.hasBsproj && result.reconstructions?.isEmpty != false &&
+               result.summary.landmarks == 4 && result.summary.grids == 2 &&
                result.summary.targets == 3 && FileManager.default.fileExists(atPath: result.zip), "Images-only export")
+    try expect(AppState.exportModeIssue(result, imagesOnly: true) == nil &&
+               AppState.exportModeIssue(result, imagesOnly: false) != nil,
+               "Export mode check must accept the images-only result and reject it as a native draft")
     let planURL = URL(fileURLWithPath: result.folder).appendingPathComponent("plan.json")
     let plan = try JSONDecoder().decode(ExportedPlan.self, from: Data(contentsOf: planURL))
-    try expect(plan.overlays.contains { $0.kind == "r" }, "Rest provenance in the exported plan")
+    try expect(plan.reconstructions?.isEmpty == true, "Images-only plan.json needs an empty reconstructions array")
+    try checkLandmarks(plan.landmarks, expected: payload.landmarks, "Images-only")
+    try expect(result.warnings == plan.warnings, "Images-only export warnings differ from plan.json")
+    try expect(Set(plan.overlays.map(\.kind)).isSuperset(of: ["z", "r"]), "Task and rest overlays in the exported plan")
     try expect(plan.targets.count == 3 && plan.targets.allSatisfy { $0.annotation_type == "trajectory" },
                "Expected three oriented target annotations")
     try expect(plan.grids.count == 2 && plan.grids.allSatisfy(\.curved), "Expected two curved grids")
     for (saved, target) in zip(plan.targets, state.targets) {
-        try expect(saved.axes == target.pick.axes, "Exported center axes differ for \(target.name)")
+        try expect(saved.ras == target.pick.ras && saved.axes == target.pick.axes, "Exported center pose differs for \(target.name)")
         try expect(saved.scalp_ras == target.pick.scalpRAS && saved.depth_mm == target.pick.depthMM,
                    "Exported scalp contact or depth differs for \(target.name)")
     }
@@ -280,12 +357,10 @@ func checkIntegration(_ root: URL) async throws {
     print("Images-only export", result.summary.targets, "targets,", result.summary.grids, "grids,", result.summary.landmarks, "verified landmarks")
     if state.loaded?.nativeExport == true {
         let project = try await bridge.exportProject(study, payload: payload, out: root.appendingPathComponent("native"), imagesOnly: false)
-        let folder = URL(fileURLWithPath: project.folder)
-        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-        try expect(project.hasBsproj && files.contains { $0.pathExtension == "bsproj" }, "Native project export")
-        print("Native Brainsight .bsproj draft passed")
+        try checkNativeExport(project, matching: plan, landmarks: payload.landmarks)
+        print("Brainsight 2.6b draft and three embedded demo reconstructions passed")
     } else {
-        print("No native v17 template · verified images-only fallback")
+        print("Brainsight 2.6b native export unavailable (v21) · verified images-only fallback")
     }
     state.setTMSMode(false)
     try expect(!state.canExport && state.targets.count == 3 && state.surface == .cortex && state.viewMode == .surface3D,

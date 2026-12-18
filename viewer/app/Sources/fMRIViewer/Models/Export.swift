@@ -10,16 +10,20 @@ extension AppState {
         !targets.contains { $0.isEditing || running.contains(.grid($0.id)) }
     }
 
-    var exportSummary: String {
-        let mode: String
-        if loaded?.nativeExport == true { mode = "Brainsight 2.3.12 draft and images" }
-        else if loaded?.hasV17Template == true { mode = "Images only · Swift unavailable" }
-        else { mode = "Images only · No Brainsight 2.3.12 template" }
+    private var exportMode: String {
+        guard let loaded, loaded.hasV21Template else { return "Images only · No Brainsight 2.6b template" }
+        if loaded.nativeExport { return "Brainsight 2.6b draft and images" }
+        return loaded.canBuildNative == false ? "Images only · Swift unavailable" : "Images only · Native export unavailable"
+    }
+
+    private var exportDetails: String {
         let controls = targets.filter(\.allowBelowThreshold).map(\.name)
         let status = verifiedCount == 4 ? "4 verified landmarks" : "No landmarks"
         let overridden = controls.isEmpty ? "" : "\nControl targets · " + controls.joined(separator: ", ")
-        return "\(mode)\n\(targets.count) targets · \(status)\(overridden)"
+        return "\(targets.count) targets · \(status)\(overridden)"
     }
+
+    var exportSummary: String { "\(exportMode)\n\(exportDetails)" }
 
     // Re-validates every target, grid bound, and landmark set before handing off to the engine.
     func makePayload() throws -> ExportRequestPayload {
@@ -63,6 +67,16 @@ extension AppState {
         }
     }
 
+    // Returns an error message when the engine's has_bsproj flag disagrees with the requested export format.
+    nonisolated static func exportModeIssue(_ result: ExportResponse, imagesOnly: Bool) -> String? {
+        let expectsDraft = !imagesOnly
+        if result.hasBsproj == expectsDraft { return nil }
+        let mismatch = imagesOnly
+            ? "Images only was requested, but the engine also reported a Brainsight draft (DRAFT.bsproj)."
+            : "A Brainsight 2.6b draft was requested, but the engine reported no DRAFT.bsproj."
+        return mismatch + " The targets still count as unexported. Check or delete the folder before using it: \(result.folder)"
+    }
+
     // Prompts for a destination folder and runs the export in a one-shot engine process.
     func exportProject() {
         guard tmsMode, let study, let loaded, !isBusy else { return }
@@ -73,19 +87,36 @@ extension AppState {
             panel.canChooseDirectories = true
             panel.canCreateDirectories = true
             panel.allowsMultipleSelection = false
-            panel.message = exportSummary
-            panel.prompt = loaded.nativeExport ? "Export Project" : "Export Images Only"
+            let format = NSPopUpButton(frame: .zero, pullsDown: false)
+            if loaded.nativeExport {
+                format.addItems(withTitles: [exportMode, "Images only"])
+                format.setAccessibilityLabel("Export format")
+                format.sizeToFit()
+                panel.accessoryView = format
+                panel.isAccessoryViewDisclosed = true
+                panel.message = exportDetails
+                panel.prompt = "Export"
+            } else {
+                panel.message = exportSummary
+                panel.prompt = "Export Images Only"
+            }
             guard panel.runModal() == .OK, let parent = panel.url else { return }
+            let imagesOnly = !loaded.nativeExport || format.indexOfSelectedItem == 1
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.dateFormat = "yyyyMMdd_HHmmss"
             let base = "Brainsight_sub-\(study.id.subject)_\(formatter.string(from: Date()))"
             request(.export, operation: { [bridge] in
                 let out = Self.availableDirectory(parent: parent, base: base)
-                return try await bridge.exportProject(study, payload: payload, out: out, imagesOnly: !loaded.nativeExport)
+                return try await bridge.exportProject(study, payload: payload, out: out, imagesOnly: imagesOnly)
             }, failure: { [self] message in
                 panelError = PanelError(title: "Export failed", message: message)
             }) { [self] result in
+                // Only a result in the requested format counts as exported.
+                if let issue = Self.exportModeIssue(result, imagesOnly: imagesOnly) {
+                    panelError = PanelError(title: "Export failed", message: issue)
+                    return
+                }
                 dirty = false
                 exportResult = result
                 showExportSheet = true

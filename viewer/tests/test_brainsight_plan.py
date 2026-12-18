@@ -1,15 +1,20 @@
 """Run from project root with PYTHONPATH=engine .venv/bin/python -m unittest discover -s tests -p test_brainsight_plan.py."""
 
+import errno
 import json
+import plistlib
 import tempfile
 import unittest
 import zipfile
-from unittest.mock import patch
 from pathlib import Path
+from unittest.mock import patch
 
+import brainsight_cortex as cortex
 import brainsight_plan as bp
+import brainsight_v21 as v21
 import nibabel as nib
 import numpy as np
+from brainsight_demo import _save_gifti_surface
 from brainsight_picker import VIEWS, from_pixel, view_box
 
 
@@ -60,6 +65,57 @@ class PlanningTests(unittest.TestCase):
         s.select(bp.DEFAULT_MAP)
         return s
 
+    def write_shell(self, kind, offset, scale=1.):
+        """Put a small closed shell at a known displacement from the left cortical block."""
+        unit, faces = cortex._icosphere(1)
+        scanner = self.aff[:3, 3] + [12. + offset, 32., 32.] + unit * [.5, 2., 2.]
+        transform = np.diag([scale, scale, scale, 1.])
+        if scale != 1.:
+            transform[:3, 3] = [100., -30., 15.]
+        raw = nib.affines.apply_affine(np.linalg.inv(transform), scanner)
+        path = self.meta.parent / f"sub-X_ses-01_hemi-L_{kind}.surf.gii"
+        _save_gifti_surface(path, raw, faces)
+        gii = nib.load(path)
+        gii.darrays[0].coordsys.xform = transform
+        nib.save(gii, path)
+        return path
+
+    def test_scaled_gifti_separations_are_checked_in_scanner_mm(self):
+        # A separation of 0.8 file units becomes 8 mm in scanner space. The measured
+        # mid remains exactly on the left ribbon and cannot vouch for the pial.
+        self.write_shell("midthickness", 0., 10.)
+        self.write_shell("pial", 8., 10.)
+        with self.assertRaisesRegex(ValueError, "pial and midthickness surfaces disagree"):
+            cortex.hemisphere(self.study(), "L")
+        self.write_shell("pial", 1., 10.)
+        self.write_shell("white", -13., 10.)
+        with self.assertRaisesRegex(ValueError, "pial and white surfaces disagree"):
+            cortex.hemisphere(self.study(), "L")
+        # Conversely, large file-space separations are valid when they resolve
+        # to a 2 mm pial-to-white distance on the scanner grid.
+        for kind, offset in (("pial", 0.), ("midthickness", -1.), ("white", -2.)):
+            self.write_shell(kind, offset, .1)
+        mesh = cortex.hemisphere(self.study(), "L")
+        self.assertEqual(mesh.alignment, 1.)
+        np.testing.assert_allclose(np.linalg.norm(mesh.verts - mesh.white, axis=1), 2., atol=2e-5)
+
+    def test_pial_alignment_is_checked_independently_of_mid(self):
+        self.write_shell("pial", 5.)
+        self.write_shell("midthickness", 0.)
+        with self.assertRaisesRegex(ValueError, "pial surface alignment failed"):
+            cortex.hemisphere(self.study(), "L")
+
+    def test_invalid_gifti_transforms_fail_even_when_raw_points_align(self):
+        path = self.write_shell("pial", 0.)
+        for index, value in (((0, 0), 0.), ((3, 1), 1e-6), ((3, 3), 2.), ((0, 2), np.nan)):
+            gii = nib.load(path)
+            matrix = np.eye(4)
+            matrix[index] = value
+            gii.darrays[0].coordsys.xform = matrix
+            nib.save(gii, path)
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "Invalid transform"):
+                cortex.hemisphere(self.study(), "L")
+
     def test_peak_ras_survives_storage_orientation(self):
         # Use integral origins so every flipped NIfTI sform is exactly representable.
         images = {}
@@ -101,6 +157,8 @@ class PlanningTests(unittest.TestCase):
             self.assertIsNone(archive.testzip())
             self.assertEqual(archive.read("out/plan.json"), (out / "plan.json").read_bytes())
         plan = json.loads((out / "plan.json").read_text())
+        self.assertEqual(plan["reconstructions"], [])
+        self.assertEqual(next(o["min"] for o in plan["overlays"] if o["kind"] == "atlas"), .5)
         self.assertEqual(len(plan["images"]), 4)
         for name, digest in plan["images"].items():
             self.assertEqual(digest, bp.sha(out / name))
@@ -156,14 +214,10 @@ class PlanningTests(unittest.TestCase):
     def test_all_publication_failures_clean_the_private_draft(self):
         s = self.study()
         item = s.draft("L-precentral", 3.1, size=1)
-        for name in ("brainsight_plan._write", "brainsight_v17.build", "brainsight_plan.write_checksums",
+        for name in ("brainsight_plan._write", "brainsight_v21.build", "brainsight_plan.write_checksums",
                      "brainsight_plan.package"):
             out = self.root / name
-            def fail(*args):
-                if name.endswith("package"):
-                    out.with_name(out.name + ".zip").write_bytes(b"partial")
-                raise RuntimeError("interrupted")
-            with self.subTest(step=name), patch(name, side_effect=fail):
+            with self.subTest(step=name), patch(name, side_effect=RuntimeError("interrupted")):
                 with self.assertRaisesRegex(RuntimeError, "interrupted"):
                     bp.export(s, [item], [], out, native=name.endswith("build"))
                 self.assertFalse(out.exists())
@@ -173,6 +227,89 @@ class PlanningTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             bp.export(s, [item], [], self.root / "old", False)
         self.assertEqual(old.read_bytes(), b"private existing archive")
+
+    def test_zip_failure_preserves_concurrent_archive_and_removes_own_partial_copy(self):
+        s = self.study()
+        item = s.draft("L-precentral", 3.1, size=1)
+        out = self.root / "competing"
+        dest = out.with_suffix(".zip")
+
+        def interrupted():
+            dest.write_bytes(b"published by someone else")
+            raise OSError(errno.EIO, "zip check interrupted")
+
+        with (patch.object(zipfile.ZipFile, "testzip", side_effect=interrupted),
+              self.assertRaisesRegex(OSError, "zip check interrupted")):
+            bp.export(s, [item], [], out, native=False)
+        self.assertFalse(out.exists())
+        self.assertEqual(dest.read_bytes(), b"published by someone else")
+        partial = self.root / "partial.zip"
+        with (patch.object(bp.os, "link", side_effect=OSError(errno.ENOTSUP, "no links")),
+              patch.object(bp.shutil, "copyfileobj", side_effect=OSError(errno.ENOSPC, "copy failed")),
+              self.assertRaisesRegex(OSError, "copy failed")):
+            bp._publish_exclusive(dest, partial)
+        self.assertFalse(partial.exists())
+        self.assertEqual(dest.read_bytes(), b"published by someone else")
+
+    def test_zip_rollback_leaves_a_replacement_at_the_same_path(self):
+        s = self.study()
+        item = s.draft("L-precentral", 3.1, size=1)
+        out = self.root / "racing"
+        dest = out.with_suffix(".zip")
+        publish = bp._publish_exclusive
+
+        def replace_published(src, dst):
+            created = publish(src, dst)
+            dst.unlink()
+            dst.write_bytes(b"replacement")
+            return created
+
+        with (patch.object(bp, "_publish_exclusive", side_effect=replace_published),
+              self.assertRaisesRegex(ValueError, "Transfer archive was replaced")):
+            bp.export(s, [item], [], out, native=False)
+        self.assertFalse(out.exists())
+        self.assertEqual(dest.read_bytes(), b"replacement")
+
+        partial = self.root / "partial.zip"
+
+        def replace_partial(inp, output):
+            partial.unlink()
+            partial.write_bytes(b"another replacement")
+            raise OSError(errno.ENOSPC, "copy failed")
+
+        with (patch.object(bp.os, "link", side_effect=OSError(errno.ENOTSUP, "no links")),
+              patch.object(bp.shutil, "copyfileobj", side_effect=replace_partial),
+              self.assertRaisesRegex(OSError, "copy failed")):
+            bp._publish_exclusive(dest, partial)
+        self.assertEqual(partial.read_bytes(), b"another replacement")
+
+    def test_functional_ceiling_includes_peak_without_promoting_subthreshold_voxels(self):
+        s = self.study()
+        for label, threshold in (("narrow", s.maximum - .01), ("peak", s.maximum),
+                                 ("empty", s.maximum + .01)):
+            with self.subTest(label=label):
+                item = s.draft("L-precentral", threshold, size=1, allow_below_threshold=threshold > s.maximum)
+                out = bp.export(s, [item], [], self.root / label, native=False)
+                raw = json.loads((out / "plan.json").read_text())
+                checked = v21._load_plan(out)
+                self.assertEqual(raw["maps"][0]["threshold"], threshold)
+                stats = [o for o in checked.overlays if o.kind == "z"]
+                if threshold > s.maximum:
+                    self.assertEqual(stats, [])
+                    self.assertIn("without a live overlay", " ".join(raw["warnings"]))
+                    file = raw["maps"][0]["review_file"]
+                    self.assertEqual(bp.sha(out / file), raw["images"][file])
+                    np.testing.assert_array_equal(nib.load(out / file).dataobj, s.z)
+                    self.assertFalse(next(o for o in checked.overlays if o.kind == "roi").mask.any())
+                    raw["maps"][0]["threshold"] = s.maximum
+                    (out / "plan.json").write_text(json.dumps(raw))
+                    with self.assertRaisesRegex(ValueError, "Invalid below-threshold review map"):
+                        v21._load_plan(out)
+                else:
+                    stat, = stats
+                    self.assertEqual(stat.high, s.maximum)
+                    self.assertTrue(0. < stat.low < stat.high)
+                    np.testing.assert_array_equal(s.z >= np.float64(stat.low), s.z >= np.float64(threshold))
 
     def test_export_rehashes_sources_after_selection(self):
         s = self.study()
@@ -184,7 +321,6 @@ class PlanningTests(unittest.TestCase):
 
     def test_oblique_nonunit_grid_preserves_scanner_world_coordinates(self):
         from scipy.spatial.transform import Rotation
-        import brainsight_v17 as v17
         # Apply the same scanner transform to all images. Preserve physical left/right order.
         change = np.eye(4)
         change[:3, :3] = Rotation.from_euler("z", 12, degrees=True).as_matrix() @ np.diag([1.2, .95, 1.1])
@@ -199,6 +335,16 @@ class PlanningTests(unittest.TestCase):
             image.set_qform(affine, 1)
             image.set_sform(affine, 1)
             nib.save(image, path)
+        # The GIFTIs already contain scanner coordinates, even for an oblique T1.
+        # Place two small closed shells inside each labelled voxel block.
+        unit, faces = cortex._icosphere(1)
+        expected = {"midthickness": [], "pial": []}
+        for h, x in (("L", 12), ("R", 53)):
+            for kind, scale in (("midthickness", .8), ("pial", 1.)):
+                voxel = [x, 32, 32] + unit * [1., 4., 3.] * scale
+                scanner = nib.affines.apply_affine(change @ self.aff, voxel).astype(np.float32)
+                expected[kind].append(scanner)
+                _save_gifti_surface(self.meta.parent / f"sub-X_ses-01_hemi-{h}_{kind}.surf.gii", scanner, faces)
         s = self.study()
         self.assertTrue(s.resampled)
         # The resampled box includes corners outside the acquired oblique FOV.
@@ -213,11 +359,28 @@ class PlanningTests(unittest.TestCase):
         item = s.draft("L-precentral", 3.1, size=1)
         self.assertLess(np.linalg.norm(reference - item["ras"]), 1.)
         out = bp.export(s, [item], [], self.root / "oblique", False)
-        proj = v17._load_plan(out)
+        proj = v21._load_plan(out)
         np.testing.assert_allclose(proj.targets["DRAFT_01_L-precentral"], item["ras"])
         raw = json.loads((out / "plan.json").read_text())
         self.assertTrue(raw["resampled"])
         np.testing.assert_allclose(raw["source_affine"], change @ self.aff, atol=1e-5)
+
+        native = self.root / "oblique_native"
+        native.mkdir()
+        meshes = bp._write(s, [item], [], native, native=True)
+        draft = v21._load_plan(native.resolve())
+        self.assertEqual([r["name"] for r in draft.reconstructions], ["FreeSurfer Midthickness", "FreeSurfer Pial"])
+        np.testing.assert_array_equal(draft.world, proj.world)
+        for mesh, meta, kind in zip(meshes, draft.reconstructions, expected, strict=True):
+            archive = v21._mesh_archive(mesh, draft)
+            v21._check_embedded_mesh(archive, meta, draft)
+            objects = plistlib.loads(archive)["$objects"]
+            points = np.frombuffer(objects[objects[1]["points"].data], "<f8").reshape(-1, 3)
+            # Explicitly undo the internal right/anterior origin, independent of the writer.
+            ijk = points.copy()
+            ijk[:, :2] = np.array(s.ref.shape[:2]) - 1 - points[:, :2]
+            decoded = nib.affines.apply_affine(s.ref.affine, ijk)
+            self.assertEqual(np.linalg.norm(decoded - np.concatenate(expected[kind]), axis=1).max(), 0.0)
 
     def test_pixel_orientation(self):
         shape = (192, 256, 256)

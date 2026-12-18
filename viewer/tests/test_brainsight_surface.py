@@ -1,6 +1,7 @@
 """End-to-end tests for brainsight_surface.py, brainsight_pack.py, and brainsight_plan.py extensions."""
 
 import json
+import shutil
 import struct
 import subprocess
 import sys
@@ -8,6 +9,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 import nibabel as nib
 import numpy as np
@@ -15,6 +17,7 @@ from PIL import Image
 
 import brainsight_plan as bp
 import brainsight_surface as bs
+import brainsight_v21 as v21
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SURFACE_CLI = REPO_ROOT / "engine" / "brainsight_surface.py"
@@ -71,11 +74,29 @@ class SurfaceBridgeTests(unittest.TestCase):
     def tearDownClass(cls):
         cls._td.cleanup()
 
+    def check_capabilities(self, result):
+        self.assertEqual(v21.TEMPLATE.name, "MNIICBM152-v21.bsproj")
+        self.assertIs(result["has_v21_template"], v21.TEMPLATE.is_file())
+        available = v21.TEMPLATE.is_file() and sys.platform == "darwin" and bool(shutil.which("swift"))
+        self.assertIs(result["can_build_native"], available)
+
+    def test_native_capabilities_require_template_mac_and_swift(self):
+        for template, platform, swift, expected in (
+            (True, "darwin", "/usr/bin/swift", True),
+            (False, "darwin", "/usr/bin/swift", False),
+            (True, "darwin", None, False),
+            (True, "linux", "/usr/bin/swift", False),
+        ):
+            with self.subTest(template=template, platform=platform, swift=swift), \
+                    patch.object(bs, "_has_v21_template", return_value=template), \
+                    patch.object(sys, "platform", platform), patch.object(shutil, "which", return_value=swift):
+                self.assertEqual(bs._capabilities(), {"has_v21_template": template, "can_build_native": expected})
+
     def test_01_discover_project_and_derivatives_roots(self):
         for root in (self.demo_root, self.deriv):
             out = _run_json(SURFACE_CLI, "discover", "--root", str(root))
             self.assertEqual(Path(out["derivatives_root"]).resolve(), self.deriv.resolve())
-            self.assertIsInstance(out["has_v17_template"], bool)
+            self.check_capabilities(out)
             self.assertEqual(len(out["subjects"]), 1)
             sub = out["subjects"][0]
             self.assertEqual(sub["id"], "DEMO")
@@ -91,6 +112,7 @@ class SurfaceBridgeTests(unittest.TestCase):
             SURFACE_CLI, "load", "--root", str(self.demo_root), "--subject", "DEMO", "--cache", str(cache)
         )
         self.assertEqual(out["subject"], "DEMO")
+        self.check_capabilities(out)
         self.assertEqual(out["default_map"], "production/sprod_gt_evsem")
         self.assertEqual(len(out["t1_shape"]), 3)
         self.assertEqual(len(out["center_ras"]), 3)
@@ -502,6 +524,9 @@ class SurfaceBridgeTests(unittest.TestCase):
             "--images-only",
         )
         self.assertFalse(res["has_bsproj"])
+        self.assertEqual(res["reconstructions"], [])
+        self.assertFalse((out_dir / v21.DRAFT).exists())
+        self.assertFalse((out_dir / "Relink.command").exists())
         self.assertEqual(res["summary"]["targets"], 3)
         self.assertEqual(res["summary"]["grids"], 1)
         self.assertEqual(res["summary"]["landmarks"], 4)
@@ -511,6 +536,7 @@ class SurfaceBridgeTests(unittest.TestCase):
             self.assertIsNone(zf.testzip())
 
         plan = json.loads((out_dir / "plan.json").read_text())
+        self.assertEqual(plan["reconstructions"], [])
         self.assertEqual(plan["targets"][0]["name"], "DRAFT_01_SpeechMotor_55b")
         self.assertEqual(plan["grids"][0]["name"], "GRID_01_SpeechMotor_55b")
         self.assertEqual(plan["targets"][1]["name"], "DRAFT_02_Ctrl_RSTG")

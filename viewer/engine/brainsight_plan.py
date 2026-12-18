@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Prepare research drafts from native-space fMRIPrep and firstlevel outputs.
 
-The input grid convention and the legacy writer are deliberately narrow. No MNI,
-FreeSurfer surface RAS, raw scanner data or device commands here.
+The Brainsight 2.6b writer takes native scanner RAS+ coordinates and a
+1 mm working grid. Image-only bundles need no vendor installation.
 """
 
 from collections import OrderedDict
@@ -26,7 +26,7 @@ from nibabel.affines import apply_affine
 from scipy import ndimage as ndi
 
 import brainsight_sources as src
-from brainsight_v17 import GRID_ATOL
+from brainsight_v21 import GRID_ATOL
 from brainsight_trajectory import (
     CorticalEnvelope, _compute_depth_mm, axes_from_normal as trajectory_axes,
     brain_normal, curved_grid_nodes, optimize_trajectory, transport_frame,
@@ -666,11 +666,21 @@ def write_checksums(folder):
     (folder / "SHA256SUMS").write_text("".join(f"{sha(p)}  {p.name}\n" for p in files))
 
 
-def _publish_exclusive(src: Path, dst: Path) -> None:
-    """Publish src to dst without overwriting dst, falling back when hard links are unsupported."""
+def _remove_own_archive(path, created):
+    """A competing writer may have replaced the path since our exclusive create."""
+    try:
+        if os.path.samestat(created, path.lstat()):
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _publish_exclusive(src: Path, dst: Path) -> os.stat_result:
+    """Publish without overwriting dst and return the identity of the file we created."""
+    source = src.stat()
     try:
         os.link(src, dst)
-        return
+        return source
     except OSError as exc:
         if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.EXDEV, errno.EMLINK):
             raise
@@ -678,14 +688,16 @@ def _publish_exclusive(src: Path, dst: Path) -> None:
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     fd = os.open(dst, flags, 0o600)
+    created = os.fstat(fd)
     try:
         with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
             shutil.copyfileobj(inp, out)
             out.flush()
             os.fsync(out.fileno())
     except BaseException:
-        dst.unlink(missing_ok=True)
+        _remove_own_archive(dst, created)
         raise
+    return created
 
 
 def package(folder):
@@ -697,15 +709,22 @@ def package(folder):
         require(Path(name).name == name and not (folder / name).is_symlink(), "Invalid bundle path")
         require(sha(folder / name) == digest, f"{name} has changed")
         names.append(name)
-    with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
-        archive = Path(tmp) / "transfer.zip"
-        with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=3) as z:
-            for name in names:
-                z.write(folder / name, folder.name + "/" + name)
-        archive.chmod(0o600)
-        with zipfile.ZipFile(archive) as z:
-            require(z.testzip() is None, "Transfer archive failed its integrity check")
-        _publish_exclusive(archive, dest)
+    published = None
+    try:
+        with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+            archive = Path(tmp) / "transfer.zip"
+            with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=3) as z:
+                for name in names:
+                    z.write(folder / name, folder.name + "/" + name)
+            archive.chmod(0o600)
+            with zipfile.ZipFile(archive) as z:
+                require(z.testzip() is None, "Transfer archive failed its integrity check")
+            published = _publish_exclusive(archive, dest)
+        require(os.path.samestat(published, dest.lstat()), "Transfer archive was replaced")
+    except BaseException:
+        if published is not None:
+            _remove_own_archive(dest, published)
+        raise
     return dest
 
 
@@ -726,28 +745,24 @@ def export(study, items, landmarks, out, native=True):
     dest = out.with_name(out.name + ".zip")
     require(not dest.is_symlink() and not dest.exists(), "Transfer archive already exists")
     out.mkdir(mode=0o700, parents=True)
-    packaging = False
     try:
-        _write(study, items, landmarks, out)
+        meshes = _write(study, items, landmarks, out, native)
         if native:
-            from brainsight_v17 import build
-            build(out)
+            from brainsight_v21 import build
+            build(out, meshes=meshes)
             require((out / "DRAFT.bsproj").is_file(), "Native writer did not produce DRAFT.bsproj")
         write_checksums(out)
-        packaging = True
         package(out)
         require(dest.is_file(), "Transfer archive was not created")
-    except BaseException as exc:
-        # package publishes with a no-clobber create/link. Preserve a competing writer's zip.
-        if packaging and not isinstance(exc, FileExistsError):
-            dest.unlink(missing_ok=True)
+    except BaseException:
+        # Only package() knows whether this export actually published the ZIP.
         shutil.rmtree(out)
         raise
     return out
 
 
 # Write NIfTI volumes, QC images, grid.tsv, plan.json, and READ-ME.txt into the new draft folder.
-def _write(study, items, landmarks, out):
+def _write(study, items, landmarks, out, native=False):
     from brainsight_picker import grid_png, review_png, landmark_png
     sub = "sub-" + study.subject
     anatomy = sub + "_T1w.nii"
@@ -757,14 +772,14 @@ def _write(study, items, landmarks, out):
     if extended:
         review = ("Auto-oriented scalp-normal trajectories and curved grids are research drafts.\n"
                   "A brain_normal fallback has no measured scalp contact. Verify each coil pose,\n"
-                  "twist and accessibility in Brainsight 2.3.12 before stimulation.\n"
+                  "twist and accessibility in Brainsight 2.6b before stimulation.\n"
                   "No stimulation parameters are supplied.")
     else:
         review = "No coil position, orientation, stimulation parameters, or causal conclusion is supplied."
     plan = {
         "subject": study.subject, "anat_session": study.anat_session, "anatomy": anatomy,
         "overlays": [], "targets": [], "grids": [], "landmarks": landmarks,
-        "warnings": landmark_warnings,
+        "warnings": landmark_warnings, "reconstructions": [],
         "status": ("RESEARCH DRAFT. Requires independent review. No registration. " + review if extended
                    else "RESEARCH DRAFT. Requires independent review. No coil poses or registration."),
         "frame": "native NIfTI scanner RAS+ mm", "affine": study.ref.affine.tolist(),
@@ -789,7 +804,7 @@ def _write(study, items, landmarks, out):
         lines.append(f"{i}\t{LABELS[region]}\t{region}")
     atlas[study.cortex] = lut[study.labels[study.cortex]]
     (out / "atlas.tsv").write_text("\n".join(lines) + "\n")
-    overlay("aparc", atlas, "atlas", 0, len(study.parcels))
+    overlay("aparc", atlas, "atlas", .5, len(study.parcels))
     nodes = ["grid\tcolumn\trow\tR_mm\tA_mm\tS_mm\taparc\tz\tin_functional_ROI\tbrainsight_node"
              "\tunit\tvalue\tvolume_value\tvolume_in_ROI"]
     if extended:
@@ -828,12 +843,13 @@ def _write(study, items, landmarks, out):
         require(item.get("allow_below_threshold") is True or
                 (study.cortex[p] and float(view.z[p]) >= threshold and item["value"] >= threshold),
                 "Click within the highlighted functional ROI")
-        if rest or item.get("display_hash"):
+        if rest or "display_hash" in item:
             from brainsight_cortex import display_files
             files = display_files(view, key)
             sources.update(files)
-            require(item.get("display_hash", view.hashes(files)) == view.hashes(files), "Stale surface inputs")
-            expected.update(view.hashes(files))
+            display_hash = view.hashes(files)
+            require(item.get("display_hash") == display_hash, "Stale surface inputs")
+            expected.update(display_hash)
         if rest:
             from brainsight_cortex import overlay as surface_values
             vals = surface_values(view, key)[0 if item["hemisphere"] == "L" else 1]
@@ -845,9 +861,22 @@ def _write(study, items, landmarks, out):
         ident = f"{n:02d}_" + (_sanitize_name(item.get("name")) or region)
         review_png(view, item, out / f"review_{ident}.png")
         if (key, threshold) not in done:
-            overlay(f"{n:02d}_" + _sanitize_name(key), view.z, item["unit"], threshold,
-                    max(view.maximum, threshold + (0.01 if rest else 0.1)))
-            plan["maps"].append({**view.map_info, "threshold": threshold})
+            name = f"{n:02d}_" + _sanitize_name(key)
+            record = {**view.map_info, "threshold": threshold}
+            if view.maximum < threshold:
+                # Preserve the source values for review without letting the
+                # navigator clamp the cutoff and display subthreshold voxels.
+                record["review_file"] = f"{sub}_{name}.nii"
+                save_nii(out / record["review_file"], view.z, study.ref)
+                plan["warnings"].append(
+                    f"{key}: no voxels reach {item['unit']} ≥ {threshold:g}. "
+                    f"Saved {record['review_file']} for review without a live overlay.")
+            else:
+                # A cutoff equal to the peak includes only that peak. Moving
+                # down one float64 step cannot include another float32 voxel.
+                low = threshold if threshold < view.maximum else float(np.nextafter(view.maximum, 0.))
+                overlay(name, view.z, item["unit"], low, view.maximum)
+            plan["maps"].append(record)
             done.add((key, threshold))
         if region == "custom" and (key, threshold) in custom_rois:
             roi_name = custom_rois[key, threshold]
@@ -899,6 +928,16 @@ def _write(study, items, landmarks, out):
         except (ValueError, OSError, KeyError, IndexError, TypeError) as exc:
             raise ValueError(f"Target {n} ({item.get('name') or item['region']}): {exc}") from exc
     (out / "grid.tsv").write_text("\n".join(nodes) + "\n")
+    meshes = []
+    if native:
+        from brainsight_cortex import export_reconstructions
+        from brainsight_v21 import reconstruction_metadata
+        meshes, surface_files, warnings = export_reconstructions(study)
+        plan["reconstructions"] = reconstruction_metadata(meshes, nib.load(out / anatomy))
+        plan["warnings"].extend(warnings)
+        sources.update(surface_files)
+        expected.update(study.hashes(surface_files))
+    # Reopen every input, including surfaces used by batch exports without a display hash.
     plan["sources"] = {study.source_key(p): sha(p) for p in sorted(sources)}
     require(expected == plan["sources"], "Source files changed. Reload.")
     plan["images"] = {p.name: sha(p) for p in sorted(out.glob("*.nii"))}
@@ -906,21 +945,35 @@ def _write(study, items, landmarks, out):
     warning_block = ""
     if plan["warnings"]:
         warning_block = "\nWarnings:\n" + "".join(f"- {w}\n" for w in plan["warnings"])
-    (out / "READ-ME.txt").write_text(f"""RESEARCH DRAFT  |  {sub}  |  Brainsight 2.3.12
-Keep this folder together. T1 includes the face. Transfer only on approved systems.
-If DRAFT.bsproj is absent, this is an image bundle only. Otherwise use 2.3.12 only.
-On the navigator run Relink.command before opening LOCAL-DRAFT.bsproj. If Swift is
+    instructions = "Image-only bundle. Import the matching NIfTI volumes manually. No project or mesh is included."
+    if native:
+        embedded = ", ".join(mesh.name for mesh in meshes) or "none"
+        instructions = f"""On the navigator run Relink.command before opening LOCAL-DRAFT.bsproj. If Swift is
 unavailable, open a copy of DRAFT.bsproj and locate the images manually.
 Relink images by exact filename if prompted. Check plan.json image hashes.
+Embedded reconstructions in this bundle — {embedded}.
+In Targets or Session Perform, enable Blend in overlays. FreeSurfer Midthickness
+is recommended for live functional overlays, especially projected resting-state
+r maps. Sampling at the CSF boundary on FreeSurfer Pial can give values near
+zero. Use FreeSurfer Pial for anatomical detail when available.
+The first available functional overlay starts enabled. Paint ROIs start hidden.
+Toggle them on as needed. The separate reconstruction viewer can start with overlays hidden.
+Brainsight samples volume overlays. Values can differ from the viewer's vertex data.
+When included, Skin is a separate scalp surface with blending off. Verify alignment before use."""
+    (out / "READ-ME.txt").write_text(f"""RESEARCH DRAFT  |  {sub}  |  Brainsight 2.6b
+Keep this folder together. T1 includes the face. Transfer only on approved systems.
+{instructions}
 Compare left/right and anatomical features at multiple slices with the source MRI.
 Check each target against the NIfTI scanner RAS coordinates and atlas label in plan.json.
 Atlas labels are in atlas.tsv. ROI masks use the positive display threshold, uncorrected.
-grid.tsv describes draft locations. Some lie outside cortex or the ROI. Inspect each.
+Grid node names use one-based (column,row) coordinates starting at (1,1), as in
+grid.tsv. Some nodes lie outside cortex or the ROI. Inspect each location.
 Image landmarks entered: {len(landmarks)}. Confirm all four on the individual MRI and
 perform and independently verify subject registration at the navigator every visit.
 {review}
 Stop if any file, alignment, landmark, grid or coordinate is ambiguous.{warning_block}
 """)
+    return meshes
 
 
 # Reuse verified landmarks from a prior plan.json only when subject and T1 hash match.

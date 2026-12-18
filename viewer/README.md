@@ -1,47 +1,60 @@
-# fMRIViewer and Brainsight export engine
+# fMRIViewer and Brainsight 2.6b export
 
-Native macOS 3D/slice viewer (`fMRIViewer`) and Python backend (`engine/`) for inspecting single-subject native-space fMRI task maps, resting-state functional connectivity maps, and cortical surfaces, verifying anatomical landmarks, and exporting offline Brainsight bundles (targeting Brainsight 2.6b).
+`fMRIViewer` is a native macOS 3D and slice viewer for single-subject fMRI. Inspect task z maps, resting-state correlations and cortical anatomy, review landmarks and plan targets or grids. The Python engine produces offline research bundles. Native projects target **Brainsight 2.6b (Core Data v21)** exclusively.
 
-## Components
+## Setup and build
 
-- `app/`: SwiftUI and SceneKit macOS application (`fMRIViewer`, Swift 6, macOS 14+).
-- `engine/`: Python backend (`brainsight_surface.py` JSON-line worker and CLI, `brainsight_v17.py` Core Data writer, `brainsight_plan.py` batch/Tk planner, `brainsight_phantom.py` synthetic geometry test, `brainsight_audit.py` bundle/capture checker, `brainsight_pack.py` study packer).
-- `scripts/`: `setup_venv.sh` (creates `viewer/.venv` with pinned NumPy, SciPy, Nibabel, and Pillow) and `build_app.sh` (builds and signs `viewer/dist/fMRIViewer.app` or installs to `/Applications`).
-- `docs/`: [brainsight.md](docs/brainsight.md) (workflow, validation, and safety notes) and [engine_contract.md](docs/engine_contract.md) (IPC/CLI protocol and schemas).
-- `tests/`: Python unit tests, dense-mesh worker benchmark, and Swift contract/schema checks.
-
-## Prerequisites
-
-- macOS 14 or newer with Xcode Command Line Tools (Swift 6).
-- Python 3.12+ (tested on 3.13; `uv` is used automatically if installed).
-- **Brainsight 2.6b (target navigator):** Use `--images-only` export bundles (1 mm RAS+ T1w, overlays, binary ROI masks, `grid.tsv`, `plan.json`) to import directly into Brainsight 2.6b with header registration. The legacy native `.bsproj` writer (`engine/brainsight_v17.py`) still writes the older Core Data v17 schema (requiring `MNIICBM152-v17.bsproj`) and has not yet been migrated to or validated on Brainsight 2.6b.
-
-## Setup, build, and test
-
-Run from `viewer/`:
+Use macOS 14+ with Xcode Command Line Tools (Swift 6) and Python 3.12+ (tested on 3.13). From `viewer/`, run the following commands.
 
 ```bash
-./scripts/setup_venv.sh
-./scripts/build_app.sh              # builds dist/fMRIViewer.app
-./scripts/build_app.sh --install    # installs to /Applications/fMRIViewer.app
+./scripts/setup_venv.sh             # installs pinned NumPy, SciPy, Nibabel and Pillow
+./scripts/build_app.sh              # builds and signs dist/fMRIViewer.app
+./scripts/build_app.sh --install    # optional install to /Applications/fMRIViewer.app
 ```
 
-Run tests and synthetic demo check from `viewer/`:
+The app uses the local Python environment and bundles the engine. For native export, Swift must be on `PATH` and the Brainsight installation must provide `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v21.bsproj`. The viewer and image export work without that installation.
+
+## Export from TMS mode
+
+Choose **Export Project…** after reviewing targets and either verifying all four landmarks or clearing them. Select the destination and export format.
+
+- **Brainsight 2.6b draft and images** adds `DRAFT.bsproj` and `Relink.command`. The export sheet lists the embedded reconstructions when reported. Check all warnings, especially any missing surfaces or disagreement between a surface statistic and the volume.
+- **Images only** (`--images-only`) creates a bundle for manual header registration. This remains selectable when the native writer is available. A failed native export reports an error.
+
+Both modes include the 1 mm RAS+ T1w, functional NIfTI overlays, binary ROIs, `atlas.tsv`, `grid.tsv`, `plan.json`, QC sheets and checksums. Oblique, flipped or non-1 mm input is resampled in the same scanner coordinate system. In native drafts the meshes are embedded. Only the anatomical and non-ROI overlay NIfTIs need relinking.
+
+When the source anatomy supports them, three independent 3D reconstructions are available for review in **Targets** and **Session Perform**. Use **Blend in overlays** to display a live volumetric task z map on either cortical surface. Review resting FC r maps on FreeSurfer Midthickness. The projected rest volume is zero outside labelled cortex, so an r map can drop to zero at the target vertices on FreeSurfer Pial. Paint ROIs start hidden, and you can turn each one on as needed.
+
+| Reconstruction | Review use |
+|---|---|
+| FreeSurfer Midthickness | Start here for functional maps. Sampling within the cortical ribbon reduces partial-volume dilution by cerebrospinal fluid at the pial boundary. Projected resting FC r maps are designed for this surface. |
+| FreeSurfer Pial | Inspect the full outer gyral and sulcal contours and compare them with the slices. Task z maps also display here, but resting FC r values can drop to zero. |
+| Skin | Review scalp anatomy and landmark positions independently, with blending off. |
+
+## Synthetic checks
+
+Run from `viewer/`. The app checks with `--integration` exercise the demo study, images-only export and, when available, native export with both cortical surfaces and Skin.
 
 ```bash
 PYTHONPATH=engine .venv/bin/python -m unittest discover -s tests -v
+./app/Checks/run.sh --integration
 study_dir="$(mktemp -d)"
 .venv/bin/python -B engine/brainsight_surface.py demo --out "$study_dir"
 .venv/bin/python -B engine/brainsight_surface.py discover --root "$study_dir"
 ```
 
-To build a synthetic asymmetric geometry test bundle for Brainsight 2.6b verification:
+To test image geometry and transfer, use the separate asymmetric phantom with two 3×3 grids (18 nodes). Run the [offline checks and navigator review](docs/brainsight.md) before interpreting any draft. To generate just the phantom images, append `--images-only` to the phantom command and skip the native model and transfer checks. To add one synthetic blended surface for a surface check, append `--embedded` instead. The two options cannot be combined.
 
 ```bash
-.venv/bin/python engine/brainsight_phantom.py /tmp/brainsight-phantom --images-only
+phantom="$(mktemp -d)/geometry-test"
+.venv/bin/python engine/brainsight_phantom.py "$phantom"
+swift tests/check_brainsight_model.swift /Applications/Brainsight.app "$phantom"
+.venv/bin/python engine/brainsight_audit.py "$phantom"
 ```
 
-## Privacy and safety
+## Components and limits
 
-- Keep all participant T1w scans (which include identifiable facial anatomy), surfaces, caches, and Brainsight drafts private on approved systems outside version control.
-- Brainsight exports are experimental offline research files without vendor certification. They generate no stimulation parameters or device commands. Independently verify orientation, landmarks, trajectories, and physical registration in Brainsight 2.6b before any navigation use.
+- `app/` contains the SwiftUI and SceneKit sources and Swift checks. `tests/` contains Python tests, worker benchmarks and Swift contract and schema checks.
+- `engine/brainsight_surface.py` implements the [JSON-line worker and CLI](docs/engine_contract.md). `brainsight_plan.py` also supports batch and Tk planning. `brainsight_v21.py` writes and verifies the native store. `brainsight_pack.py` prepares a private study for transfer.
+- Keep identifiable T1w scans, face and skin geometry, caches, drafts and unencrypted ZIPs on approved systems outside version control.
+- These research drafts have no vendor certification and contain no stimulation session or device commands. Local checks cover the schema, installed Core Data v21 model and transfer. Opening, overlay blending, Session Perform, save/reopen, trajectory review and tracker registration still require independent validation on the Brainsight 2.6b navigator before stimulation.

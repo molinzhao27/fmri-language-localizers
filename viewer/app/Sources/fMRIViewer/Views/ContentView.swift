@@ -345,16 +345,33 @@ private struct ExportResultSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(result.hasBsproj ? "Exported Brainsight draft (.bsproj)" : "Exported images only")
+            Text(result.hasBsproj ? "Exported Brainsight 2.6b draft (.bsproj)" : "Exported images only")
                 .font(.headline)
             let summary = result.summary
             Text("\(summary.targets) targets · \(summary.grids) grids · \(summary.landmarks) landmarks · \(summary.overlays ?? 0) overlays")
                 .monospacedDigit()
+            if result.hasBsproj, let names = result.reconstructions {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Embedded reconstructions (\(names.count))").fontWeight(.medium)
+                    if !names.isEmpty { Text(names.joined(separator: " · ")) }
+                }
+            }
             if let controls = summary.overrides, !controls.isEmpty {
                 Text("Control targets · " + controls.joined(separator: ", ")).foregroundStyle(.orange)
             }
             if let warnings = result.warnings, !warnings.isEmpty {
-                Text(warnings.map(LandmarkEntry.humanize).joined(separator: " · ")).foregroundStyle(.orange)
+                let messages = Text(warnings.map(LandmarkEntry.humanize).joined(separator: "\n"))
+                    .foregroundStyle(ViewerStyle.warning)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Warnings (\(warnings.count))").fontWeight(.medium)
+                    ViewThatFits(in: .vertical) {
+                        messages
+                        ScrollView { messages.frame(maxWidth: .infinity, alignment: .leading) }
+                    }
+                    .frame(maxHeight: 180, alignment: .leading)
+                }
             }
             Text(result.folder).font(.callout).textSelection(.enabled)
             HStack {

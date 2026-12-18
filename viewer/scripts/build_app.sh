@@ -26,8 +26,8 @@ fi
 # Keep .venv/bin/python as invoked, even when it is a symlink to the system interpreter.
 export PYTHONPYCACHEPREFIX="$HOME/Library/Caches/fMRIViewer/pycache"
 "$PYTHON" -c 'import nibabel, numpy, scipy, PIL'
-if [[ ! -f "/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v17.bsproj" ]]; then
-    echo "Note: Brainsight 2.3.12 template missing. Only image exports are available." >&2
+if [[ ! -f "/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v21.bsproj" ]]; then
+    echo "Brainsight 2.6b template missing (MNIICBM152-v21.bsproj). Only image exports are available." >&2
 fi
 
 # Stage inside the destination directory so the final swap stays on one filesystem.

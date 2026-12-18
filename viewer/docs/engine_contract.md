@@ -1,13 +1,14 @@
 # Brainsight research engine contract · version 1
 
-Use `engine/brainsight_surface.py` for every Swift request. All positions are absolute native NIfTI scanner RAS+ millimetres. Positive axes are right, anterior and superior. Keep the T1, surfaces, caches, slices, request files, draft and ZIP private. The T1 and skin include the face. These are research drafts. Optional trajectory poses require independent review of orientation, twist and accessibility in Brainsight 2.6b. The engine produces no registration, stimulation parameters or device commands. (Note: the native `.bsproj` writer currently emits the legacy Core Data v17 format; use `images_only:true` for direct Brainsight 2.6b import until migrated to 2.6b's native project format.)
+Use `engine/brainsight_surface.py` for every Swift request. The wire protocol remains version 1. Native `.bsproj` output targets **Brainsight 2.6b (Core Data v21)** exclusively. The writer, `engine/brainsight_v21.py`, uses the local `MNIICBM152-v21.bsproj` template and `BSProjectDocument21` model. Images-only export is independent of the vendor installation.
+
+All request and response positions are native NIfTI scanner RAS+ millimetres. Positive axes are right, anterior and superior. Keep the T1, surfaces, caches, slices, request files, draft and ZIP private. The T1 and skin include the face. These are offline research drafts. The engine produces no physical registration, stimulation session, stimulation parameters or device commands. Independently review trajectory orientation, twist and accessibility in the navigator.
 
 ## Transport
 
 Run from `viewer/` with the environment created by `scripts/setup_venv.sh` (Python 3.12+, tested with 3.13). The worker accepts UTF-8 newline-delimited JSON on stdin. It processes requests in order, flushes one response per line and sends diagnostics to stderr. No startup message is emitted. A caller must drain stderr independently and discard stale replies by ID.
 
 ```sh
-cd viewer
 .venv/bin/python -B engine/brainsight_surface.py serve
 ```
 
@@ -23,7 +24,6 @@ IDs are strings or integers. A malformed request without a usable ID returns `id
 One-shot calls use the same commands, result objects and defaults. stdout contains the bare result with no envelope. An error prints `Error: …` to stderr and exits 1. Use hyphens in option names, three separate numbers for `--ras` and presence of `--images-only` for true. The command name `check_landmarks` keeps its underscore.
 
 ```bash
-cd viewer
 study_dir="$(mktemp -d)"
 engine=(.venv/bin/python -B engine/brainsight_surface.py)
 "${engine[@]}" demo --out "$study_dir"
@@ -63,7 +63,7 @@ The blocks below describe result keys. `T?` is nullable, `key?` may be omitted, 
 ## Discovery and load
 
 ```text
-Capabilities = {has_v17_template:bool, can_build_native:bool}
+Capabilities = {has_v21_template:bool, can_build_native:bool}
 discover = Capabilities + {derivatives_root:str, subjects:[Subject]}
 Subject = {id:str, anat_session:str?, anat_sessions:[str], has_surfaces:bool,
            task_count:int, map_count:int, rest_seed_count:int}
@@ -82,7 +82,7 @@ Cortex = Mesh + {native:bool, alignment_fraction:num?}
 Skin = Mesh + {t1_sha256:SHA, detector_version:str}
 ```
 
-`discover` reports subjects with a native T1. Counts for tasks and maps exclude rest. `has_surfaces` indicates paired native pial files, with detailed validation deferred to load. `has_v17_template` tests local template presence. `can_build_native` also requires macOS and Swift on PATH. Native creation may still fail during validation.
+`discover` reports subjects with a native T1. Counts for tasks and maps exclude rest. `has_surfaces` indicates paired native pial files, with detailed validation deferred to load. `has_v21_template` tests for `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v21.bsproj`. `can_build_native` additionally requires macOS and Swift on `PATH`. The Swift app offers native export only when both flags are true. A missing or false `can_build_native` leaves the explicit images-only option. Source, template and store validation can still fail during export.
 
 The T1 needs a scanner sform (code 1), millimetres, matching coded qform and sform within 0.0001 mm, `SkullStripped:false` in the sidecar and a matching brain mask. Standalone `head`, `landmarks`, `check_landmarks` and anatomy-only `slices` read only the T1, sidecar and brain mask. A later `load` reuses that anatomy and any computed skin and proposals. Cortex targeting needs the aligned native aparcaseg. Oblique, flipped or non-unit data are resampled to a 1 mm RAS+ grid covering the original voxel centres. The identity tolerance is 0.000001. Intensity sampling is linear and discrete labels use nearest neighbour. Use the returned affine to map working-grid voxel centres to scanner RAS. The engine also checks the acquired source bounds so padded corners outside an oblique scan cannot become grid nodes. The source T1 hash identifies the original file.
 
@@ -145,7 +145,7 @@ Node = {
 }
 ```
 
-Use `value` with `unit`. In pick and node responses `z` is a compatibility alias for `value` even for r. In the exported selection `z` is null for rest. Task `value` comes from the snapped volume. `z_surface` and `z_volume` expose the two readouts separately. `volume_map` is the task key. Missing run samples are null. For rest, `value` and `rest_r` are the exact selected vertex's r, `run_z` is empty, and `z_surface`, `z_volume` and `volume_map` are null. `in_seed` is nullable when seed membership is unknown. Display the seed warning when supplied.
+Use `value` with `unit`. In pick and node responses `z` is a compatibility alias for `value` even for r. In the exported selection `z` is null for rest. Task `value` comes from the snapped volume. `z_surface` and `z_volume` expose the two readouts separately. `volume_map` is the task key. Missing run samples are null. Temporal GLS maps have no per-run z maps, so their `run_z` is an empty object. For rest, `value` and `rest_r` are the exact selected vertex's r, `run_z` is empty, and `z_surface`, `z_volume` and `volume_map` are null. `in_seed` is nullable when seed membership is unknown. Display the seed warning when supplied.
 
 `ras` and `ijk` identify the snapped voxel centre. `vertex` preserves an explicit vertex selection or a rest peak. `surface_vertex` may also identify a nearest sample for a slice click. On resize and export preserve the returned `vertex` if present. Do not replace a null `vertex` with `surface_vertex`. Retain `hemisphere`, `key`, `threshold`, `region`, `ras` and the opaque `map_hash` from the same pick.
 
@@ -187,7 +187,7 @@ Proposal = {
 
 Every proposal starts unverified. An unavailable row has null position and normal, a reason and warnings. Show its reason and the response note. Never infer a coordinate from the opposite ear. The fitted mid-sagittal frame has right, anterior and superior axes. The detector uses the sagittal profile, nasal saddle and independently visible auditory canals with a local tragus and concavity search. A canal entrance in `qc` is diagnostic information. Only the notch position belongs in the landmark list. Diagnostic keys are additive and depend on which checks ran.
 
-`check_landmarks` accepts any subset of `[{name,ras,source,verified}]`. Send `source:"manual"` after moving a point and clear its verification. `source` defaults to manual, `verified` defaults to false and null positions count as missing. A named dictionary of coordinates works for inspection. It carries no confirmation. Case-insensitive canonical names and the aliases `Tip of nose`, `Left tragus` and `Right tragus` are normalized on input. Always emit canonical names.
+`check_landmarks` accepts any subset of `[{name,ras,source,verified}]`. Send `source:"manual"` after moving a point and clear its verification. `source` defaults to manual, `verified` defaults to false and null positions count as missing. A named dictionary of coordinates works for inspection. It carries no confirmation. The four standard names above, in any letter case, and the aliases `Tip of nose`, `Left tragus` and `Right tragus` are normalized on input. Always emit the standard names.
 
 ```text
 check_landmarks = {
@@ -226,7 +226,7 @@ Convert a tap to the original PNG's top-left pixel coordinates after undoing any
 
 ## Export
 
-Send a fresh, unused output folder and a request object. Use `images_only:true` only after the user chooses an image bundle. When false or omitted the engine requires native creation and fails if unavailable. It never silently downgrades. The following example selects a demo rest peak by region. For reviewed targets preserve the full pick fields below.
+Send a fresh, unused output folder and a request object. Use `images_only:true` only after the user chooses an image bundle. When false or omitted the engine requires native creation and fails if unavailable. It never silently downgrades. The Swift viewer sends the chosen mode to a fresh interpreter, which reloads anatomy, geometry and functional inputs from disk. The following example selects a demo rest peak by region. For reviewed targets preserve the full pick fields below.
 
 ```json
 {"targets":[{"key":"rest/55b_L","region":"L-precentral","name":"FC","threshold":0.3,"size":5,"spacing":6,"angle":37,"curved":true,"trajectory":true,"allow_below_threshold":false}],"landmarks":[]}
@@ -239,7 +239,7 @@ Target = {key:str, name?:str, region?:str, ras?:V, point?:I, hemisphere?:side?,
           curved?:bool, trajectory?:bool, allow_below_threshold?:bool, map_hash?:SHA}
 Mark = {name:str, ras:V, verified:true, source:"manual"|"auto"}
 export = {
-  folder:str, zip:str, has_bsproj:bool, warnings:[str],
+  folder:str, zip:str, has_bsproj:bool, reconstructions?:[str], warnings:[str],
   summary:{subject:str, targets:int, grids:int, landmarks:int, overlays:int, overrides:[str]}
 }
 ```
@@ -250,15 +250,60 @@ export = {
 * Omit landmarks, send `[]`, or supply all four confirmed rows. The engine repeats the geometry, source and verification checks on fresh anatomy. `verified:true` must reflect human review. Any edit requires fresh confirmation.
 * Existing folders and ZIPs are preserved. Timestamped app names of the form `Brainsight_sub-ID_YYYYMMDD_HHMMSS` automatically get a suffix on collision. Use the returned paths. Failures in image writing, native building, hashing or packaging remove the newly created private draft and any partial archive.
 
-The folder and adjacent ZIP contain the T1 and overlays in the same 1 mm scanner RAS grid, `atlas.tsv`, `grid.tsv`, `plan.json`, QC images, `READ-ME.txt` and `SHA256SUMS`. Native builds also include `DRAFT.bsproj` and `Relink.command`. The ZIP contains one enclosing directory. Check its manifest after transfer. Review the asymmetric phantom in the actual navigator before interpreting any native grid convention.
+The folder and adjacent ZIP contain the T1 and overlays in the same 1 mm scanner RAS+ grid, `atlas.tsv`, `grid.tsv`, `plan.json`, QC images, `READ-ME.txt` and `SHA256SUMS`. Native builds also include `DRAFT.bsproj` and `Relink.command`. The ZIP contains one enclosing directory. Check its manifest after transfer. Review the asymmetric phantom in the actual navigator before interpreting any native grid convention.
+
+`export.reconstructions` is an optional top-level list of embedded names. For example, a complete native demo reports `["FreeSurfer Midthickness", "FreeSurfer Pial", "Skin"]`. Show the reported count and names and preserve `warnings`, including omissions and disagreements. An absent field means no summary was supplied. An empty list means no embedded reconstruction. `has_bsproj` identifies the native draft independently of this list.
+
+### Plan and embedded geometry
 
 `plan.json` retains source and working affines, source shape, resampling flag, T1 digest, `sources` keyed by source-relative path, output `images` digests, `maps` with model and projection or sampling provenance, `overlays`, `selection`, `targets`, `grids`, `landmarks` and `warnings`. Each `selection[].map_hash` is a **per-file dictionary**. The opaque pick token is stored as `selection[].source_digest` for bridge exports. Rest records include both source GIFTI hashes, `r`, `z:null`, `unit:"r"` and projection details. Projected correlations are preserved as signed float32. An ROI is the positive threshold mask intersected with the parcel. Custom targets share an all-cortex ROI per map and threshold. An empty ROI adds a warning.
 
-Each target and grid has an `annotation_type` of `marker` (also the legacy default) or `trajectory`. Trajectory targets store `axes`, `scalp_ras`, `depth_mm` and `trajectory_method`. Grids store `curved`. A curved grid or a trajectory grid also stores a complete `nodes` array with signed `i`, `j`, `ras` and the same pose fields as the target. Marker nodes use their axes for grid geometry.
+`plan.json` stores detailed records in `reconstructions`. The validated vertex, normal and face arrays go directly to the native writer. Only the metadata below is needed in the manifest. `images` contains hashes of `.nii` files only. The relinker handles the anatomical image and non-ROI volume overlays. Paint segmentations and embedded meshes have no external file bookmarks.
 
-The v17 store uses annotation type and trajectory shape (0, 0) for markers and (1, 2) for trajectories. Children inherit the grid annotation. With `M` built from axis columns and RAS translation, the internal pose is `inverse(world) × M`. The node position stays a flat translation F and its adjustment is `inverse(parent) × inverse(world) × M_node × inverse(F)`. Global curvature and node twist are zero. The reader verifies the reconstructed pose of every node.
+```text
+Reconstruction = {
+  name:str, kind:"cortex_midthickness"|"cortex_pial"|"skin", should_blend:bool,
+  frame:"scanner_ras", vertex_count:int, face_count:int, hemispheres:{side:Ranges},
+  bounds_ras_mm:[V,V], sources:{path:SHA}, geometry_sha256:SHA, rrmesh_sha256:SHA
+}
+Ranges = {vertex_range:[start,stop], face_range:[start,stop],
+          method:"midthickness"|"pial_white_average"|"pial"}
+```
 
-`grid.tsv` row order follows pick. `column` and `row` are signed offsets. `brainsight_node` uses one-based `(column+radius+1,row+radius+1)`. Coordinates are rounded to four decimals in mm. `unit` and `value` carry the node statistic. The legacy z column stays blank for r. Compare `in_functional_ROI` with `volume_in_ROI` and `volume_value` to distinguish a surface readout from the projected image. A bundle with any curved grid or trajectory appends `scalp_R_mm`, `scalp_A_mm`, `scalp_S_mm`, `depth_mm`, `traj_Zx`, `traj_Zy` and `traj_Zz`. Unknown and inapplicable values are blank.
+For bilateral cortex the half-open ranges concatenate L then R. Right face indices are offset by the left vertex count. Midthickness uses the native midthickness mesh or matched pial/white midpoints. Pial uses the outer cortical mesh. An estimated inward offset or a display-only hemisphere cannot substitute for measured geometry. Skin comes from the full-head T1 and mask and has an empty `hemispheres` dictionary. The synthetic phantom built with `--embedded` adds one blended record with `kind:"phantom"`. The reader accepts that kind only for the synthetic `TESTONLY` subject.
+
+The embedded `RRMesh` v6 archive uses little-endian float64 points and normals with one three-index triangle strip per face. Strip offsets run from 0 through `3 × face_count` in steps of 3, including the terminal offset. `geometry_sha256` binds the counts, scanner-space coordinates, unit normals and triangle connectivity, independently of bookmark paths and of the archive’s index width. It hashes the vertex and face counts as two little-endian uint64 values, then the coordinates and unit normals as little-endian float32 with magnitudes below 1e-12 written as zero, then the faces as little-endian int64. `rrmesh_sha256` is the SHA-256 of the four stored `RRMesh` buffers in order (points, triangle indices, strip offsets and normals), exactly as they are embedded in the project. It therefore changes with any stored bit, including the index width. The reader decodes the mesh back into scanner space and checks it and both digests against the manifest without the source derivatives.
+
+The writer persists each mesh as a v21 `Isosurface` (`ZTYPE=2`, `dataSet=nil`, `ZDATASET=NULL`). This selects the generic **Surface** window without a marching-cubes recompute button. The mesh stores geometry, with no functional values baked into vertex colours. **FreeSurfer Midthickness** and **FreeSurfer Pial** use `shouldBlend=1`. **Skin** uses `shouldBlend=0`. Each reconstruction has its own views for review in **Targets** and **Session Perform**. The draft contains no recorded sessions or samples.
+
+With **Blend in overlays** on, enable the desired volume in **Inspector → Overlays**. Prefer Midthickness for live task z overlays, and use it for projected resting FC r overlays, which are designed for it. Midthickness samples inside the cortical ribbon and reduces cerebrospinal fluid partial-volume dilution at the pial boundary. The projected rest volume is zero outside labelled cortical voxels, and Pial vertices sit on the boundary between grey matter and cerebrospinal fluid, so an r map can drop to zero at the target vertices on Pial. Pial retains the full gyral and sulcal contours for anatomy. The navigator samples volume data, while the viewer can show a native surface GLM, a coverage-normalized ribbon sample or the selected FC vertex. Keep surface and volume values and threshold warnings distinct.
+
+The anatomical `DataSetProperty` sets `transparentBelowMin=1` and `transparentAboveMax=1`, and its display window spans the full T1 intensity range from minimum to maximum. With both flags set, blended FreeSurfer surfaces show the uniform `CORTEX_COLOUR` underneath the functional overlays. No voxel lies outside the full window, so the 2D MPR slices look identical to Brainsight’s default display. Only the first functional map starts visible. Paint ROIs start hidden in **Targets** and **Session Perform** and can be turned on as needed.
+
+### Scanner RAS+ to Brainsight coordinates
+
+Use the **exported** T1 `affine` and `shape` after any resampling. `flip` reverses x and y about the voxel-grid centre, taking internal zero to voxel `(nx−1, ny−1, 0)`. `world` maps Brainsight internal coordinates to scanner RAS+ millimetres. For homogeneous column vectors the inverse maps scanner-space vertices, targets and landmarks into the project.
+
+```python
+import numpy as np
+from numpy.linalg import inv
+
+flip = np.diag([-1., -1., 1., 1.])
+flip[:2, 3] = np.asarray(shape[:2]) - 1
+world = affine @ flip
+to_internal = inv(world)
+point_internal = to_internal @ [R, A, S, 1.]
+```
+
+The working grid has 1 mm RAS+ axes. Its double flip has determinant +1, so preserve triangle winding. Rotate each normal by `to_internal[:3, :3]` and renormalize it. Cortex and skin vertices are already in scanner RAS+. Do not apply the original `source_affine`, a voxel resampling transform, an additional FreeSurfer transform or a second axis flip to these vertices.
+
+Every image’s `WorldTransform` row uses the NIfTI sform scanner coordinate system, `NIfTI:S:Scanner` (`ZSOURCE=1`, `ZTYPE=1`), and stores `world` as its matrix. The writer selects this source and type for images whose sform code is 1 (scanner), which includes every NIfTI the engine exports.
+
+Each target and grid has an `annotation_type` of `marker` (default) or `trajectory`. Trajectory targets store `axes`, `scalp_ras`, `depth_mm` and `trajectory_method`. Grids store `curved`. A curved grid or a trajectory grid also stores a complete `nodes` array with signed `i`, `j`, `ras` and the same pose fields as the target. Marker nodes use their axes for grid geometry.
+
+The v21 store uses annotation type and trajectory shape (0, 0) for markers and (1, 2) for trajectories. Children inherit the grid annotation. With `M` built from axis columns and RAS translation, the internal trajectory pose is `to_internal @ M`. A point marker stores only the transformed translation. The node position stays a flat translation `F` and its adjustment is `inv(parent) @ to_internal @ M_node @ inv(F)`. Global curvature and node twist are zero. Brainsight composes a node’s pose in `-[BSGridNode realPosition]` as `parent @ adjustment @ flat @ Rz(nodeTwist)`, where `flat` is `F` and `Rz(nodeTwist)` rotates about the node’s Z axis. This composition order was confirmed against the installed Brainsight 2.6b1 binary. With zero node twist the last factor is the identity, so the composed pose equals `to_internal @ M_node`. The reader verifies the reconstructed pose of every node.
+
+`grid.tsv` row order follows pick. `column` and `row` are signed offsets. `brainsight_node` uses one-based `(column+radius+1,row+radius+1)`. The native draft names each grid node the same way, with explicit one-based numbers such as `GRID_02_Task (1,1)`. Editing a grid’s size in Brainsight regenerates its nodes with Brainsight’s own zero-based names, which then no longer match `grid.tsv`. Coordinates are rounded to four decimals in mm. `unit` and `value` carry the node statistic. The z column stays blank for r. Compare `in_functional_ROI` with `volume_in_ROI` and `volume_value` to distinguish a surface readout from the projected image. A bundle with any curved grid or trajectory appends `scalp_R_mm`, `scalp_A_mm`, `scalp_S_mm`, `depth_mm`, `traj_Zx`, `traj_Zy`, `traj_Zz` and `envelope_residual_mm`. Unknown and inapplicable values are blank.
 
 ## Synthetic data and companion CLIs
 
@@ -273,16 +318,19 @@ Run these scripts from `viewer/` using `.venv/bin/python`.
 
 * `engine/brainsight_pack.py ID --derivatives PATH --out NEW.tmsdata [--anat-session ses-XX]` copies the selected inputs into a private directory outside Git. It follows file symlinks under their logical names, verifies hashes and publishes by rename. The result has `subject`, `out`, `manifest`, `file_count` and `total_bytes`. `MANIFEST.json` records the copied relative paths, byte counts, hashes and selected models.
 * `engine/brainsight_plan.py ID [--derivatives PATH] [--anat-session ses-XX] [--list] [--map KEY] [--region PARCEL …] [--threshold T] [--size N] [--spacing MM] [--reuse-landmarks PLAN] [--out DIR] [--images-only]` is the batch or Tk planner. Repeat `--region` to batch peaks and provide `--out`. Without regions it opens Tk. `--list` prints candidate keys and parcels. The default key is `production/sprod_gt_evsem`. The default root is `BRAINSIGHT_DERIVATIVES` or the sibling `fmri/derivatives`. `engine/Brainsight.command` launches this planner.
-* `engine/brainsight_phantom.py NEW_FOLDER [--images-only]` creates an asymmetric geometry check with two 3×3 grids, including a tilted lateral grid. `engine/brainsight_audit.py FOLDER [--capture PNG]` checks the transferred native bundle or a synthetic opening screenshot. The local v17 template lives under `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v17.bsproj`. Native transfer checks also need Swift. `brainsight_v17.py` is the library used by these commands.
+* `engine/brainsight_phantom.py NEW_FOLDER [--images-only | --embedded]` creates an asymmetric image-geometry check with two 3×3 grids (18 nodes), a left sphere, a right cube and four landmarks. The tilted lateral grid lies outside the opening slices. `--images-only` skips the native draft. `--embedded` builds the native draft with one synthetic blended surface, `TEST Asymmetric surface`. It is a tapered ellipsoid whose narrow end meets the left sphere (z = 5) and whose wider end meets the right cube (z = 8), and `CHECK-FIRST.txt` then adds surface checks. The two options cannot be combined. Use the separate `demo` study for embedded cortical and Skin checks.
+* `engine/brainsight_audit.py FOLDER` checks the original native bundle and matching ZIP, runs `Relink.command` in a temporary extraction, verifies bookmark resolution and compares all database contents except the bookmarks. The alternative `--capture PNG` checks two opening slices of a synthetic capture only.
 
 ## Verification
 
-Run from `viewer/`:
+Run these checks from `viewer/`. The Swift integration check compares the demo’s native and images-only exports when native creation is available.
 
 ```sh
-cd viewer
 PYTHONPATH=engine .venv/bin/python -m unittest discover -s tests -v
 PYTHONPATH=engine .venv/bin/python tests/benchmark_worker.py --dense --samples 30
+./app/Checks/run.sh --integration
 ```
 
-The benchmark uses synthetic 163,842-vertex hemispheres and times complete requests, including JSON, IPC and PNG writes. The tests compile the Swift contract fixture against the actual app models when Swift is available. Synthetic accuracy checks do not establish participant accuracy or navigator compatibility.
+The benchmark uses synthetic 163,842-vertex hemispheres and times complete requests, including JSON, IPC and PNG writes. The tests compile the Swift contract fixture against the actual app models when Swift is available.
+
+Local verification covers `brainsight_v21.py` store read-back, the installed `BSProjectDocument21.mom` schema and entity counts via `tests/check_brainsight_model.swift`, and transfer via `Relink.command` and `brainsight_audit.py`. Follow the [offline and navigator checks](brainsight.md) for both synthetic studies. Live opening, overlay blending, Session Perform, save/reopen and physical tracker registration in Brainsight 2.6b remain unverified and must be validated independently before stimulation.

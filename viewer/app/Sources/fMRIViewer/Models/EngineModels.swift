@@ -118,11 +118,11 @@ struct LoadResponse: Decodable, Sendable {
     let viewer: ViewerMetadata?
     let parcelNames: [String: String]?
     let defaultMap: String?
-    let hasV17Template: Bool
+    let hasV21Template: Bool
     let canBuildNative: Bool?
     let warnings: [String]?
 
-    var nativeExport: Bool { canBuildNative ?? hasV17Template }
+    var nativeExport: Bool { hasV21Template && canBuildNative == true }
 
     enum CodingKeys: String, CodingKey {
         case subject, affine, meshes, skin, tasks, warnings, viewer
@@ -133,7 +133,7 @@ struct LoadResponse: Decodable, Sendable {
         case centerRAS = "center_ras"
         case landmarkNames = "landmark_names"
         case defaultMap = "default_map"
-        case hasV17Template = "has_v17_template"
+        case hasV21Template = "has_v21_template"
         case canBuildNative = "can_build_native"
     }
 }
@@ -478,6 +478,7 @@ struct ExportResponse: Decodable, Sendable {
     let folder: String
     let zip: String
     let hasBsproj: Bool
+    let reconstructions: [String]?
     let summary: Summary
     let warnings: [String]?
 
@@ -490,7 +491,7 @@ struct ExportResponse: Decodable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case folder, zip, summary, warnings
+        case folder, zip, reconstructions, summary, warnings
         case hasBsproj = "has_bsproj"
     }
 }

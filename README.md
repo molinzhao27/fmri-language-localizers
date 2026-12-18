@@ -1,8 +1,8 @@
-# Single-subject fMRI processing pipeline and viewer
+# Single-subject fMRI data analysis pipeline and viewer
 
 Single-subject native-space fMRI preprocessing, first-level task GLM and block-level GLS temporal uncertainty modeling, resting-state functional connectivity, quality reports, and a native macOS 3D/slice viewer (`fMRIViewer`) with Brainsight export.
 
-The core pipeline, viewer, and export engine are task-agnostic. The current task/contrast and seed definitions are configured for a language and speech-production localizer battery (ALM, EvLab reading/auditory, ProdLoc, syllable sequencing) plus resting-state connectivity—to adapt to other BIDS fMRI tasks or ROIs, edit `TASKS` in `code/firstlevel.py` and `SEEDS` in `code/resting_state.py`.
+Task and contrast definitions live in `TASKS` (`code/firstlevel.py`) and resting-state seeds live in `SEEDS` (`code/resting_state.py`), so any BIDS task or seed set can be added or changed there.
 
 ## Repository layout
 

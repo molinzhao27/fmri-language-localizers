@@ -1,6 +1,6 @@
-# Single-subject fMRI processing pipeline methods
+# Single-subject fMRI data analysis methods
 
-This note summarizes the preprocessing, modeling, validation, reporting, and visualization methods implemented in this repository. All primary analyses are run per participant in native T1w volume space and native cortical surface space (`fsnative`). The pipeline is task-agnostic; the default task/contrast table (`TASKS` in `code/firstlevel.py`) and resting-state seed set (`SEEDS` in `code/resting_state.py`) are configured for the current language/speech localizer and resting-state battery and can be changed for other BIDS tasks.
+This note summarizes the preprocessing, modeling, validation, reporting, and visualization methods implemented in this repository. All primary analyses are run per participant in native T1w volume space and native cortical surface space (`fsnative`). Task and contrast configurations live in `TASKS` (`code/firstlevel.py`) and resting-state seeds live in `SEEDS` (`code/resting_state.py`).
 
 ## 1. Quality control and preprocessing
 

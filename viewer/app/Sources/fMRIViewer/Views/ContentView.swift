@@ -98,6 +98,8 @@ enum ViewerStyle {
     static let ink = Color(white: 34.0/255)
     static let muted = Color(white: 102.0/255)
     static let warning = Color(.sRGB, red: 178.0/255, green: 24.0/255, blue: 43.0/255)
+    // Dark amber for warnings that do not block export. It keeps a 5:1 contrast on white.
+    static let caution = Color(.sRGB, red: 166.0/255, green: 90.0/255, blue: 0)
 }
 
 // Floating error/warning banner with optional overlay retry.
@@ -312,27 +314,47 @@ private struct PreviewHUD: View {
     }
 }
 
-// Bottom HUD for placing or verifying the currently armed scalp landmark.
+// Bottom HUD for placing or verifying the currently armed scalp landmark. The landmark's errors and
+// warnings sit above the buttons, so the buttons stay in place when a check finishes.
 private struct LandmarkHUD: View {
     @Environment(AppState.self) private var state
     let name: String
 
     var body: some View {
-        HStack(spacing: 10) {
-            let row = state.landmarks.first { $0.name == name }
-            Text(row?.shortName ?? name).fontWeight(.medium)
-            if let ras = state.landmarkCursor ?? row?.ras {
-                Text(ras.coordinates).monospacedDigit()
+        let row = state.landmarks.first { $0.name == name }
+        let problems = state.landmarkFeedback.problems(for: name)
+        VStack(alignment: .leading, spacing: 7) {
+            if !problems.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(problems) { LandmarkMessage(line: $0, showsName: false) }
+                }
+                .font(.system(size: 11.5))
+                .frame(maxWidth: 440, alignment: .leading)
             }
-            if let cursor = state.landmarkCursor {
-                Button("Set here") { state.placeLandmark(at: cursor) }
-                    .keyboardShortcut(.return, modifiers: [])
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!state.canCommitSliceLandmark)
-            } else if row?.ras != nil && row?.verified == false {
-                Button("Verify") { state.verifyLandmark(name) }.buttonStyle(.borderedProminent)
+            HStack(spacing: 10) {
+                Text(row?.shortName ?? name).fontWeight(.medium)
+                if let ras = state.landmarkCursor ?? row?.ras {
+                    Text(ras.coordinates).monospacedDigit()
+                }
+                if let cursor = state.landmarkCursor {
+                    Button("Set here") { state.placeLandmark(at: cursor) }
+                        .keyboardShortcut(.return, modifiers: [])
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!state.canCommitSliceLandmark)
+                    if row?.ras != nil {
+                        Button("Saved point") { state.showSavedLandmark() }
+                            .help("Center the slices on the saved position again without moving the landmark")
+                    }
+                } else if row?.ras != nil && row?.verified == false {
+                    Button("Verify") { state.verifyLandmark(name) }.buttonStyle(.borderedProminent)
+                }
+                // The T1 slices show the air–skin boundary that the Skin mesh alone can hide.
+                if state.viewMode == .surface3D && state.meshes?.hasSurface == true {
+                    Button("Show T1 slices") { state.setViewMode(.split) }
+                        .help("Check this point against the T1 air–skin boundary in the slices")
+                }
+                Button("Done") { state.cancelLandmark() }
             }
-            Button("Done") { state.cancelLandmark() }
         }
         .font(.callout)
         .controlSize(.small)

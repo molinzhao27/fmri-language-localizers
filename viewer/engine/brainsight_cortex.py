@@ -12,8 +12,12 @@ from scipy.interpolate import RegularGridInterpolator
 from scipy.spatial import cKDTree
 
 from brainsight_plan import LABELS, NAMES, Study, Volume, as_ras, cached, read_image, require
+import brainsight_skin
 import brainsight_sources as src
 from brainsight_v21 import Mesh, SURFACE_NAMES
+
+# Compatibility for Python callers of the former export-only helper.
+_largest_mesh_component = brainsight_skin._largest_mesh_component
 
 
 def _compute_vertex_normals(verts: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -444,34 +448,6 @@ def _native_hemispheres(study):
     return {h: hemisphere(study, h) for h in "LR" if _has_native_pial(study, h)}
 
 
-def _largest_mesh_component(verts, faces, normals):
-    """Keep only the largest connected shell (dropping microscopic Surface Nets pockets/speckles)."""
-    from scipy.sparse import csr_matrix
-    from scipy.sparse.csgraph import connected_components
-
-    faces = np.asarray(faces, dtype=np.int64)
-    n_verts = len(verts)
-    if len(faces) == 0:
-        return verts, faces, normals
-    e0 = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
-    e1 = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
-    n_comp, labels = connected_components(
-        csr_matrix((np.ones(len(e0), dtype=np.int8), (e0, e1)), shape=(n_verts, n_verts)),
-        directed=False,
-    )
-    if n_comp <= 1:
-        return verts, faces, normals
-    face_comp = labels[faces[:, 0]]
-    largest = int(np.argmax(np.bincount(face_comp)))
-    kept_faces = faces[face_comp == largest]
-    used, inverse = np.unique(kept_faces, return_inverse=True)
-    return (
-        np.ascontiguousarray(verts[used]),
-        np.ascontiguousarray(inverse.reshape(-1, 3)),
-        np.ascontiguousarray(normals[used]),
-    )
-
-
 def export_reconstructions(study):
     """Collect native bilateral surfaces, their input paths and availability warnings.
 
@@ -524,8 +500,7 @@ def export_reconstructions(study):
     except ValueError as exc:
         warnings.append(f"Skin reconstruction unavailable. {exc}")
     else:
-        s_verts, s_faces, s_normals = _largest_mesh_component(skin.verts, skin.faces, skin.normals)
-        meshes.append(Mesh(SURFACE_NAMES["skin"], "skin", s_verts, s_faces, s_normals,
+        meshes.append(Mesh(SURFACE_NAMES["skin"], "skin", skin.verts, skin.faces, skin.normals,
                            sources=study.head_inputs_hash))
     return meshes, files, warnings
 

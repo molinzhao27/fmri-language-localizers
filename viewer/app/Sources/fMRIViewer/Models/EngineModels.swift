@@ -354,6 +354,14 @@ struct LandmarkCheck: Decodable, Sendable {
             throw PlanningError(note ?? "Check landmark positions and sides.")
         }
     }
+
+    // The same messages that make validate() throw, one per line, so the viewer can show
+    // them next to the soft warnings of the same response instead of losing the warnings.
+    var blockingErrors: [String] {
+        if let error, !error.isEmpty { return [error] }
+        if let errors, !errors.isEmpty { return errors }
+        return valid == false || ok == false ? [note ?? "Check landmark positions and sides."] : []
+    }
 }
 
 // Geometry and axis orientation for one rendered orthogonal T1 slice PNG.

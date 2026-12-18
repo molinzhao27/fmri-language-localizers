@@ -11,14 +11,15 @@ from scipy import ndimage as ndi, optimize
 from scipy.spatial import ConvexHull, QhullError
 
 from brainsight_plan import LANDMARKS, as_ras, require
-from brainsight_skin import B6, ball, bounds, head_mask, surface_nets
+from brainsight_skin import B6, ball, bounds, head_mask, surface_nets, unpitched_axes
 
-DETECTOR_VERSION = "1.0"
+DETECTOR_VERSION = "1.1"
 # Geometry gates in mm: FOV margin, brain clearance, and midline symmetry limits.
 MIN_FOV = 10.
 MIN_BRAIN = 8.
 MAX_MSP_RMS = 4.
 MAX_MIDLINE_OFFSET = 6.
+PROFILE_SAMPLES_PER_MM = 20
 
 
 @dataclass
@@ -79,9 +80,7 @@ def symmetry_frame(brain, affine):
     origin = affine[:3, :3] @ (center + lo + offset * x) + affine[:3, 3]
     x = affine[:3, :3] @ x
     x /= np.linalg.norm(x)
-    y = np.array([0., 1., 0.]) - x[1] * x
-    y /= np.linalg.norm(y)
-    z = np.cross(x, y)
+    y, z = unpitched_axes(x)
     # Only use a distinguishable in-plane long axis. A circular section has no pitch information.
     coords = (points - center) @ np.stack([y, z], axis=1)
     eigen, directions = np.linalg.eigh(coords.T @ coords)
@@ -222,7 +221,13 @@ class Head:
 
     @cached_property
     def mesh(self):
-        return surface_nets(self.envelope, self.study.ref.affine)
+        # Small or asymmetric masks can still support the original whole-head
+        # surface without providing a reliable frame for nasal adaptation.
+        try:
+            frame = self.frame if self.envelope.full and self.frame.rms <= MAX_MSP_RMS else None
+        except ValueError:
+            frame = None
+        return surface_nets(self.envelope, self.study.ref.affine, self.study.t1, frame)
 
     @cached_property
     def frame(self):
@@ -277,13 +282,13 @@ def _component(points):
 # Minimum distance from point p to the volume border, zero-padding cuts, or resampled source edge.
 def _edge_distance(head, p):
     inv = head.study.inv_affine
-    voxel = inv[:3, :3] @ p + inv[:3, 3]
-    distance = np.min(np.minimum(voxel, np.asarray(head.study.ref.shape) - 1 - voxel))
+    voxel = np.asarray(p) @ inv[:3, :3].T + inv[:3, 3]
+    distance = np.min(np.minimum(voxel, np.asarray(head.study.ref.shape) - 1 - voxel), axis=-1)
     for axis, side, edge in head.envelope.cuts:
-        distance = min(distance, side * (edge - voxel[axis]))
+        distance = np.minimum(distance, side * (edge - voxel[..., axis]))
     if head.study.resampled:
-        distance = min(distance, head.study.source_margin_mm(p, padding=True))
-    return float(distance)
+        distance = np.minimum(distance, head.study.source_margin_mm(p, padding=True))
+    return float(distance) if distance.ndim == 0 else distance
 
 
 def find_canal(head, side):
@@ -423,7 +428,81 @@ def _clearance(study, point):
     return float(np.min(np.linalg.norm(near - pos, axis=1), initial=MIN_BRAIN))
 
 
-def _inspect(head, points, manual_names=()):
+def _half_rise(distance, signal, floor):
+    """Half-height of the first rise sustained over 1 mm, from exterior to interior."""
+    n = PROFILE_SAMPLES_PER_MM
+    if len(signal) < n:
+        return None
+    sustained = np.convolve(signal > floor, np.ones(n, int), mode="valid") == n
+    starts = np.flatnonzero(sustained)
+    if not len(starts) or starts[0] == 0:
+        return None  # No measured exterior, e.g. an acquisition cut through tissue.
+    k = starts[0]
+    # External baseline 1.5–4 mm before the rise and the first 3 mm of tissue.
+    outside = distance - distance[k]
+    air = signal[(outside >= 1.5) & (outside <= 4.)]
+    baseline = np.median(air) if len(air) else signal[:k].min()
+    stop = k + 3 * n + 1
+    peak = signal[k:stop].max()
+    if baseline >= peak:
+        return None
+    level = .5 * (baseline + peak)
+    before = np.flatnonzero(signal[:k + 1] < level)
+    if not len(before):
+        return None
+    j = before[-1] + 1
+    j += np.flatnonzero(signal[j:stop] >= level)[0]
+    t = (level - signal[j - 1]) / (signal[j] - signal[j - 1])
+    return distance[j - 1] + t * (distance[j] - distance[j - 1])
+
+
+def _skin_offset(mesh, point, normal):
+    """Nearest outward-facing triangle hit on the local normal, signed outward in mm."""
+    # A pick can fall between vertices or on a tightly folded ear. Test the
+    # triangles on this ray rather than projecting a neighbouring fold onto it.
+    nearby = np.zeros(len(mesh.verts), bool)
+    nearby[mesh.tree.query_ball_point(point, 8.)] = True
+    faces = mesh.faces[nearby[mesh.faces[:, 0]]]
+    triangle = mesh.verts[faces] - point
+    # Signed areas projected perpendicular to the ray give barycentric weights.
+    areas = np.cross(triangle[:, [1, 2, 0]], triangle[:, [2, 0, 1]]) @ normal
+    total = areas.sum(axis=1)
+    hit = (total > 1e-10) & (areas >= -1e-10).all(axis=1)
+    if not hit.any():
+        return None
+    offsets = (areas[hit] * (triangle[hit] @ normal)).sum(axis=1) / total[hit]
+    return offsets[np.argmin(np.abs(offsets))]
+
+
+def _image_warnings(head, point, vertex):
+    """Inspect the supplied location without snapping it or treating padding as measured air."""
+    study, mesh, env = head.study, head.mesh, head.envelope
+    normal = mesh.normals[vertex].astype(float)
+    # Search 8 mm either side, allowing another 3 mm inward to measure the rise.
+    n = PROFILE_SAMPLES_PER_MM
+    distance = np.arange(8 * n, -11 * n - 1, -1) / n
+    ray = point + distance[:, None] * normal
+    valid = _edge_distance(head, ray) >= 0.
+    ray, distance = ray[valid], distance[valid]
+    vox = ray @ study.inv_affine[:3, :3].T + study.inv_affine[:3, 3]
+    signal = ndi.map_coordinates(study.t1, vox.T, order=1, output=float) / env.brain_median
+    inward = signal[(distance >= -3.) & (distance <= 0.)]
+    if not len(inward):
+        return  # The scan-edge warning already flags a point outside acquired tissue.
+    peak = max(0., inward.max())
+    if peak < .1:
+        yield (f"Weak local T1 signal (peak {100 * peak:.1f}% of median brain intensity within 3 mm inward). "
+               "Verify this landmark carefully on 2D T1 slices.")
+    edge = _half_rise(distance, signal, max(.04, 5. * env.sigma_bg / env.brain_median))
+    if edge is not None and edge >= -8.:
+        skin = 0. if np.array_equal(mesh.verts[vertex], point) else _skin_offset(mesh, point, normal)
+        if abs(edge) > 2.5 or (skin is not None and abs(edge - skin) > 2.5):
+            gap = "" if skin is None else f" and {abs(edge - skin):.2f} mm from Skin"
+            yield (f"T1 air–skin transition is {abs(edge):.2f} mm from the landmark{gap} along the local normal. "
+                   "Inspect the orthogonal 2D T1 slices.")
+
+
+def _inspect(head, points, manual_names=(), *, check_image=False):
     """Apply geometry gates; mild asymmetry/margin on manual points warns instead of blocking."""
     issues, soft, stats = {}, {}, {}
     if not points:
@@ -437,7 +516,10 @@ def _inspect(head, points, manual_names=()):
             bucket.append(reason)
 
     manual = set(manual_names)
-    frame = head.frame
+    try:
+        frame = head.frame
+    except ValueError:
+        return {name: "poor_midline_symmetry" for name in points}, soft, stats
     if frame.rms > MAX_MSP_RMS:
         if not manual:
             return {name: "poor_midline_symmetry" for name in points}, soft, stats
@@ -454,14 +536,20 @@ def _inspect(head, points, manual_names=()):
         stats[name] = {"skin_distance_mm": float(skin), "brain_clearance_mm_capped_at_8": clearance,
                        "fov_margin_mm": margin, "midline_offset_mm": side,
                        "normal": head.mesh.normals[vertex].tolist()}
+        if check_image:
+            for message in _image_warnings(head, p, vertex):
+                add_soft(name, message)
         if name in issues:
             continue
         is_manual = name in manual
         max_skin = 3.0 if is_manual else 1.5
         if margin < MIN_FOV:
-            if is_manual:
+            if margin < 3.:
+                add_soft(name, f"Near the acquired scan edge ({margin:.2f} mm margin). "
+                         "This landmark may be cropped. Check the 2D T1 slices.")
+            elif is_manual:
                 add_soft(name, "fov_clipped")
-            else:
+            if not is_manual:
                 issues[name] = "fov_clipped"
                 continue
         if skin > max_skin:
@@ -500,13 +588,21 @@ def _inspect(head, points, manual_names=()):
     if left is not None and right is not None:
         reflected = left - 2. * ((left - frame.origin) @ frame.x) * frame.x
         span = float(np.linalg.norm(left - right))
+        mismatch = float(np.linalg.norm(reflected - right))
         if not 80. <= span <= 220.:
             reject(LANDMARKS[2:], "notch_spacing")
         elif not 115. <= span <= 170.:
             reject(LANDMARKS[2:], "notch_spacing", allow_soft=True)
-        elif np.linalg.norm(reflected - right) > 10.:
+        if mismatch > 10.:
             reject(LANDMARKS[2:], "notch_asymmetry", allow_soft=True)
-        elif bridge is not None and abs(np.linalg.norm(bridge - left) - np.linalg.norm(bridge - right)) > 8.:
+            # Keep the existing code on each row and include the pairwise advice once in exports.
+            anterior, _ = unpitched_axes(frame.x)
+            ap = abs((reflected - right) @ anterior)
+            add_soft(LANDMARKS[2], f"Mirrored ear landmarks differ by {mismatch:.2f} mm total, "
+                     f"including {ap:.2f} mm anterior–posterior (A–P). Check the notch just above "
+                     "each tragus on 2D T1 slices. Earplugs can shift the tragus itself.")
+        elif (115. <= span <= 170. and bridge is not None and
+              abs(np.linalg.norm(bridge - left) - np.linalg.norm(bridge - right)) > 8.):
             reject(LANDMARKS[2:], "nasion_notch_asymmetry", allow_soft=True)
     if bridge is not None:
         for name, ear in zip(LANDMARKS[2:], (left, right)):
@@ -626,7 +722,7 @@ def validate_landmarks(study, raw):
     elif rows and missing:
         warnings.append(f"Mark all four landmarks or omit them. missing={missing} unexpected=[]")
     manual_names = [name for name in points if records[name].get("source", "manual") == "manual"]
-    issues, soft, stats = _inspect(study.head, points, manual_names=manual_names) if points else ({}, {}, {})
+    issues, soft, stats = _inspect(study.head, points, manual_names, check_image=True) if points else ({}, {}, {})
     errors.extend(f"{name}: {why}" for name, why in issues.items())
     warnings.extend(f"{name}: {why}" for name, reasons in soft.items() for why in reasons)
     entries = []

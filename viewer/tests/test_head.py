@@ -20,7 +20,9 @@ import brainsight_cortex as cortex
 import brainsight_demo as demo
 import brainsight_head as head
 import brainsight_plan as plan
+import brainsight_skin as skin
 import brainsight_surface as bridge
+import brainsight_v21 as v21
 
 
 class AnatomicalTests(unittest.TestCase):
@@ -46,6 +48,22 @@ class AnatomicalTests(unittest.TestCase):
         study.t1, study._head = t1, None
         if brain is not None:
             study.brain = brain
+        return study
+
+    def weak_nose(self, front=144):
+        # A 7%-signal rounded tip reaches y=128, well beyond the 15% mask's crop.
+        x, y, z = np.ogrid[-48:48, -50:front + 1, -80:64]
+        brain = (x / 26.)**2 + (y / 38.)**2 + (z / 32.)**2 <= 1.
+        scalp = (x / 37.)**2 + ((y - 23.) / 69.)**2 + (z / 56.)**2 <= 1.
+        nose = (x / 11.)**2 + ((y - 98.) / 30.)**2 + ((z + 28.) / 12.)**2 <= 1.
+        signal = np.interp(y, [95, 114, 124], [65, 22, 7])
+        t1 = np.where(nose, signal, np.where(scalp, 70., .2)).astype(np.float32)
+        t1[brain] = 100.
+        study = self.variant(t1, brain)
+        affine = np.eye(4)
+        affine[:3, 3] = [-48., -50., -80.]
+        study.ref = nib.Nifti1Image(t1, affine)
+        study.inv_affine = np.linalg.inv(affine)
         return study
 
     def check_errors(self, study, truth, canals, nose=2., notch=3., canal=2.5):
@@ -110,6 +128,7 @@ class AnatomicalTests(unittest.TestCase):
 
     def test_mesh_binary_and_deterministic_reconstruction(self):
         entry = self.load["skin"]
+        self.assertEqual(entry["detector_version"], "1.1")
         path = Path(entry["path"])
         self.assertEqual(path.name, "skin.bin")
         self.assertEqual(plan.sha(path), entry["sha256"])
@@ -139,6 +158,135 @@ class AnatomicalTests(unittest.TestCase):
         damaged_path.with_suffix(".sha256").write_bytes(b"\xff")
         self.assertEqual(bridge._skin_info(other, damaged), fixed)
         self.assertEqual(damaged_path.with_suffix(".sha256").read_text().strip(), entry["sha256"])
+
+    def test_weak_tip_recovery_preserves_superior_scalp_before_pca_pitch(self):
+        study = self.weak_nose()
+        h = study.head
+        original = skin.surface_nets(h.envelope, study.ref.affine)
+        tip = np.array([0., 128., -28.])
+        self.assertGreater(original.tree.query(tip)[0], 8.)
+        self.assertLess(h.mesh.tree.query(tip)[0], .75)
+        superior = (original.verts - h.frame.origin) @ h.frame.z > 35.
+        self.assertGreater(superior.sum(), 1000)
+        distance, indices = h.mesh.tree.query(original.verts[superior])
+        self.assertLess(distance.max(), 1e-3)
+        np.testing.assert_array_equal(h.mesh.normals[indices], original.normals[superior])
+        # A detector-only pitch would move the tip outside the nasal weight window.
+        pitched = copy(h.frame)
+        pitched.y, pitched.z = Rotation.from_euler("x", 28., degrees=True).as_matrix()[1:]
+        same = skin.surface_nets(h.envelope, study.ref.affine, study.t1, pitched)
+        np.testing.assert_array_equal(same.verts, h.mesh.verts)
+
+    def test_legacy_skin_cache_is_not_reused_for_a_weak_tip(self):
+        old = self.weak_nose()
+        old.head.mesh = skin.surface_nets(old.head.envelope, old.ref.affine)
+        cache = self.tmp / "legacy"
+        with patch.object(bridge, "DETECTOR_VERSION", "1.0"):
+            legacy = bridge._skin_info(old, cache)
+        current = self.weak_nose()
+        rebuilt = bridge._skin_info(current, cache)
+        self.assertNotEqual(legacy["path"], rebuilt["path"])
+        self.assertNotEqual(legacy["sha256"], rebuilt["sha256"])
+        self.assertLess(current.head.mesh.tree.query([0., 128., -28.])[0], .75)
+
+    def test_defaced_head_with_detached_signal_does_not_gain_a_tip(self):
+        study = self.weak_nose()
+        study.t1[:, 150:] = .2  # Remove everything at y >= 100 mm.
+        study.t1[44:52, 170:180, 48:56] = 7.  # A detached object in the adaptive window.
+        original = skin.surface_nets(study.head.envelope, study.ref.affine)
+        np.testing.assert_array_equal(study.head.mesh.verts, original.verts)
+        self.assertLess(study.head.mesh.verts[:, 1].max(), 101.)
+
+    def test_small_mask_without_a_symmetry_fit_still_has_a_skin(self):
+        t1 = np.zeros((32, 32, 32), np.float32)
+        t1[4:-4, 4:-4, 4:-4] = 100.
+        brain = np.zeros_like(t1, bool)
+        brain[15:18, 15:18, 15:18] = True
+        study = self.variant(t1, brain)
+        study.ref = nib.Nifti1Image(t1, np.eye(4))
+        study.inv_affine = np.eye(4)
+        original = skin.surface_nets(study.head.envelope, study.ref.affine)
+        np.testing.assert_array_equal(study.head.mesh.verts, original.verts)
+        report = head.validate_landmarks(study, {"Nose tip": [16., 27., 16.]})
+        self.assertFalse(report["valid"])
+        self.assertIn("poor_midline_symmetry", " ".join(report["errors"]))
+
+    def test_surface_nets_keeps_only_outer_shell_and_exports_that_exact_skin(self):
+        mask = np.zeros((40, 40, 40), bool)
+        mask[4:-4, 4:-4, 4:-4] = True
+        solid = skin.surface_nets(skin.Envelope(mask, 1., 0., True, ()), np.eye(4))
+        mask[15:24, 15:24, 15:24] = False
+        shell = skin.surface_nets(skin.Envelope(mask, 1., 0., True, ()), np.eye(4))
+        for key in ("verts", "faces", "normals"):
+            np.testing.assert_array_equal(getattr(shell, key), getattr(solid, key))
+
+        study = self.weak_nose()
+        with patch.object(cortex, "_native_hemispheres", return_value={}):
+            meshes, _, _ = cortex.export_reconstructions(study)
+        self.assertEqual([m.name for m in meshes], ["Skin"])
+        mesh = meshes[0]
+        world = v21._image_world(study.ref)
+        mesh.metadata(world)  # Also checks positive volume, topology and winding.
+        points, faces, _, _ = v21._mesh_buffers(mesh, world)
+        np.testing.assert_array_equal(nib.affines.apply_affine(world, points), study.head.mesh.verts)
+        np.testing.assert_array_equal(faces, study.head.mesh.faces)
+        np.testing.assert_array_equal(mesh.normals, study.head.mesh.normals)
+
+    def test_weak_signal_and_scan_edge_are_soft_and_never_move_the_pick(self):
+        pick = {"name": "Nose tip", "ras": [0., 128., -28.], "source": "manual", "verified": True}
+        for margin in (1, 3, 10):
+            with self.subTest(margin=margin):
+                study = self.weak_nose(front=128 + margin)
+                report = bridge.cmd_check_landmarks(Namespace(_study=study, landmarks=[pick]))
+                self.assertTrue(report["valid"], report)
+                entry = report["landmarks"][0]
+                self.assertTrue(entry["verified"])
+                self.assertEqual(entry["ras"], pick["ras"])
+                self.assertEqual(entry["qc"]["fov_margin_mm"], margin)
+                self.assertIn("Nose tip: Weak local T1 signal (peak 7.0%", " ".join(report["warnings"]))
+                warnings = entry["warnings"]
+                self.assertEqual(len(warnings), 2 if margin < 10 else 1, warnings)
+                if margin < 3:
+                    self.assertIn("scan edge (1.00 mm", " ".join(warnings))
+                    self.assertIn("cropped", " ".join(warnings))
+                    self.assertNotIn("fov_clipped", warnings)
+                elif margin < 10:
+                    self.assertIn("fov_clipped", warnings)
+
+    def test_t1_half_rise_disagreement_warns_without_overriding_confirmation(self):
+        # Simulate an overextended Skin with the true tissue edge 4 mm farther inward.
+        t1 = self.study.t1.copy()
+        t1[:, int(110 - demo.OFFSET[1]):] = .1
+        study = self.variant(t1)
+        study.head.mesh = self.study.head.mesh
+        rows = [dict(r, source="manual", verified=True) for r in self.proposals["landmarks"]]
+        report = head.validate_landmarks(study, rows)
+        self.assertTrue(report["can_export"], report)
+        self.assertEqual([r["ras"] for r in report["landmarks"]], [r["ras"] for r in rows])
+        warning, = [w for w in report["warnings"] if "T1 air–skin transition" in w]
+        for text in ("Nose tip", "mm from Skin", "orthogonal 2D T1"):
+            self.assertIn(text, warning)
+        self.assertFalse(any("air–skin" in w for w in head.validate_landmarks(self.study, rows)["warnings"]))
+
+    def test_half_rise_checks_the_triangle_even_when_the_pick_is_close_to_the_edge(self):
+        study = self.weak_nose()
+        # A flat 10% signal ends halfway between y=124 and y=125. The point is
+        # 2 mm out from that edge and lies between the vertices of a Skin triangle.
+        study.t1[44:53, 162:175, 48:57] = 10.
+        study.t1[44:53, 175:, 48:57] = 0.
+        point = [0., 126.5, -28.]
+        for offset in (2.5, 3.):
+            with self.subTest(offset=offset):
+                y = 124.5 + offset
+                verts = np.array([[-1., y, -29.], [0., y, -27.], [1., y, -29.]])
+                study.head.mesh = skin.Skin(verts, np.tile([0., 1., 0.], (3, 1)), np.array([[0, 1, 2]]))
+                report = head.validate_landmarks(study, {"Nose tip": point})
+                warnings = report["landmarks"][0]["warnings"]
+                if offset == 2.5:
+                    self.assertEqual(warnings, [])
+                else:
+                    self.assertEqual(len(warnings), 1)
+                    self.assertIn("2.00 mm from the landmark and 3.00 mm from Skin", warnings[0])
 
     def test_no_signal_and_detached_ghost(self):
         blank = self.variant(np.zeros_like(self.study.t1))
@@ -320,6 +468,13 @@ class AnatomicalTests(unittest.TestCase):
         self.assertTrue(checked["can_export"])
         self.assertTrue(any("notch_asymmetry" in w for w in checked["warnings"]), checked["warnings"])
         self.assertIn("notch_asymmetry", checked["landmarks"][3]["warnings"])
+        left, right = (np.asarray(r["ras"]) for r in rows[2:])
+        delta = left * [-1., 1., 1.] - right  # The phantom is symmetric about RAS x=0.
+        advice, = [w for w in checked["warnings"] if "Mirrored ear" in w]
+        self.assertIn(f"{np.linalg.norm(delta):.2f} mm total", advice)
+        self.assertIn(f"{abs(delta[1]):.2f} mm anterior–posterior (A–P)", advice)
+        self.assertIn("notch just above each tragus on 2D T1 slices", advice)
+        self.assertIn("Earplugs", advice)
 
         # Export must preserve landmark soft warnings in plan.json, return payload, and READ-ME.txt.
         peak = bridge.cmd_pick(Namespace(
@@ -342,6 +497,7 @@ class AnatomicalTests(unittest.TestCase):
         self.assertTrue(any("notch_asymmetry" in w for w in saved["warnings"]))
         self.assertIn("notch_asymmetry", saved["landmarks"][3]["warnings"])
         self.assertIn("notch_asymmetry", readme)
+        self.assertIn(advice, readme)
 
         # Manual midline point 8 mm off-midline AND posterior must still trigger hard not_anterior.
         f = self.study.head.frame

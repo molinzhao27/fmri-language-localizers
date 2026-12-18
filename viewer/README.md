@@ -18,6 +18,8 @@ The app uses the local Python environment and bundles the engine. For native exp
 
 Choose **Export Project…** after reviewing targets and either verifying all four landmarks or clearing them. The **Export Project** sheet then shows the export format, a summary of the plan and the functional maps to include. **Choose Folder & Export…** asks for the destination folder and starts the export.
 
+To verify a landmark, choose **Review** in the sidebar. The 3D view and the T1 slices are centred on the point. Check it against the air–skin boundary on the slices, then choose **Verify**. Errors that block export appear in a red box and warnings in an amber box, each under the name of its landmark. Warnings cover weak T1 signal, a point near the scan edge, a T1 edge that disagrees with the point or the Skin, and mirrored ear landmarks that differ by more than 10 mm. Check the notch just above each tragus (not the tragus itself) and faint nose tips. The native draft embeds this Skin, and Brainsight 2.6b uses it automatically for surface refinement and validation. See [Landmarks on the embedded Skin and session validation](docs/brainsight.md#landmarks-on-the-embedded-skin-and-session-validation), which also explains what to check when session validation exceeds 5 mm.
+
 - **Brainsight 2.6b draft and images** adds `DRAFT.bsproj` and `Relink.command`. The result sheet lists the embedded reconstructions when reported. Check all warnings, especially any missing surfaces or disagreement between a surface statistic and the volume.
 - **Images only** (`--images-only`) creates a bundle for manual header registration. This remains selectable when the native writer is available. A failed native export reports an error.
 
@@ -31,7 +33,7 @@ When the source anatomy supports them, three independent 3D reconstructions are 
 |---|---|
 | FreeSurfer Midthickness | Start here for functional maps. Sampling within the cortical ribbon reduces partial-volume dilution by cerebrospinal fluid at the pial boundary. Projected resting FC r maps are designed for this surface. |
 | FreeSurfer Pial | Inspect the full outer gyral and sulcal contours and compare them with the slices. Task z maps also display here, but resting FC r values can drop to zero. |
-| Skin | Review scalp anatomy and landmark positions independently, with blending off. |
+| Skin | Review scalp anatomy and landmark positions independently, with blending off. It is the same mesh that the viewer shows, and since detector version 1.1 it follows faint nose tips. Brainsight 2.6b selects it automatically, so you do not need to build Rogue Research’s default Skin. |
 
 ## Synthetic checks
 

@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 from functools import cached_property
+from itertools import product
+
 import numpy as np
 from scipy import ndimage as ndi, sparse
 from scipy.spatial import cKDTree
@@ -55,6 +57,8 @@ class Envelope:
     sigma_bg: float
     full: bool
     cuts: tuple
+    brain: np.ndarray | None = None
+    brain_median: float = 0.
 
     @cached_property
     def field(self):
@@ -134,7 +138,75 @@ def head_mask(t1, brain):
         sizes[0] = 0
         solid = lab == sizes.argmax()
     mask[region] = solid
-    return Envelope(mask, threshold, sigma, True, cuts)
+    return Envelope(mask, threshold, sigma, True, cuts, brain, med)
+
+
+def unpitched_axes(x):
+    """Project scanner anterior onto the symmetry plane before the detector's PCA pitch."""
+    y = np.array([0., 1., 0.]) - x[1] * x
+    y /= np.linalg.norm(y)
+    return y, np.cross(x, y)
+
+
+def _ramp(u, a, b):
+    t = np.clip((u - a) / (b - a), 0., 1.)
+    return t * t * (3. - 2. * t)
+
+
+def _nose_field(envelope, affine, t1, frame):
+    """Blend measured local contrast into the anterior protrusion on the 1 mm RAS+ grid."""
+    axes = np.stack((frame.x, *unpitched_axes(frame.x)))
+    linear = axes @ affine[:3, :3]
+    offset = axes @ (affine[:3, 3] - frame.origin)
+    front = offset[1] + np.maximum(linear[1], 0.) @ (np.asarray(t1.shape) - 1)
+    if front <= 103.:
+        return envelope.field
+
+    # Only filter the nonzero support plus four voxels for the Gaussian and local maximum.
+    corners = np.array(list(product((-22., 22.), (103., front), (-120., 25.))))
+    vox = (corners - offset) @ np.linalg.inv(linear).T
+    lo = np.maximum(np.floor(vox.min(0)).astype(int) - 4, 0)
+    hi = np.minimum(np.ceil(vox.max(0)).astype(int) + 5, t1.shape)
+    if np.any(hi <= lo):
+        return envelope.field
+    region = tuple(map(slice, lo, hi))
+    i, j, k = np.ogrid[region]
+    x, y, z = (a * i + b * j + c * k + d for (a, b, c), d in zip(linear, offset))
+    # The wider facial ramps (y 65..90 and |x| 30..50) are identically one
+    # wherever the two narrower nose ramps are nonzero.
+    weight = (_ramp(y, 103., 117.) * (1. - _ramp(np.abs(x), 10., 22.)) *
+              (1. - _ramp(z, 5., 25.)) * _ramp(z, -120., -95.)).astype(np.float32)
+    image = np.maximum(t1[region], 0.) / envelope.brain_median
+    signal = ndi.gaussian_filter(image, .45, mode="constant")
+    high = ndi.maximum_filter(ndi.gaussian_filter(image, .60, mode="constant"), 5, mode="constant")
+    level = np.maximum(max(.04, 5. * envelope.sigma_bg / envelope.brain_median), .45 * high)
+    if not np.any((weight > 0.) & (signal > level)):
+        return envelope.field
+
+    # A weak tip can lie outside the entire thresholded crop. Include the full
+    # acquisition and two air voxels, without modifying the cached envelope.
+    original, origin = envelope.field
+    field = np.zeros(np.array(t1.shape) + 4, np.float32)
+    start = origin + 2
+    field[tuple(map(slice, start, start + original.shape))] = original
+    patch = field[tuple(map(slice, lo + 2, hi + 2))]
+    patch[:] = (1. - weight) * patch + weight * (signal / (signal + level))
+
+    # Relabel only changed signs. Binarizing the whole field would lose the
+    # subvoxel crossings and move the scalp far outside the nasal patch.
+    labels, count = ndi.label(field > .5, B6)
+    if count > 1:
+        overlap = np.bincount(labels[2:-2, 2:-2, 2:-2][envelope.brain])
+        overlap[0] = 0
+        if not overlap.any():
+            return envelope.field
+        keep = labels == overlap.argmax()
+        field[(labels != 0) & ~keep] = 0.
+    else:
+        keep = labels != 0
+    del labels
+    field[_fill(keep) & ~keep] = 1.
+    return field, np.full(3, -2)
 
 
 @dataclass
@@ -196,10 +268,32 @@ def _crossings(field):
     raise ValueError("Could not resolve ambiguous skin topology")
 
 
-def surface_nets(envelope, affine):
+def _largest_mesh_component(verts, faces, normals, *, graph=None):
+    """Drop isolated pockets left by ambiguous faces, preserving outer vertex and face order."""
+    if not len(faces):
+        return verts, faces, normals
+    if graph is None:
+        graph = adjacency(faces, len(verts))
+    count, labels = sparse.csgraph.connected_components(graph, directed=False)
+    if count <= 1:
+        return verts, faces, normals
+    components = labels[faces[:, 0]]
+    largest = np.bincount(components).argmax()
+    keep = labels == largest
+    remap = np.cumsum(keep, dtype=faces.dtype) - 1
+    return verts[keep], remap[faces[components == largest]], normals[keep]
+
+
+def surface_nets(envelope, affine, t1=None, frame=None):
     """A dual vertex per active cell and a quad per sign-changing edge."""
     require(envelope.full, "Insufficient non-brain tissue for skin reconstruction")
     field, origin = envelope.field
+    grid_origin = origin
+    if t1 is not None and frame is not None and envelope.brain is not None and envelope.brain_median > 0.:
+        field, grid_origin = _nose_field(envelope, affine, t1, frame)
+    # Keep interpolation and Taubin arithmetic in the original crop coordinates
+    # even when the nasal field extends beyond it. This preserves scalp precision.
+    shift = (grid_origin - origin).astype(np.int32)
     inside, edges = _crossings(field)
     dims = np.array(field.shape, np.int32) - 1
     stride = np.array([dims[1] * dims[2], dims[2], 1], np.int32)
@@ -212,7 +306,7 @@ def surface_nets(envelope, affine):
         real = (lo > .5) != (hi > .5)
         frac = np.full(len(p), .5, np.float32)
         np.divide(.5 - lo, hi - lo, where=real, out=frac)
-        pt = p.astype(np.float32)
+        pt = (p + shift).astype(np.float32)
         pt[:, axis] += frac
         points.append(pt)
         # Connect the 4 dual cells sharing each crossing edge, orienting quads outward.
@@ -239,6 +333,7 @@ def surface_nets(envelope, affine):
     fn = np.cross(b - a, c - a)
     vn = np.column_stack([sum(np.bincount(ix, weights=v, minlength=len(verts)) for ix in faces.T)
                           for v in fn.T])
+    verts, faces, vn = _largest_mesh_component(verts, faces, vn, graph=w)
     norms = np.linalg.norm(vn, axis=1)
     require(np.all(norms > 1e-8), "Degenerate skin surface")
     return Skin(verts, (vn / norms[:, None]).astype(np.float32), faces)

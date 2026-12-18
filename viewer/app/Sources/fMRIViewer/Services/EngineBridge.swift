@@ -308,12 +308,12 @@ struct EngineBridge: Sendable {
         try await worker.run(LandmarksResponse.self, "landmarks", study.arguments)
     }
 
+    // Returns the whole check, including hard errors, so its soft warnings are never dropped.
+    // The caller reads `blockingErrors`, which matches `validate()`.
     func checkLandmarks(_ study: StudyContext, marks: [LandmarkDTO]) async throws -> LandmarkCheck {
         var args = study.arguments
         args["landmarks"] = .marks(marks)
-        let result = try await worker.run(LandmarkCheck.self, "check_landmarks", args)
-        try result.validate()
-        return result
+        return try await worker.run(LandmarkCheck.self, "check_landmarks", args)
     }
 
     func slices(_ study: StudyContext, key: String, ras: [Double], threshold: Double, out: URL) async throws -> SlicesResponse {

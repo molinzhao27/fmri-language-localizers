@@ -11,7 +11,8 @@ struct SliceViewerView: View {
             if let frame = state.sliceFrame, let space = state.space {
                 HStack(spacing: 1) {
                     ForEach(0..<3, id: \.self) { i in
-                        SlicePane(frame: frame, index: i, space: space, marks: state.landmarks, state: state)
+                        SlicePane(frame: frame, index: i, space: space, marks: state.landmarks,
+                                  active: state.placingLandmark, state: state)
                             .equatable()
                     }
                 }
@@ -29,15 +30,19 @@ struct SliceViewerView: View {
 }
 
 // Renders one orthogonal slice PNG, nearby landmarks (within 3 voxels), and input overlay.
+// A landmark on the displayed slice has a solid ring. One up to 3 slices away has a faint dashed
+// ring, so it is never mistaken for a point on this slice. The armed landmark is drawn larger, on top.
 private struct SlicePane: View, Equatable {
     let frame: SliceFrame
     let index: Int
     let space: VoxelSpace
     let marks: [LandmarkEntry]
+    let active: String?
     let state: AppState
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.frame === rhs.frame && lhs.index == rhs.index && lhs.marks == rhs.marks && lhs.state === rhs.state
+        lhs.frame === rhs.frame && lhs.index == rhs.index && lhs.marks == rhs.marks && lhs.active == rhs.active &&
+            lhs.state === rhs.state
     }
 
     var body: some View {
@@ -55,13 +60,17 @@ private struct SlicePane: View, Equatable {
                         .position(x: fit.midX, y: fit.midY)
                     // Keep landmarks separate from the PNG. A verification or a
                     // refinement can recolor all views without an engine render.
-                    ForEach(marks) { mark in
+                    ForEach(marks.sorted { ($0.name == active ? 1 : 0) < ($1.name == active ? 1 : 0) }) { mark in
                         if let ras = mark.ras, let voxel = space.voxel(for: ras),
-                           abs(voxel[plane.fixedAxis] - frame.info.ijk[plane.fixedAxis]) <= 3,
+                           case let offset = abs(voxel[plane.fixedAxis] - frame.info.ijk[plane.fixedAxis]), offset <= 3,
                            let pin = projection.point(for: voxel) {
+                            let size: CGFloat = mark.name == active ? 13 : 9
                             Circle()
-                                .strokeBorder(mark.verified ? .green : .orange, lineWidth: 2)
-                                .frame(width: 9, height: 9)
+                                .strokeBorder(mark.verified ? .green : .orange,
+                                              style: StrokeStyle(lineWidth: mark.name == active ? 2.5 : 2,
+                                                                 dash: offset == 0 ? [] : [2.5, 2]))
+                                .frame(width: size, height: size)
+                                .opacity(offset == 0 ? 1 : 0.6)
                                 .shadow(color: .black, radius: 1)
                                 .position(pin)
                         }

@@ -1,7 +1,8 @@
-"""Synthetic Core Data v21 checks. Only live bookmark/model tests require Brainsight."""
+"""Core Data v21 checks. Only live bookmark/model tests require Brainsight."""
 
 import hashlib
 import json
+import os
 import plistlib
 import shutil
 import sqlite3
@@ -13,6 +14,7 @@ from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import brainsight_v21 as bs
@@ -653,6 +655,34 @@ class BrainsightDraft(unittest.TestCase):
         self.assertTrue(np.allclose(kept_v, outer_v))
         self.assertTrue(np.allclose(kept_n, outer_n))
         bs._mesh_buffers(bs.Mesh("Skin", "skin", kept_v, kept_f, kept_n), np.eye(4))
+
+
+class LocalSkinTests(unittest.TestCase):
+    """Opt in with a derivatives root and comma-separated subject labels. No participant files are written."""
+
+    @unittest.skipUnless(os.environ.get("BRAINSIGHT_TEST_SUBJECTS") and os.environ.get("BRAINSIGHT_DERIVATIVES"),
+                         "set BRAINSIGHT_TEST_SUBJECTS and BRAINSIGHT_DERIVATIVES for local Skin checks")
+    def test_skin_is_one_positive_shell_and_survives_rrmesh_exactly(self):
+        import brainsight_cortex as cortex
+        import brainsight_skin as skin
+        from brainsight_plan import Study
+        from scipy.sparse.csgraph import connected_components
+
+        for subject in os.environ["BRAINSIGHT_TEST_SUBJECTS"].split(","):
+            with self.subTest(subject=subject):
+                study = Study(subject.strip(), os.environ["BRAINSIGHT_DERIVATIVES"])
+                display = study.head.mesh
+                graph = skin.adjacency(display.faces, len(display.verts))
+                self.assertEqual(connected_components(graph, directed=False, return_labels=False), 1)
+                meshes, _, _ = cortex.export_reconstructions(study)
+                exported, = [m for m in meshes if m.name == "Skin"]
+                world = bs._image_world(study.ref)
+                meta = exported.metadata(world)  # Checks winding and positive volume for every shell.
+                blob = bs._mesh_archive(exported, SimpleNamespace(shape=study.ref.shape, world=world))
+                verts, faces, normals = decode_rrmesh(self, blob, meta, world)
+                np.testing.assert_array_equal(verts, display.verts)
+                np.testing.assert_array_equal(faces, display.faces)
+                np.testing.assert_allclose(normals, display.normals, rtol=0., atol=1e-7)
 
 
 if __name__ == "__main__":

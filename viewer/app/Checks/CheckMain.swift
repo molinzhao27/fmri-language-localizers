@@ -35,6 +35,7 @@ struct CheckMain {
             let texcoords = try mesh.texcoords(overlayPath: ov.path)
             try checkContracts(root, mesh: mesh, descriptor: descriptor)
             try checkExportOptions()
+            try checkLandmarkFeedback()
             try checkSurfaceBoundaries(root, mesh: mesh, descriptor: descriptor)
             try await checkStaleRequests()
             try await checkWorker(root)

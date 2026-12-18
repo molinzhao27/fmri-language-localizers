@@ -78,9 +78,11 @@ final class AppState {
     var landmarks = LandmarkEntry.rows()
     var placingLandmark: String?
     var landmarkCursor: [Double]?
-    var landmarkNote: String?
-    var checkNote: String?
-    var checkError: String?
+    // Raw engine text, one message per entry. Views and `checkError` humanize it once.
+    // Auto-detection notes, soft check warnings and hard check errors that block export.
+    var landmarkNotes: [String] = []
+    var checkWarnings: [String] = []
+    var checkErrors: [String] = []
     var landmarksChecked = false
 
     var crosshair: [Double]?
@@ -329,9 +331,9 @@ final class AppState {
             placingLandmark = nil
             landmarkCursor = nil
             landmarks = LandmarkEntry.rows(names: result.response.landmarkNames)
-            landmarkNote = nil
-            checkNote = nil
-            checkError = nil
+            landmarkNotes = []
+            checkWarnings = []
+            checkErrors = []
             landmarksChecked = false
             resetExportOptions()
             triggerCamera(.overview)

@@ -249,12 +249,24 @@ struct LandmarkEntry: Identifiable, Equatable, Sendable {
         ("defaced", "defaced T1"),
     ]
 
+    private static let labels = Dictionary(uniqueKeysWithValues: codeLabels)
+
+    // Replaces whole engine codes (runs of lowercase letters, digits and underscores) in one pass
+    // over the original text, so a label such as "flat or defaced nasal profile" is never rewritten
+    // again by a shorter code such as "defaced". Apply it once to raw engine text.
     static func humanize(_ text: String) -> String {
-        var result = text
-        for (code, label) in codeLabels where result.contains(code) {
-            result = result.replacingOccurrences(of: code, with: label)
+        var result = ""
+        var token = ""
+        for character in text {
+            if character.isASCII && (character.isLowercase || character.isNumber || character == "_") {
+                token.append(character)
+            } else {
+                result += labels[token] ?? token
+                token = ""
+                result.append(character)
+            }
         }
-        return result
+        return result + (labels[token] ?? token)
     }
 
     static func rows(names: [String]? = nil) -> [LandmarkEntry] {

@@ -484,17 +484,19 @@ private struct GridSlider: View {
     }
 }
 
-// Collapsible list of the 4 fiducial landmarks with auto-detect and verification controls.
+// Collapsible list of the 4 fiducial landmarks with auto-detect, review and verification controls,
+// every message of the latest landmark check, and a reminder to check each point on the T1 slices.
 private struct LandmarkList: View {
     @Environment(AppState.self) private var state
     @State private var expanded = true
     @State private var confirmingClear = false
 
     var body: some View {
+        let feedback = state.landmarkFeedback
         DisclosureGroup(isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(state.landmarks) { mark in
-                    LandmarkRow(mark: mark)
+                    LandmarkRow(mark: mark, problems: feedback.problems(for: mark.name))
                 }
                 HStack {
                     Button("Auto") { state.autoDetectLandmarks() }
@@ -506,23 +508,26 @@ private struct LandmarkList: View {
                             Button("Clear Landmarks", role: .destructive) { state.clearLandmarks() }
                         }
                 }
-                if let note = state.landmarkNote, state.placedCount < 4 {
-                    Text(note).foregroundStyle(.secondary)
-                }
-                if let error = state.checkError {
-                    Text(error).foregroundStyle(.orange)
-                }
+                // Messages sit below the rows and buttons, so a finished check never moves a button.
+                LandmarkFeedbackPanel(feedback: feedback)
+                LandmarkGuide(embedsSkin: state.meshes?.skin != nil && state.loaded?.nativeExport == true)
             }
             .font(.callout)
             .padding(.top, 6)
         } label: {
-            HStack {
+            HStack(spacing: 5) {
                 Heading(title: state.verifiedCount == 4 ? "Landmarks 4/4" : "Landmarks \(state.verifiedCount)/4 verified")
-                    .help(state.checkNote ?? state.landmarkNote ?? "Landmarks")
+                if let worst = feedback.severity() {
+                    Image(systemName: worst.symbol)
+                        .font(.system(size: 11))
+                        .foregroundStyle(worst.tint)
+                        .accessibilityLabel(worst == .error ? "Landmark errors" : "Landmark warnings")
+                }
                 if state.running.contains(.landmarks) || state.running.contains(.check) {
                     ProgressView().controlSize(.mini)
                 }
             }
+            .help(state.landmarkIssue ?? "Landmarks")
         }
         .onChange(of: state.study?.id) { _, _ in expanded = true }
         .onChange(of: state.placingLandmark) { _, name in if name != nil { expanded = true } }
@@ -532,15 +537,24 @@ private struct LandmarkList: View {
 private struct LandmarkRow: View {
     @Environment(AppState.self) private var state
     let mark: LandmarkEntry
+    let problems: [LandmarkFeedback.Line]
 
     var body: some View {
         let active = state.placingLandmark == mark.name
         let color: Color = mark.ras == nil ? (mark.reason == nil ? .secondary : .red) : (mark.verified ? .green : .orange)
+        // Review centers the 3D view and the T1 slices on a saved point. Verify then confirms it.
+        let step = LandmarkStep(placed: mark.ras != nil, verified: mark.verified, active: active)
         HStack(spacing: 6) {
             Button { state.armLandmark(mark.name) } label: {
                 HStack(spacing: 6) {
                     Circle().fill(active ? Color.accentColor : color).frame(width: 7, height: 7)
                     Text(mark.shortName).lineLimit(1).fontWeight(active ? .semibold : .regular)
+                    if let worst = problems.map(\.kind).min() {
+                        Image(systemName: worst.symbol)
+                            .font(.system(size: 11))
+                            .foregroundStyle(worst.tint)
+                            .accessibilityLabel(worst == .error ? "Has errors" : "Has warnings")
+                    }
                     Spacer(minLength: 4)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -548,16 +562,133 @@ private struct LandmarkRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(mark.reason.map(LandmarkEntry.humanize) ?? mark.ras?.coordinates ?? mark.name)
-            Button(mark.verified ? "Verified" : "Verify") { state.verifyLandmark(mark.name) }
-                .buttonStyle(.borderless)
-                .foregroundStyle(mark.verified ? Color.green : Color.accentColor)
-                .disabled(mark.ras == nil || (active && state.landmarkCursor != nil))
-                .accessibilityLabel((mark.verified ? "Unverify " : "Verify ") + mark.name)
+            .help(([mark.reason.map(LandmarkEntry.humanize) ?? mark.ras?.coordinates ?? mark.name] + problems.map(\.text))
+                .joined(separator: "\n"))
+            Button(step.title) {
+                if step == .review { state.armLandmark(mark.name) } else { state.verifyLandmark(mark.name) }
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(mark.verified ? Color.green : Color.accentColor)
+            .disabled(mark.ras == nil || (active && state.landmarkCursor != nil))
+            .help(step == .review ? "Center the 3D view and the T1 slices on this point before you verify it" :
+                    (step == .verified ? "Clear the verification" : "Confirm this point after checking it on the T1 slices"))
+            .accessibilityLabel((step == .verified ? "Unverify " : step.title + " ") + mark.name)
         }
         .padding(.horizontal, 6).padding(.vertical, 2)
         .background(active ? Color.accentColor.opacity(0.22) : .clear, in: RoundedRectangle(cornerRadius: 5))
         .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(active ? Color.accentColor.opacity(0.6) : .clear, lineWidth: 1))
+    }
+}
+
+// Hard errors in a red box, warnings in an amber box and progress notes as grey lines.
+// Every line wraps in full. The whole sidebar scrolls, so nothing is clipped or truncated.
+private struct LandmarkFeedbackPanel: View {
+    let feedback: LandmarkFeedback
+
+    var body: some View {
+        let errors = feedback.lines(.error)
+        let warnings = feedback.lines(.warning)
+        VStack(alignment: .leading, spacing: 6) {
+            if !errors.isEmpty {
+                LandmarkFeedbackBox(kind: .error, title: "Blocks export", lines: errors)
+            }
+            if !warnings.isEmpty {
+                LandmarkFeedbackBox(kind: .warning, title: warnings.count == 1 ? "Warning" : "Warnings (\(warnings.count))",
+                                    lines: warnings)
+            }
+            ForEach(feedback.lines(.status)) { LandmarkMessage(line: $0) }
+        }
+    }
+}
+
+private struct LandmarkFeedbackBox: View {
+    let kind: LandmarkFeedback.Kind
+    let title: String
+    let lines: [LandmarkFeedback.Line]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).fontWeight(.semibold).foregroundStyle(kind.tint)
+            ForEach(lines) { LandmarkMessage(line: $0) }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(kind.tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 5))
+        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(kind.tint.opacity(0.35)))
+    }
+}
+
+// One landmark message: a severity symbol, the landmark's short name in bold, then the text.
+// The text wraps over as many lines as it needs and can be selected and copied.
+struct LandmarkMessage: View {
+    let line: LandmarkFeedback.Line
+    var showsName = true
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: line.kind.symbol)
+                .foregroundStyle(line.kind.tint)
+                .accessibilityLabel(line.kind.label)
+            Text(message)
+                .foregroundStyle(line.kind == .warning ? ViewerStyle.ink : line.kind.tint)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        }
+    }
+
+    private var message: AttributedString {
+        let text = AttributedString(line.text)
+        guard showsName, let name = line.landmark else { return text }
+        var prefix = AttributedString(LandmarkEntry(name: name).shortName + ": ")
+        prefix.inlinePresentationIntent = .stronglyEmphasized
+        return prefix + text
+    }
+}
+
+extension LandmarkFeedback.Kind {
+    var symbol: String {
+        switch self {
+        case .error: "xmark.octagon.fill"
+        case .warning: "exclamationmark.triangle.fill"
+        case .status: "info.circle"
+        }
+    }
+
+    // Red blocks export, dark amber asks for a closer look and grey reports progress.
+    var tint: Color {
+        switch self {
+        case .error: ViewerStyle.warning
+        case .warning: ViewerStyle.caution
+        case .status: ViewerStyle.muted
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .error: "Error"
+        case .warning: "Warning"
+        case .status: "Note"
+        }
+    }
+}
+
+// A short reminder of how Brainsight uses the exported Skin and what to check on the T1 slices.
+private struct LandmarkGuide: View {
+    let embedsSkin: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if embedsSkin {
+                Text("A Brainsight 2.6b draft embeds this Skin, and Brainsight uses it automatically for registration and validation. You do not need to build Rogue Research’s default Skin.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("Before you verify a point, check it on the 2D T1 slices, especially the notch just above each tragus (not the tragus itself) and faint nose tips.")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(ViewerStyle.muted)
+        .padding(.top, 2)
     }
 }
 

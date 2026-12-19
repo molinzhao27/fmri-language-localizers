@@ -16,6 +16,9 @@ struct SidebarView: View {
                         OverlayControls(catalog: catalog)
                     }
                     HemisphereControls()
+                    if let lesion = state.loaded?.lesion, state.loaded?.hasLesion != false {
+                        LesionControls(lesion: lesion)
+                    }
                     if let reading = state.readout { ClickReadout(reading: reading) }
                     if state.tmsMode {
                         ViewerStyle.divider.frame(height: 1)
@@ -35,6 +38,44 @@ struct SidebarView: View {
         .monospacedDigit()
         .foregroundStyle(ViewerStyle.ink)
         .background(.white)
+    }
+}
+
+private struct LesionControls: View {
+    @Environment(AppState.self) private var state
+    let lesion: LesionSummary
+
+    var body: some View {
+        @Bindable var state = state
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Heading(title: "Lesion")
+                Spacer()
+                Toggle("Show lesion", isOn: $state.showLesionOverlay)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+            }
+            HStack(spacing: 5) {
+                Circle().fill(Color(red: 1, green: 0.10, blue: 0.67)).frame(width: 9, height: 9)
+                Text(lesion.source == "reviewed" ? "Reviewed" : "nnU-Net ATLASv2")
+                Spacer()
+                Text(String(format: "%.2f cm³", lesion.volumeCm3))
+            }
+            if lesion.volumeCm3 < 20 || lesion.smallLesion == true {
+                let verySmall = lesion.verySmallLesion == true || lesion.volumeCm3 < 10
+                Label(lesion.volumeCm3 == 0 ? "Empty mask · distance unavailable" :
+                        (verySmall ? "Review very small lesion (<10 cm³)" : "Review small lesion (<20 cm³)"),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(ViewerStyle.warning)
+            }
+            let otherFlags = (lesion.cautionFlags ?? []).filter {
+                !["small_lesion_lt20cm3", "very_small_lesion_lt10cm3", "no_lesion_detected"].contains($0)
+            }
+            if !otherFlags.isEmpty {
+                Text(otherFlags.joined(separator: " · ")).foregroundStyle(ViewerStyle.warning)
+            }
+        }
+        .font(.caption)
     }
 }
 
@@ -391,6 +432,12 @@ private struct TargetList: View {
                 .buttonStyle(.plain)
                 .contextMenu {
                     Button("Delete Target", role: .destructive) { state.deleteTarget(target.id) }
+                }
+                if let warning = target.lesionWarning {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.bold()).foregroundStyle(ViewerStyle.warning)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(ViewerStyle.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
                 }
             }
             if let target = state.selectedTarget {

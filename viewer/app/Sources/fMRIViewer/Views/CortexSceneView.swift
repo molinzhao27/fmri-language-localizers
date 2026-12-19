@@ -9,6 +9,7 @@ struct SceneSnapshot: Equatable {
     let meshes: MeshBundle
     let overlay: OverlayBuffers?
     let settings: OverlaySettings
+    let showLesion: Bool
     let hemispheres: Hemispheres
     let surface: SurfaceMode
     let tmsMode: Bool
@@ -26,6 +27,7 @@ struct SceneSnapshot: Equatable {
         self.meshes = meshes
         overlay = state.overlay
         settings = state.overlaySettings
+        showLesion = state.showLesionOverlay
         let visible = state.hemisphere
         hemispheres = visible
         tmsMode = state.tmsMode
@@ -147,8 +149,9 @@ final class CorticalSCNView: SCNView {
         if changedOverlay, let overlay = new.overlay {
             for (side, source) in overlay.texcoords { corticalSurfaces[side]?.setTexcoords(source) }
         }
-        if changedOverlay || old?.settings != new.settings {
-            SurfaceGeometry.update(cortexMaterial, settings: new.settings, hasOverlay: new.overlay != nil)
+        if changedOverlay || old?.settings != new.settings || old?.showLesion != new.showLesion {
+            SurfaceGeometry.update(cortexMaterial, settings: new.settings, hasOverlay: new.overlay != nil,
+                                   showLesion: new.showLesion)
         }
         if changedStudy || old?.hemispheres != new.hemispheres || old?.surface != new.surface || old?.tmsMode != new.tmsMode {
             for (side, surface) in corticalSurfaces { surface.node.isHidden = !new.hemispheres.shows(side) }

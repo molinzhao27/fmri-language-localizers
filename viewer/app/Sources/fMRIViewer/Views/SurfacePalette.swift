@@ -4,6 +4,8 @@ import Foundation
 // The two 8-bit RGB tables are shared by Metal and the sidebar. Same sampling
 // and np.round(... * 255) as the published surface_report.py payload.
 enum SurfacePalette {
+    static let lesion: UInt32 = 0xff19ac
+
     // nilearn.plotting.cm.cold_hot(np.linspace(0, 1, 256))
     static let coldHot: [UInt32] = [
         0xffffff, 0xf7ffff, 0xefffff, 0xe7ffff, 0xdfffff, 0xd8ffff, 0xd0ffff, 0xc8ffff,

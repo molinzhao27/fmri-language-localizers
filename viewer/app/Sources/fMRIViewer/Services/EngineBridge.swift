@@ -35,7 +35,9 @@ enum EngineArgument: Encodable, Sendable {
         case .integer(let value): return [flag, String(value)]
         case .number(let value): return [flag, Self.formatDecimal(value)]
         case .vector(let values): return [flag] + values.map { Self.formatDecimal($0) }
-        case .flag(let enabled): return enabled ? [flag] : []
+        case .flag(let enabled):
+            if key == "show_lesion" && !enabled { return ["--no-show-lesion"] }
+            return enabled ? [flag] : []
         case .marks(let marks): return [flag, String(decoding: try JSONEncoder().encode(marks), as: UTF8.self)]
         }
     }
@@ -339,8 +341,10 @@ struct EngineBridge: Sendable {
         return try await worker.run(LandmarkCheck.self, "check_landmarks", args)
     }
 
-    func slices(_ study: StudyContext, key: String, ras: [Double], threshold: Double, out: URL) async throws -> SlicesResponse {
+    func slices(_ study: StudyContext, key: String, ras: [Double], threshold: Double,
+                showLesion: Bool = true, out: URL) async throws -> SlicesResponse {
         var args = study.arguments
+        args["show_lesion"] = .flag(showLesion)
         if !key.isEmpty { args["map"] = .text(key) }
         args["ras"] = .vector(ras)
         args["threshold"] = .number(threshold)

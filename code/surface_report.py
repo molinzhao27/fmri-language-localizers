@@ -24,6 +24,10 @@ Outputs in derivatives/surface/sub-<label>/:
       compare (every pair of a task's conditions, from firstlevel.pairs), smoothed/unsmoothed,
       threshold, click a point for its z-values and T1w coordinates
 
+With a stroke lesion projection (lesion_seg.py project), lesioned cortex is drawn with purple
+cross-hatching on every panel (distinct from the gray no-data / weak-signal hatching) and the viewer
+gains a "Lesion" checkbox and a "Lesion: yes/no" readout. Without one the outputs are unchanged.
+
 Usage: surface_report.py [SUBJECT ...]
 """
 
@@ -46,6 +50,7 @@ import nibabel as nib
 import numpy as np
 
 import firstlevel as fl
+import lesion_seg
 import resting_state
 import surface_figures as sf
 import surface_glm
@@ -67,6 +72,9 @@ HATCH_MM = 4.0  # period of the stripes that mark no-data / weak-signal cortex
 NO_DATA = -32768  # int16 code for no-data vertices in the viewer
 PX_PER_MM = 3.4  # panel resolution; rendered at twice this and averaged down for smooth edges
 BACKGROUND = 1.0
+LESION_RGB = np.array([0.55, 0.15, 0.75])  # purple, unlike the gray weak-signal hatching
+LESION_NOTE = ("purple cross-hatching = segmented stroke lesion ({}); gray hatching = no data or weak BOLD "
+               "signal (< 40% of the median), usually dropout")
 
 # (title, hemispheres shown, direction from the brain to the camera, screen up), in T1w RAS axes
 VIEWS = [
@@ -113,6 +121,21 @@ def stripes(verts):
     return (np.floor(verts.sum(1) / np.sqrt(3) / (HATCH_MM / 2)) % 2).astype(bool)
 
 
+def lesion_stripes(verts):
+    """Bands in the other diagonal direction, so lesion hatching cannot be mistaken for dropout."""
+    return (np.floor((verts[:, 0] - verts[:, 1] + verts[:, 2]) / np.sqrt(3) / (HATCH_MM / 2)) % 2).astype(bool)
+
+
+def lesion_overlay(rgb, hemi):
+    """Tint lesioned cortex purple and stripe it; no-op without a lesion projection."""
+    lesion = hemi.get("lesion")
+    if lesion is None:
+        return rgb
+    rgb[lesion] = 0.5 * rgb[lesion] + 0.5 * LESION_RGB
+    rgb[lesion & lesion_stripes(hemi["verts"])] = LESION_RGB
+    return rgb
+
+
 def cortex_mask(sub, hemi, n):
     """True for cortical vertices, False for the non-cortical medial wall."""
     path = sf.anat(sub, f"hemi-{hemi}_desc-cortex_mask.label.gii")
@@ -156,7 +179,7 @@ def map_colors(hemi, z, no_data, table, rest=False):
     weak = hemi["rest_weak" if rest else "weak"]
     mark = no_data if weak is None else no_data | weak
     rgb[mark & stripes(hemi["verts"])] = .38
-    return rgb
+    return lesion_overlay(rgb, hemi)
 
 
 class View:
@@ -248,8 +271,8 @@ def rasterize(px, py, depth, faces, width, height, max_fragments=6_000_000):
     return pix[first], np.concatenate(face_all)[first], np.concatenate(w_all)[first].astype(np.float32)
 
 
-def panel_figure(images, titles, title, path, colorbar=None):
-    """colorbar: None for the z-map scale, or (colors (n, 3), vmin, vmax, ticks, label)."""
+def panel_figure(images, titles, title, path, colorbar=None, note=None):
+    """colorbar: None for the z-map scale, or (colors (n, 3), vmin, vmax, ticks, label). note: legend line."""
     h = max(i.shape[0] for i in images)
     w = max(i.shape[1] for i in images)
     padded = []
@@ -272,6 +295,8 @@ def panel_figure(images, titles, title, path, colorbar=None):
         ax.text(0.02, 0.97, label, transform=ax.transAxes, va="top", fontsize=11, color="#444444")
     fig.text(0.5, 1 - 30 / total, title, ha="center", va="center", fontsize=15, weight="bold")
     cax = fig.add_axes([0.3, 60 / total, 0.4, 18 / total])
+    if note:
+        fig.text(0.5, 10 / total, note, ha="center", va="bottom", fontsize=9, color="#5a1a7a")
     if colorbar is not None:
         cols, vmin, vmax, ticks, label = colorbar
         sm = plt.cm.ScalarMappable(cmap=matplotlib.colors.ListedColormap(cols), norm=plt.Normalize(vmin, vmax))
@@ -442,6 +467,8 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, re
         flags = weak_bits | ((~d["cortex"]).astype(np.uint8) << 1)  # bit 0 = weak BOLD, bit 1 = medial wall
         if d.get("rest_weak") is not None:
             flags |= d["rest_weak"].astype(np.uint8) << 2
+        if d.get("lesion") is not None:
+            flags |= d["lesion"].astype(np.uint8) << 3  # bit 3 = segmented lesion
         meta["hemis"][h] = {
             "verts": chunk(parts, f"{h}.verts", d["verts"].astype(np.float32)),
             "faces": chunk(parts, f"{h}.faces", d["faces"].astype(np.uint32)),
@@ -488,8 +515,16 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, re
                           "hemis": {h: chunk(parts, f"myelin.{h}", np.where(
                               np.isfinite(v), np.clip(1 + np.round(np.nan_to_num(v) * 1000), 1, 65535), 0
                           ).astype(np.uint16)) for h, v in my.items()}}
+    lesion = {k: "" for k in LESION_JS}
+    if any(d.get("lesion") is not None for d in hemis.values()):
+        meta["lesion"] = {"source": hemis["L"]["lesion_source"]}
+        label = "Reviewed" if hemis["L"]["lesion_source"] == "reviewed" else "Automated nnU-Net (unreviewed)"
+        lesion = {k: v.replace("__SOURCE__", label) for k, v in LESION_JS.items()}
     payload = base64.b64encode(gzip.compress(b"".join(parts), compresslevel=6)).decode()
-    page = (TEMPLATE.replace("__SUBJECT__", html.escape(sub))
+    page = TEMPLATE
+    for key, text in lesion.items():
+        page = page.replace(key, text)
+    page = (page.replace("__SUBJECT__", html.escape(sub))
             .replace("__META__", json.dumps(meta, separators=(",", ":")))
             .replace("__DATA__", payload)
             .replace("__THREE__", (VENDOR / "three.min.js").read_text())
@@ -518,6 +553,13 @@ def subject(sub):
         signal = fl.ROOT/"derivatives"/"rest"/f"sub-{sub}"/f"sub-{sub}_hemi-{h}_desc-restSignal.shape.gii"
         d["rest_weak"] = ((nib.load(signal).darrays[0].data < WEAK_SIGNAL) & d["cortex"]
                           if signal.exists() else None)
+    lesion = lesion_seg.surface_lesion(fl.ROOT / "derivatives", sub, {h: len(d["verts"]) for h, d in hemis.items()})
+    note = None
+    if lesion is not None:
+        source = lesion_seg.active_lesion_mask(fl.ROOT / "derivatives", sub).source
+        note = LESION_NOTE.format("reviewed mask" if source == "reviewed" else "nnU-Net, unreviewed")
+        for h, d in hemis.items():
+            d["lesion"], d["lesion_source"] = lesion[h] & d["cortex"], source
     tasks = viewer_tasks(sub)
     for h,d in hemis.items():
         d["counts"] = {}
@@ -587,7 +629,7 @@ def subject(sub):
                                  for h in view.shown])
                 images.append(view.draw(rgb))
             panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  {title}  ({label})",
-                         out / f"sub-{sub}_task-{task}_contrast-{contrast}{suffix}_surface.png")
+                         out / f"sub-{sub}_task-{task}_contrast-{contrast}{suffix}_surface.png", note=note)
     rest = rest_maps_for(sub, hemis)
     if rest:
         rcols = lut().copy()
@@ -602,7 +644,8 @@ def subject(sub):
             panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  Resting-state FC: {title}",
                          out / f"sub-{sub}_seed-{key}_surface.png",
                          colorbar=(rcols, -REST_VMAX, REST_VMAX, [-REST_VMAX, -REST_THR, REST_THR, REST_VMAX],
-                                   f"resting-state FC r (shown where |r| > {REST_THR}); hatched = no data or weak BOLD signal"))
+                                   f"resting-state FC r (shown where |r| > {REST_THR}); hatched = no data or weak BOLD signal"),
+                         note=note)
         print(f"sub-{sub}: {len(rest)} resting-state FC panels drawn", flush=True)
     my = myelin(sub)
     my_range = None
@@ -618,12 +661,13 @@ def subject(sub):
                 c = np.repeat(hemis[h]["gray"][:, None], 3, 1)
                 ok = np.isfinite(my[h])
                 c[ok] = mtable[np.clip(np.round((my[h][ok] - lo) / (hi - lo) * 255), 0, 255).astype(int)]
-                rgb.append(c)
+                rgb.append(lesion_overlay(c, hemis[h]))
             images.append(view.draw(np.vstack(rgb)))
         panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  myelin (T1w/T2w)",
                      out / f"sub-{sub}_desc-myelin_surface.png",
                      colorbar=(mtable, lo, hi, [lo, 1.0, hi],
-                               "T1w/T2w relative to the median over cortex (higher = more myelin); gray = medial wall"))
+                               "T1w/T2w relative to the median over cortex (higher = more myelin); gray = medial wall"),
+                     note=note)
         for h, v in my.items():
             nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(v.astype(np.float32))]),
                      out / f"sub-{sub}_hemi-{h}_desc-myelin.shape.gii")
@@ -710,7 +754,7 @@ select{font-size:14px;padding:4px}
 <label class="block">Hemispheres</label>
 <div class="row"><label><input type="checkbox" id="showL" checked> left</label><label><input type="checkbox" id="showR" checked> right</label></div>
 <div class="row" style="margin-top:8px"><label><input type="checkbox" id="hatch" checked> hatch no data / weak signal</label></div>
-<label class="block">Views</label>
+__LESION_CONTROL__<label class="block">Views</label>
 <div class="views">
 <button data-view="Llat">Left lateral</button><button data-view="Rlat">Right lateral</button>
 <button data-view="Lmed">Left medial</button><button data-view="Rmed">Right medial</button>
@@ -931,7 +975,7 @@ function start(buffer) {
     for (let x = 0; x < 256; x++) img.data.set([...mlut[x], 255], 4 * x);
     ctx.putImageData(img, 0, 0);
     $("cbarMid").textContent = "1 = median";
-    if (picked) showPick();
+    __LESION_PAINT__if (picked) showPick();
     draw();
   }
 
@@ -971,12 +1015,12 @@ function start(buffer) {
       }
       d.attr.needsUpdate = true;
     }
-    drawColorbar(thr, vmax);
+    __LESION_PAINT__drawColorbar(thr, vmax);
     if (picked) showPick();
     draw();
   }
 
-  function drawColorbar(thr, vmax) {
+  __LESION_FUNCTION__function drawColorbar(thr, vmax) {
     const ctx = $("cbar").getContext("2d");
     const img = ctx.createImageData(256, 1);
     for (let x = 0; x < 256; x++) {
@@ -1036,7 +1080,7 @@ function start(buffer) {
       }
       if (isWeak) lines.push("<b>weak BOLD signal</b> here (below 40% of the median): a missing response may be signal loss");
     }
-    $("readout").innerHTML = lines.join("<br>");
+    __LESION_PICK__$("readout").innerHTML = lines.join("<br>");
   }
 
   // Both meshes use the same native T1w millimetres. Keep the exact triangle
@@ -1233,7 +1277,7 @@ function start(buffer) {
   $("showL").addEventListener("change", visibility);
   $("showR").addEventListener("change", visibility);
   $("hatch").addEventListener("change", recolor);
-  for (const b of document.querySelectorAll("[data-view]")) b.addEventListener("click", () => setView(b.dataset.view));
+  __LESION_EVENTS__for (const b of document.querySelectorAll("[data-view]")) b.addEventListener("click", () => setView(b.dataset.view));
   window.addEventListener("resize", resize);
   resize();
   fillTask();
@@ -1243,6 +1287,34 @@ function start(buffer) {
 </script>
 </body></html>
 """
+
+
+# Viewer additions for a lesion projection, substituted into TEMPLATE only when one exists.
+LESION_JS = {
+    "__LESION_CONTROL__": (
+        '<div class="row" style="margin-top:8px"><label><input type="checkbox" id="lesion" checked> '
+        'Lesion (purple, cross-hatched)</label></div>\n'
+        '<p class="note">Lesion: __SOURCE__ stroke lesion mask projected across the white-pial ribbon. Its '
+        'purple cross-hatching differs from the gray hatching of no data or weak BOLD signal.</p>\n'),
+    "__LESION_PAINT__": "paintLesion();\n    ",
+    "__LESION_PICK__": 'lines.push(`Lesion: <b>${(hemis[h].weak[i] & 8) ? "yes" : "no"}</b>`);\n    ',
+    "__LESION_EVENTS__": '$("lesion").addEventListener("change", recolor);\n  ',
+    "__LESION_FUNCTION__": """function paintLesion() {  // bit 3 of the flags: purple tint with stripes in the other diagonal
+    if (!$("lesion").checked) return;
+    const purple = [0.55, 0.15, 0.75];
+    for (const d of Object.values(hemis)) {
+      const c = d.colors, v = d.verts;
+      for (let i = 0; i < d.gray.length; i++) {
+        if (!(d.weak[i] & 8)) continue;
+        const s = Math.floor((v[3*i] - v[3*i+1] + v[3*i+2]) / Math.sqrt(3) / (META.hatchMm / 2)) % 2 !== 0;
+        for (let k = 0; k < 3; k++) c[3*i+k] = s ? purple[k] : 0.5 * c[3*i+k] + 0.5 * purple[k];
+      }
+      d.attr.needsUpdate = true;
+    }
+  }
+
+  """,
+}
 
 
 def main():

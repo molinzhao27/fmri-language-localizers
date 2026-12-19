@@ -189,7 +189,8 @@ extension AppState {
         guard tmsMode, viewMode != .surface3D, let study, let space, let crosshair,
               let voxel = space.voxel(for: crosshair), let ras = space.ras(for: voxel),
               !running.contains(.overlay) else { return }
-        let key = SliceKey(map: planningKey ?? "", threshold: threshold, voxel: voxel)
+        let key = SliceKey(map: planningKey ?? "", threshold: threshold, voxel: voxel,
+                           showLesion: showLesionOverlay)
         if sliceFrame?.key == key {
             cancel(.slices)
             requestedSlice = nil
@@ -202,7 +203,8 @@ extension AppState {
             let dir = study.cache.appendingPathComponent("slices-\(UUID().uuidString)", isDirectory: true)
             try Self.makePrivateDirectory(dir)
             defer { try? FileManager.default.removeItem(at: dir) }
-            let info = try await bridge.slices(study, key: key.map, ras: ras, threshold: key.threshold, out: dir)
+            let info = try await bridge.slices(study, key: key.map, ras: ras, threshold: key.threshold,
+                                               showLesion: key.showLesion, out: dir)
             guard info.shape == space.shape, space.voxel(for: info.ras) == voxel else {
                 throw PlanningError("The slice does not match the selected anatomy.")
             }

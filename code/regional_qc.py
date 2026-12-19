@@ -2,6 +2,7 @@
 
 This one-dimensional grey-white contrast probe cannot estimate true localization error.
 Never apply the maximizing shift to the maps. Masks come only from anatomical labels.
+With a stroke lesion projection (lesion_seg.py), lesion_pct is the percentage of parcel vertices in the lesion.
 """
 
 from collections import Counter, defaultdict
@@ -16,6 +17,7 @@ from scipy.ndimage import map_coordinates
 
 from block_check import regions
 import firstlevel as fl
+import lesion_seg
 import resting_state as rest
 import surface_glm as sg
 from validate import OUT, session_of
@@ -73,6 +75,9 @@ def spatial(sub, runs, h):
     masks, area = regions(sub, h)
     cortex = nib.load(fl.anat_file(sub, f"hemi-{h}_desc-cortex_mask.label.gii")).darrays[0].data > 0
     masks["cortex"] = cortex
+    lesion = lesion_seg.active_surface_lesion_mask(fl.ROOT / "derivatives", sub, h)
+    if lesion is not None and len(lesion) != len(cortex):
+        raise ValueError(f"Lesion projection does not match the hemi-{h} surface")
     white, pial = [
         nib.load(fl.anat_file(sub, f"hemi-{h}_{s}.surf.gii")).darrays[0].data.astype(float)
         for s in ("white", "pial")
@@ -140,6 +145,7 @@ def spatial(sub, runs, h):
                     weak_task_pct=pct(signal < 0.4),
                     weak_rest_pct=pct(rs < 0.4) if rs is not None else np.nan,
                     missing_rest_pct=pct(rs <= 0.1) if rs is not None else np.nan,
+                    **({} if lesion is None else {"lesion_pct": lesion_seg.lesion_overlap_pct(m, lesion)}),
                 )
 
 

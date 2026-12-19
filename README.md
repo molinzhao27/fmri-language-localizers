@@ -8,7 +8,7 @@ Task and contrast definitions live in `TASKS` (`code/firstlevel.py`) and resting
 
 - `code/`: BIDS-to-report fMRI pipeline (MRIQC, fMRIPrep, task GLMs, block GLS temporal uncertainty, resting-state connectivity, validation checks, static figures, and offline HTML/3D reports).
 - `viewer/`: Native macOS 3D/slice viewer (`fMRIViewer`, Swift 6 / macOS 14+) and Python backend for Brainsight export (`viewer/engine/`, `viewer/app/`). See [viewer/README.md](viewer/README.md).
-- `docs/`: Pipeline methods overview ([docs/methods_note.md](docs/methods_note.md)), temporal uncertainty model ([docs/temporal_model.md](docs/temporal_model.md)), resting-state acquisition checklist and seed definitions ([docs/hcp_rest.md](docs/hcp_rest.md)), and the HTML report reading guide ([docs/report_guide.html](docs/report_guide.html)).
+- `docs/`: Pipeline methods overview ([docs/methods_note.md](docs/methods_note.md)), optional stroke lesion segmentation ([docs/lesion_segmentation.md](docs/lesion_segmentation.md)), temporal uncertainty model ([docs/temporal_model.md](docs/temporal_model.md)), resting-state acquisition checklist and seed definitions ([docs/hcp_rest.md](docs/hcp_rest.md)), and the HTML report reading guide ([docs/report_guide.html](docs/report_guide.html)).
 - `viewer/docs/`: Brainsight workflow and safety notes ([viewer/docs/brainsight.md](viewer/docs/brainsight.md)) and engine IPC/CLI contract ([viewer/docs/engine_contract.md](viewer/docs/engine_contract.md)).
 
 **Scope and data:** The pipeline starts from BIDS `rawdata/`. DICOM-to-BIDS conversion and task presentation scripts live outside this repository. No participant imaging data, behavioral logs, or pilot results are stored in this repository.
@@ -81,6 +81,8 @@ tail -f "$PROJECT/logs/sub-SUB01_pipeline.log"
 
 When finished, the log ends with `DONE` (or `INCOMPLETE_QC` if MRIQC was skipped/unavailable).
 
+**Stroke patients (optional):** `code/process_subject.sh --lesion P001` adds step 1.5. It runs the nnU-Net v2.3.1 chronic T1w lesion segmentation of Truzman, Lambon Ralph & Halai (2026) between MRIQC and fMRIPrep. fMRIPrep then uses the mask for template registration. GSR leaves out lesioned cortex, rest seeds and regional QC get lesion overlap columns, and the surface panels, 3D viewer and report show the lesion. `--reuse-lesion` reuses an existing or human-reviewed mask (`desc-reviewed_mask.nii.gz`, which always takes precedence). This needs the separately built `nnunet-lesion.sif` (`code/pull_containers.sh --lesion`) and the authors' downloaded weights. See [docs/lesion_segmentation.md](docs/lesion_segmentation.md). Subjects without a lesion mask are unaffected.
+
 ### 4. Inspect and share the outputs
 
 - **Per-subject HTML report:** open `$PROJECT/derivatives/reports/sub-SUB01.html` in a browser (includes MRIQC metrics, sanity checks, activation/overlap tables, surface panels, myelin map, resting-state maps, and a link to `guide.html`).
@@ -122,6 +124,7 @@ Individual steps can also be run on their own (e.g. `code/run_mriqc.sh SUB01`, `
 | Step | Script | What it does |
 |---|---|---|
 | 1 | `run_mriqc.sh` | Runs MRIQC 24.0.2 on anatomy and functional scans, with each long resting run processed separately. Metric submission and telemetry are disabled. |
+| 1.5 (opt-in) | `run_lesion_seg.sh` → `lesion_seg.py` | With `--lesion`, segments a chronic stroke lesion from the T1w (nnU-Net v2.3.1 `Dataset013_ATLASv2`, ensemble of `3d_fullres` and `3d_fullres_resenc`, postprocessed and restricted to a SynthStrip brain mask). Writes metrics, a QC figure and, after fMRIPrep, fsnative projections to `derivatives/lesion/`. |
 | 2 | `run_fmriprep.sh`, `preprocess.py` | Creates per-visit and per-fieldmap-group BIDS views and runs fMRIPrep 25.2.8 (FreeSurfer surfaces included). Task outputs include native T1w and MNI152NLin2009cAsym (2 mm) volumes plus `fsnative` surfaces; rest uses `fsnative`. Linked reverse-encoding pairs use PEPOLAR; unlinked scans fall back to SyN. |
 | 3 | `shift_events.py` | Writes analysis-ready events with onsets relative to the first saved volume (removing `OnsetShiftAdded_s` recorded in `events.json` and dropping events past the end of the scan). |
 | 4 | `firstlevel.py`, `surface_glm.py`, `resting_state.py` | Fits native T1w volume GLMs (5 mm smoothed and unsmoothed) and a 5 mm native-surface GLM using an SPM HRF plus temporal derivative, 128 s cosine high-pass (256 s for mirrored ProdLoc), AR(1), 12 motion terms, 5 combined-mask aCompCor components, startup and FD > 0.9 mm spike indicators, recorded key presses where available, and nuisance terms for production instructions and syllable cues. Computes native-surface seed-based resting connectivity. |
@@ -157,6 +160,8 @@ docker exec -e PROJECT=/workspace/fMRI \
 ```bash
 source code/config.sh
 image_python -m unittest discover -s code/tests -v
+# Lesion tests also run on the Mac in viewer/.venv (analysis-module cases are skipped there):
+PYTHONPATH=code viewer/.venv/bin/python -m unittest discover -s code/tests -p test_lesion_seg.py -v
 ```
 
 ## Safeguards and modeling notes

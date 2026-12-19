@@ -50,10 +50,10 @@ func checkRendering(_ mesh: BinaryMesh, overlay: Data, root: URL) throws {
     renderer.scene = scene
     renderer.pointOfView = camera
     var settings = OverlaySettings()
-    func verify(_ expected: UInt32, _ message: String) throws {
+    func verify(_ expected: UInt32, _ message: String, showLesion: Bool = false) throws {
         SCNTransaction.begin()
         SCNTransaction.disableActions = true
-        SurfaceGeometry.update(material, settings: settings, hasOverlay: true)
+        SurfaceGeometry.update(material, settings: settings, hasOverlay: true, showLesion: showLesion)
         SCNTransaction.commit()
         SCNTransaction.flush()
         let image = renderer.snapshot(atTime: 0, with: CGSize(width: 96, height: 96), antialiasingMode: .none)
@@ -92,7 +92,7 @@ func checkRendering(_ mesh: BinaryMesh, overlay: Data, root: URL) throws {
     let mask = root.appendingPathComponent("mask.bin")
     try Data([1, 1, 1]).write(to: mask)
     let flags = root.appendingPathComponent("flags.bin")
-    let desc = MeshDescriptor(path: path.path, nVerts: 3, nFaces: 1, flagsPath: flags.path)
+    let desc = MeshDescriptor(path: path.path, nVerts: 3, nFaces: 1, flagsPath: flags.path, lesionPath: mask.path)
     camera.simdPosition.z = 8.6
     for bit: UInt8 in [0, 1, 2, 4, 7] {
         try Data(repeating: bit, count: 3).write(to: flags)
@@ -101,6 +101,7 @@ func checkRendering(_ mesh: BinaryMesh, overlay: Data, root: URL) throws {
         stripe.setTexcoords(overlay)
         scene.rootNode.addChildNode(stripe.node)
         let original = stripe.node.geometry!
+        try verify(SurfacePalette.lesion, "Lesion overrides shading and activation", showLesion: true)
         let medial = bit & 2 != 0
         settings = OverlaySettings()
         try verify(medial ? 0x808080 : (bit & 1 != 0 ? 0x616161 : 0xff5900), "Task mask \(bit)")

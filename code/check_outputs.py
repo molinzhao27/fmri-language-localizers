@@ -13,6 +13,7 @@ import nilearn
 import numpy as np
 import pandas as pd
 import firstlevel as fl
+import lesion_seg
 import preprocess as prep
 import resting_state as rs
 import surface_glm as sg
@@ -393,10 +394,13 @@ def verify(sub, fast, skip_qc=False):
     report = require(D / "reports" / f"{prefix}.html")
     if 'id="temporal"' not in report.read_text():
         raise ValueError("Missing temporal diagnostic section")
+    # Stroke lesion derivatives, only for subjects that have them.
+    lesion = lesion_seg.verify_lesion_outputs(D, sub, fast, report)
     for p in links(report):
         require(p)
     print(
         f"Verified {len(rawtasks)} task runs, {len(raw) - len(rawtasks)} rest acquisitions and {len(summary)} summary rows"
+        + (f", {lesion['source']} lesion mask" if lesion else "")
     )
 
 

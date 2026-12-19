@@ -1079,3 +1079,38 @@ def display_files(study, key):
     if len(native) == 2:
         files.extend(study.surface_maps.get(key, ()))
     return files
+
+
+def lesion_vertices(study, h, mesh):
+    """Use fsnative GIFTI only when provenance metadata matches and agrees with scanner-RAS volume projection."""
+    lesion = study.lesion
+    projected = _project_lesion(study, mesh)
+    path = lesion.paths.get(h)
+    if path and mesh.native:
+        image = nib.load(path)
+        # Require explicit, matching provenance metadata so untagged or stale GIFTIs never override a new mask.
+        if (image.meta.get("LesionMaskSHA256") != lesion.info["mask_sha256"]
+                or image.meta.get("LesionSource") != lesion.info["source"]):
+            return projected
+        require(len(image.darrays) == 1, f"{path.name}: expected one lesion array")
+        values = image.darrays[0].data
+        require(values.shape in ((len(mesh.verts),), (len(mesh.verts), 1))
+                and np.all((values == 0) | (values == 1)), f"{path.name}: invalid binary vertex mask")
+        gifti = values.ravel().astype(np.uint8)
+        g_sum, p_sum = int(gifti.sum()), int(projected.sum())
+        if g_sum or p_sum:
+            dice = (2.0 * int((gifti & projected).sum())) / (g_sum + p_sum)
+            if dice < 0.5:
+                return projected
+        return gifti
+    return projected
+
+
+def _project_lesion(study, mesh):
+    result = np.zeros(len(mesh.verts), np.uint8)
+    inner = mesh.white if mesh.white is not None else mesh.mid
+    for fraction in (0., .25, .5, .75, 1.):
+        points = inner + fraction * (mesh.verts - inner)
+        voxels = apply_affine(study.inv_affine, points)
+        result |= ndi.map_coordinates(study.lesion.mask, voxels.T, order=0, mode="grid-constant")
+    return result

@@ -90,6 +90,14 @@ def task_menu(versions):
     return result
 
 
+def lesion_metadata(study):
+    lesion = study.lesion
+    if not lesion:
+        return dict(has_lesion=False, lesion=None)
+    return dict(has_lesion=True, lesion=dict(lesion.info, mask_path=str(lesion.paths["mask"]),
+                probseg_path=str(lesion.paths["probseg"]) if "probseg" in lesion.paths else None))
+
+
 # Assemble viewer display defaults, task menu, rest seed list, and myelin range.
 def metadata(study, myelin_range):
     seeds = [dict(key=k, name=SEEDS.get(k, k.replace("_", " ")), map_key="rest/" + k)

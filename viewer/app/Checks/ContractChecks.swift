@@ -37,6 +37,21 @@ func checkContracts(_ root: URL, mesh: BinaryMesh, descriptor: MeshDescriptor) t
     try task.validate(key: "production/test", size: 1, threshold: 3.1)
     try expect(task.curved == nil && task.trajectory == nil && task.scalpRAS == nil && task.gridPoints[0].axes == nil,
                "Legacy picks may omit all trajectory fields")
+    try expect(task.inLesion == nil && task.gridPoints[0].distanceToLesionMm == nil, "Legacy lesion fields")
+    let load = try JSONDecoder().decode(LoadResponse.self, from: Data("""
+    {"subject":"D","t1_sha256":"hash","t1_shape":[3,3,3],"affine":[],"center_ras":[0,0,0],
+     "meshes":{"L":{"path":"test","n_verts":3,"n_faces":1,"lesion_path":"mask.bin"}},
+     "tasks":[],"has_v21_template":false,"has_lesion":true,"lesion":{"source":"reviewed","volume_cm3":9.5,
+     "small_lesion_lt20cm3":true,"very_small_lesion_lt10cm3":true,"caution_flags":["review"]}}
+    """.utf8))
+    try expect(load.hasLesion == true && load.lesion?.source == "reviewed" && load.lesion?.volumeCm3 == 9.5 &&
+               load.lesion?.verySmallLesion == true && load.meshes["L"]?.lesionPath == "mask.bin", "Lesion metadata")
+    try expect(try EngineArgument.flag(false).cli(key: "show_lesion") == ["--no-show-lesion"], "Hide lesion in CLI")
+    var invalidMask = descriptor
+    invalidMask.lesionPath = short.path
+    try expectFailure({ try BinaryMesh.load(invalidMask, center: .zero) }, "truncated lesion mask")
+    try Data([1,0,2]).write(to: short)
+    try expectFailure({ try BinaryMesh.load(invalidMask, center: .zero) }, "nonbinary lesion mask")
     try checkTrajectoryContracts(legacy: task)
     try expect(task.runZ?["a"] == .some(nil), "Nullable run value")
     try expectFailure({ try task.validate(key: "rest/legacy", size: 1, threshold: 0.3) }, "task value under a rest key")
@@ -100,8 +115,10 @@ private func checkTrajectoryContracts(legacy: PickResponse) throws {
                           "scalp_ras": (point + 18.5 * normal).array, "depth_mm": 18.5])
         }
     }
+    nodes[0]["distance_to_lesion_mm"] = 5.0
+    nodes[0]["in_lesion"] = false
     // Use noncanonical wire order to exercise adjacency by index.
-    let object: [String: Any] = ["ras": center.array, "ijk": [4,5,6], "region": "custom", "z": 3.9,
+    let object: [String: Any] = ["in_lesion": false, "distance_to_lesion_mm": 12, "ras": center.array, "ijk": [4,5,6], "region": "custom", "z": 3.9,
                                  "in_roi": true, "axes": basis, "axes_method": "scalp_normal",
                                  "curved": true, "trajectory": true, "trajectory_method": "scalp_normal",
                                  "scalp_ras": [-1,2,21.5], "depth_mm": 18.5, "grid_points": Array(nodes.reversed())]
@@ -128,6 +145,9 @@ private func checkTrajectoryContracts(legacy: PickResponse) throws {
                corner.axes?[2] != pick.axes[2], "Center and per-node trajectory schema")
     var target = TargetPlan(name: "Test", key: key, threshold: 3.1, pick: pick, allowBelowThreshold: false,
                             grid: grid, validatedGrid: grid, surfaceAnchor: [-1, 2, 4])
+    try expect(pick.inLesion == false && pick.distanceToLesionMm == 12 &&
+               pick.gridPoints.last?.distanceToLesionMm == 5 && target.lesionWarning == "Grid within 5 mm of lesion",
+               "Perilesional grid badge at inclusive boundary")
     let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(target.payload)) as? [String: Any]
     try expect(payload?["curved"] as? Bool == true && payload?["trajectory"] as? Bool == true &&
                payload?["ras"] as? [Double] == center.array, "Curved trajectory export uses the validated target")

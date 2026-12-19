@@ -254,7 +254,8 @@ def watched_paths(study):
     anat = deriv / "fmriprep" / sub
     task = deriv / "firstlevel" / sub
     rest = deriv / "rest" / sub
-    paths = {anat, anat / "anat", *study.inputs}
+    lesion = deriv / "lesion" / sub
+    paths = {anat, anat / "anat", *study.inputs, lesion / "anat", lesion / "surf"}
     for d in anat.glob("ses-*"):
         paths.update((d, d / "anat"))
     if study.anatomy_only:
@@ -307,3 +308,23 @@ def inspection_stamp(study, stamp, key):
             if path in active or not path.name.endswith(("_stat-z.nii.gz", "_stat-z.shape.gii",
                                                          "_stat-z_hemi-L.shape.gii", "_stat-z_hemi-R.shape.gii",
                                                          "_stat-r.shape.gii", "runs.npz"))}
+
+
+def find_lesion(deriv, subject):
+    """Return the active mask and its companions, never mixing the two metrics files."""
+    sub = f"sub-{subject}"
+    root = deriv / "lesion" / sub
+    prefix = f"{sub}_space-T1w_desc-"
+    for source in ("reviewed", "nnunet"):
+        mask = root / "anat" / f"{prefix}{source}_mask.nii.gz"
+        if mask.is_file():
+            optional = {
+                "metrics": root / "anat" / f"{prefix}{source}_metrics.json",
+                "probseg": root / "anat" / f"{prefix}nnunet_probseg.nii.gz",
+                **{h: root / "surf" / f"{sub}_hemi-{h}_space-fsnative_desc-lesion_mask.func.gii"
+                   for h in "LR"},
+            }
+            return {"mask": mask, **{k: p for k, p in optional.items() if p.is_file()}}
+        if mask.is_symlink() or mask.exists():
+            raise ValueError(f"Unreadable lesion mask: {mask.name}")
+    return {}

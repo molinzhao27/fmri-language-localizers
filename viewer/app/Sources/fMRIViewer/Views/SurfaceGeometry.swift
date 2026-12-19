@@ -49,7 +49,9 @@ final class SurfaceGeometry {
     }
 
     // Push display slider and mode changes to the Metal shader as uniforms.
-    static func update(_ material: SCNMaterial, settings: OverlaySettings, hasOverlay: Bool) {
+    static func update(_ material: SCNMaterial, settings: OverlaySettings, hasOverlay: Bool,
+                       showLesion: Bool = false) {
+        material.setValue(Float(showLesion ? 1 : 0), forKey: "uShowLesion")
         material.setValue(Float(settings.threshold), forKey: "uThreshold")
         material.setValue(Float(settings.vmin), forKey: "uVmin")
         material.setValue(Float(settings.vmax), forKey: "uVmax")
@@ -67,7 +69,7 @@ final class SurfaceGeometry {
         material.diffuse.contents = NSColor.white
         material.specular.contents = NSColor.black
         material.cullMode = .back
-        // texcoords[0] = (sulcal gray, flags: 1=weak task, 2=medial wall, 4=weak rest);
+        // texcoords[0] = (sulcal gray, flags: 1=weak task, 2=medial wall, 4=weak rest, 8=lesion);
         // texcoords[1] = (overlay value, missing flag).
         // Evaluate the mask and LUT at vertices, before interpolation, just
         // like the WebGL vertex colors. RAS positions are already in mm.
@@ -82,6 +84,7 @@ final class SurfaceGeometry {
             float uShowHatch;
             float uHalfPeriod;
             float uHasOverlay;
+            float uShowLesion;
             #pragma varyings
             float3 cortexColor;
             #pragma body
@@ -107,6 +110,10 @@ final class SurfaceGeometry {
                     uint rgb = myelin ? inferno[k] : coldHot[k];
                     color = float3(rgb >> 16u, (rgb >> 8u) & 255u, rgb & 255u) / 255.0;
                 }
+            }
+            if (uShowLesion > 0.5 && (flags & 8u) != 0u) {
+                constexpr uint lesion = \(SurfacePalette.lesion)u;
+                color = float3(lesion >> 16u, (lesion >> 8u) & 255u, lesion & 255u) / 255.0;
             }
             out.cortexColor = color;
             """,

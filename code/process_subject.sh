@@ -8,6 +8,9 @@
 #   code/process_subject.sh --fast SUB01     same, skipping FreeSurfer surfaces (~1 h instead of ~4 h)
 #   PROJECT=/mnt/bigd/patients code/process_subject.sh P001    use a different dataset folder
 #   code/process_subject.sh --foreground SUB01   stay in the foreground and write to the terminal, for a job queue
+#   code/process_subject.sh --lesion P001    stroke patients: segment the lesion (nnU-Net, step 1.5) and
+#                                            give it to fMRIPrep as a registration cost-function mask
+#   code/process_subject.sh --reuse-lesion P001  use the existing (or reviewed) lesion mask, no inference
 #
 # The subject must already be in $PROJECT/rawdata as BIDS (sub-<label>/ses-*/...).
 # Progress: $PROJECT/logs/sub-<label>_pipeline.log. Result: $PROJECT/derivatives/reports/sub-<label>.html
@@ -19,17 +22,20 @@ source "$here/config.sh"
 fast=()
 reuse=()
 reuse_qc=()
+lesion=()
 while [[ "${1:-}" == --* ]]; do
     case $1 in
         --fast) fast=(--fast) ;;
         --reuse-preproc) reuse=(--reuse-preproc) ;;
         --reuse-qc) reuse_qc=(--reuse-qc) ;;
+        --lesion) lesion=(--lesion) ;;
+        --reuse-lesion) lesion=(--reuse-lesion) ;;
         --foreground) _PIPELINE_CHILD=1 ;;
-        *) sed -n '2,14p' "$0" >&2; exit 1 ;;
+        *) sed -n '2,17p' "$0" >&2; exit 1 ;;
     esac
     shift
 done
-(($# == 1)) || { sed -n '2,14p' "$0" >&2; exit 1; }
+(($# == 1)) || { sed -n '2,17p' "$0" >&2; exit 1; }
 sub=${1#sub-}
 [[ $sub =~ ^[[:alnum:]]+$ ]] || exit 1
 [[ -d "$BIDS/sub-$sub" ]] || { echo "no $BIDS/sub-$sub" >&2; exit 1; }
@@ -42,7 +48,7 @@ if [[ "${_PIPELINE_CHILD:-}" != 1 ]]; then
     if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
         echo "sub-$sub is already being processed (PID $(cat "$pidfile")); see $log" >&2; exit 1
     fi
-    _PIPELINE_CHILD=1 nohup "$0" "${fast[@]}" "${reuse[@]}" "${reuse_qc[@]}" "$sub" >>"$log" 2>&1 </dev/null &
+    _PIPELINE_CHILD=1 nohup "$0" "${fast[@]}" "${reuse[@]}" "${reuse_qc[@]}" "${lesion[@]}" "$sub" >>"$log" 2>&1 </dev/null &
     echo $! >"$pidfile"
     echo "started sub-$sub in the background"
     echo "  progress: tail -f $log"
@@ -59,6 +65,35 @@ mkdir -p "$backup"
 managed=("events/sub-$sub" "firstlevel/sub-$sub" "validation/sub-$sub" "rest/sub-$sub"
          "surface/sub-$sub" "reports/sub-$sub.html")
 started=()
+# Lesion outputs: back up only generated files. A human-edited desc-reviewed_mask.nii.gz is never moved.
+lesion_dir="lesion/sub-$sub"
+lesion_backed=0
+lesion_generated() {
+    [[ -d "$DERIV/$lesion_dir" ]] || return 0
+    (cd "$DERIV" && find "$lesion_dir" -type f ! -name '*_desc-reviewed_mask.nii.gz')
+}
+backup_lesion() {
+    local f
+    ((lesion_backed)) && return 0
+    while IFS= read -r f; do
+        mkdir -p "$backup/$(dirname "$f")"
+        cp -p "$DERIV/$f" "$backup/$f"
+    done < <(lesion_generated)
+    lesion_backed=1
+}
+restore_lesion() {
+    local f
+    while IFS= read -r f; do
+        mkdir -p "$backup/failed/$(dirname "$f")"
+        mv "$DERIV/$f" "$backup/failed/$f"
+    done < <(lesion_generated)
+    if [[ -d "$backup/$lesion_dir" ]]; then
+        (cd "$backup" && find "$lesion_dir" -type f) | while IFS= read -r f; do
+            mkdir -p "$DERIV/$(dirname "$f")"
+            cp -p "$backup/$f" "$DERIV/$f"
+        done
+    fi
+}
 # On failure, restore backed-up subject outputs and rebuild cohort tables
 finish() {
     local rc=$? item
@@ -66,6 +101,7 @@ finish() {
     if ((rc)); then
         echo FAILED > "$LOGS/sub-${sub}_status"
         step "FAILED (exit $rc). Restoring previous subject outputs."
+        if ((lesion_backed)); then restore_lesion; fi
         for item in "${started[@]}"; do
             if [[ -e "$DERIV/$item" ]]; then
                 mkdir -p "$backup/failed/$(dirname "$item")"
@@ -99,9 +135,30 @@ else
     status=INCOMPLETE_QC
 fi
 
+# Step 1.5: opt-in stroke lesion segmentation, before fMRIPrep so the mask reaches its registration.
+if ((${#lesion[@]})); then
+    step "1.5/7 lesion segmentation (nnU-Net, Truzman et al. 2026)"
+    backup_lesion
+    if [[ ${lesion[0]} == --lesion ]]; then
+        "$here/run_lesion_seg.sh" "$sub"
+    else
+        python3 "$here/lesion_seg.py" active "$sub" >/dev/null || { echo "no lesion mask for sub-$sub" >&2; exit 1; }
+        image_python "$here/lesion_seg.py" metrics "$sub"
+    fi
+    python3 "$here/preprocess.py" plan "$sub" > "$LOGS/sub-${sub}_plan.json"
+elif python3 "$here/lesion_seg.py" active "$sub" >/dev/null; then
+    echo "Using the existing lesion mask: $(python3 "$here/lesion_seg.py" active "$sub")"
+    backup_lesion
+    image_python "$here/lesion_seg.py" metrics "$sub"
+fi
+
 step "2/7 preprocessing and run inventory"
 if ((!${#reuse[@]})); then "$here/run_fmriprep.sh" "${fast[@]}" "$sub"; fi
 python3 "$here/preprocess.py" verify "$sub" "${fast[@]}"
+if ((!${#fast[@]})) && python3 "$here/lesion_seg.py" active "$sub" >/dev/null; then
+    backup_lesion
+    image_python "$here/lesion_seg.py" project "$sub"
+fi
 for item in "${managed[@]}"; do
     if [[ -e "$DERIV/$item" ]]; then
         mkdir -p "$backup/$(dirname "$item")"

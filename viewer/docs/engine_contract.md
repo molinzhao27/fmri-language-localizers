@@ -51,7 +51,7 @@ common=(--root "$study_dir" --subject DEMO --anat-session ses-01)
 | `landmarks` | `S [--cache DIR]` |
 | `head` | `S --cache DIR`, same as `landmarks` with a cache |
 | `check_landmarks` | `S --landmarks JSON_OR_FILE` |
-| `slices` | `S --ras R A S --out DIR [--map KEY] [--threshold T] [--landmarks JSON_OR_FILE]` |
+| `slices` | `S --ras R A S --out DIR [--map KEY] [--threshold T] [--landmarks JSON_OR_FILE] [--show-lesion or --no-show-lesion]` |
 | `export` | `S --request JSON_OR_FILE --out NEW_FOLDER [--images-only]` |
 | `demo` | `--out DIR` |
 
@@ -67,19 +67,22 @@ The blocks below describe result keys. `T?` is nullable, `key?` may be omitted, 
 Capabilities = {has_v21_template:bool, can_build_native:bool}
 discover = Capabilities + {derivatives_root:str, subjects:[Subject]}
 Subject = {id:str, anat_session:str?, anat_sessions:[str], has_surfaces:bool,
-           task_count:int, map_count:int, rest_seed_count:int}
+           task_count:int, map_count:int, rest_seed_count:int, has_lesion?:bool}
 
 load = Capabilities + {
   subject:str, anat_session:str?, t1_sha256:SHA, t1_shape:I, affine:A,
   resampled:bool, center_ras:V, has_atlas:bool, meshes:{side:Cortex}, skin:Skin?,
   parcel_names:{decimal_ID:str}, landmark_names:[str], tasks:[Group],
-  default_map:str?, supports_gyrus_alignment?:bool, warnings:[str]
+  default_map:str?, supports_gyrus_alignment?:bool, warnings:[str], has_lesion?:bool, lesion?:Lesion?
 }
+Lesion = {source:"reviewed"|"nnunet", mask_path:str, mask_sha256:SHA, probseg_path:str?,
+          volume_cm3:num, small_lesion_lt20cm3:bool, very_small_lesion_lt10cm3:bool,
+          caution_flags:[str], model_dataset:str?}
 Group = {id:str, label:str, contrasts:[Contrast]}
 Contrast = {key:str, label:str, kind:"task"|"rest", has_volume:bool,
             model:"temporal_gls"|"legacy_ar1"|"rest_fc", unit:"z"|"r", default_threshold:num}
 Mesh = {path:str, n_verts:int, n_faces:int, sha256:SHA}
-Cortex = Mesh + {native:bool, alignment_fraction:num?}
+Cortex = Mesh + {native:bool, alignment_fraction:num?, lesion_path?:str}
 Skin = Mesh + {t1_sha256:SHA, detector_version:str}
 ```
 
@@ -87,9 +90,17 @@ Skin = Mesh + {t1_sha256:SHA, detector_version:str}
 
 `load.supports_gyrus_alignment` is true when the engine accepts `angle_mode` on `pick` and in export targets and returns the contact and alignment fields described in [Picking and grids](#picking-and-grids). It describes the engine, not the participant. It is also true for a participant without native surfaces, whose picks then report `alignment_status:"unavailable"`. An engine from before this change omits the key. A client must treat a missing or false key as “manual angles only”, send no `angle_mode` and show no automatic mode.
 
-The T1 needs a scanner sform (code 1), millimetres, matching coded qform and sform within 0.0001 mm, `SkullStripped:false` in the sidecar and a matching brain mask. Standalone `head`, `landmarks`, `check_landmarks` and anatomy-only `slices` read only the T1, sidecar and brain mask. A later `load` reuses that anatomy and any computed skin and proposals. Cortex targeting needs the aligned native aparcaseg. Oblique, flipped or non-unit data are resampled to a 1 mm RAS+ grid covering the original voxel centres. The identity tolerance is 0.000001. Intensity sampling is linear and discrete labels use nearest neighbour. Use the returned affine to map working-grid voxel centres to scanner RAS. The engine also checks the acquired source bounds so padded corners outside an oblique scan cannot become grid nodes. The source T1 hash identifies the original file.
+The T1 needs a scanner sform (code 1), millimetres, matching coded qform and sform within 0.0001 mm, `SkullStripped:false` in the sidecar and a matching brain mask. Standalone `head`, `landmarks`, `check_landmarks` and anatomy-only `slices` read the T1, sidecar, brain mask and any active lesion inputs. A later `load` reuses that anatomy and any computed skin and proposals. Cortex targeting needs the aligned native aparcaseg. Oblique, flipped or non-unit data are resampled to a 1 mm RAS+ grid covering the original voxel centres. The identity tolerance is 0.000001. Intensity sampling is linear and discrete labels use nearest neighbour. Use the returned affine to map working-grid voxel centres to scanner RAS. The engine also checks the acquired source bounds so padded corners outside an oblique scan cannot become grid nodes. The source T1 hash identifies the original file.
 
 `meshes` has `L` and/or `R` keys and may be empty. `center_ras` is a viewing centre. A mesh derived from the mask is display-only (`native:false`). Native surfaces must have consistent geometry. Where an atlas is available at least 80% of the midthickness points must be within one voxel of ipsilateral cortex. Ambiguous transforms are rejected. `skin:null` is accompanied by a warning. The default map can be null. A rest contrast has `has_volume:false` because the source is a GIFTI pair. Its native overlay is computed on demand.
+
+### Optional lesion inputs
+
+Within `derivatives/lesion/sub-ID/anat/`, the engine prefers `sub-ID_space-T1w_desc-reviewed_mask.nii.gz` over `sub-ID_space-T1w_desc-nnunet_mask.nii.gz`. It reads only the active source's matching `*_metrics.json`, verifies any supplied mask digest and reports source volume in cm³ (computed from voxel count and native voxel volume when omitted). The optional `sub-ID_space-T1w_desc-nnunet_probseg.nii.gz` is recorded for provenance. Binary membership always comes from the active mask. `load` returns absolute paths. Without either mask, `has_lesion` is false and `lesion` is null. The packed study retains the active files. Reload after adding or replacing a mask, metrics or projection. They participate in cache invalidation and the opaque pick hash.
+
+The native binary image must have finite 0/1 samples and valid millimetre geometry. When the active metrics identify a raw `input_t1w` and the selected fMRIPrep anatomy folder has the matching `*_from-orig_to-T1w_mode-image_xfm.txt`, the engine applies that ITK fixed-to-moving affine during resampling and records its hash. Otherwise it assumes shared scanner RAS. The engine aligns the mask to the working T1 with nearest-neighbour sampling and keeps uint8 values. It rejects out-of-bounds foreground and a nonempty mask that disappears on resampling. Inspect alignment in all three planes, especially for lesions below 20 cm³, lesions below 10 cm³ and periventricular margins. The subject-level filenames carry no session identifier. Verify the selected anatomy and regenerate surface projections after a review edit.
+
+For a native mesh, `surf/sub-ID_hemi-L_space-fsnative_desc-lesion_mask.func.gii` (or R) supplies one binary value per vertex. If absent or tagged with a different `LesionSource` or `LesionMaskSHA256`, scanner RAS samples across white, midthickness and pial surfaces are combined by union. Approximate meshes use the volume. Deep lesions may have no cortical vertices. The surface tint is for display only.
 
 ## Binary files and overlays
 
@@ -105,6 +116,7 @@ All scalars are little-endian. Arrays are contiguous with no padding. Triples ar
 | all three | `8+24V` | `uint32[F,3]` zero-based triangle indices |
 | cortex only | `8+24V+12F` | `float32[V]` sulcal shading in [0,1] |
 | cortex only | `8+28V+12F` | `int32[V]` aparc IDs, 0 for unknown |
+| `lesion_L.bin`, `lesion_R.bin` | 0 | optional `uint8[V]` binary 0/1 in mesh order, no header, linked by `lesion_path` |
 | `overlay_L.bin`, `overlay_R.bin` | 0 | `float32[V]` signed values in corresponding mesh vertex order, no header |
 
 Check total bytes before reading. Skin uses `8+24V+12F`, cortex `8+32V+12F` and overlays `4V`. Skin cache entries include a `skin.sha256` sidecar. The descriptor binds the mesh to the T1 and detector version. The cache path is also derived from the detector version, the head inputs and the affine, so a Skin cached by an earlier detector version is rebuilt instead of reused.
@@ -140,7 +152,8 @@ pick = {
   curved:bool, trajectory:bool, trajectory_method:Method, scalp_ras:V?,
   depth_mm:num?, axes:B, axes_method:str, angle_sign:1|-1,
   angle_mode:"manual"|"gyrus", input_coil_angle?:num, coil_angle?:num,
-  grid_points:[Node], grid_in_volume:bool, nodes_outside:[[i,j]], warnings:[str]
+  grid_points:[Node], grid_in_volume:bool, nodes_outside:[[i,j]], warnings:[str],
+  in_lesion?:bool, distance_to_lesion_mm?:num?
 }
 Method = "scalp_normal"|"brain_normal"|"unoriented_marker"
 Node = {
@@ -148,7 +161,7 @@ Node = {
   i:int, j:int, ras:V, region:str, unit:"z"|"r", value:num, z:num, in_roi:bool,
   in_volume:bool, volume_value:num?, volume_in_roi:bool,
   surface_vertex?:int, surface_distance_mm?:num, envelope_residual_mm?:num,
-  local_coil_angle?:num
+  local_coil_angle?:num, in_lesion?:bool?, distance_to_lesion_mm?:num?
 }
 ```
 
@@ -179,6 +192,12 @@ Use `value` with `unit`. In pick and node responses `z` is a compatibility alias
 `ras` and `ijk` identify the snapped voxel centre. `vertex` preserves an explicit vertex selection or a rest peak. `surface_vertex` may also identify a nearest sample for a slice click. On resize and export preserve the returned `vertex` if present. Do not replace a null `vertex` with `surface_vertex`. Retain `hemisphere`, `key`, `threshold`, `region`, `ras` and the opaque `map_hash` from the same pick. For a pick in `gyrus` mode also retain the resolved `coil_angle` at full precision, because the export compares it with a fresh fit. [Export](#export) describes how to send it back, and how a client can also send `surface_vertex` for an optional check.
 
 The projected rest volume assigns each labelled cortical voxel the nearest same-hemisphere midthickness sample at distance **less than 3 mm**. Unmapped, non-finite and non-cortical voxels are zero. `volume_value` and `volume_in_roi` describe this image or the native task image. `in_roi` at the centre checks cortical membership and `value >= threshold`. `requires_override` is true if either centre membership fails. `mismatch` combines parcel and threshold disagreement. Preserve all warnings.
+
+### Lesion distances
+
+When a mask exists, picks and all grid nodes carry `in_lesion` and `distance_to_lesion_mm`. The nearest working voxel determines membership. Inside points have distance zero. Outside distances use the nearest positive voxel centre, with an exact 3D Euclidean distance transform in millimetres at voxel centres and an exact nearest-boundary-centre query at fractional positions. Empty masks yield false membership and null distance. Outside-T1 nodes have null values and remain ineligible for export.
+
+The engine warns for a target or any flat, curved or trajectory node inside the mask or within **5.0 mm inclusive**. This research review flag evaluates the target coordinates only. It cannot certify clearance, trajectory safety, segmentation accuracy or registration.
 
 ### Geometry and orientation
 
@@ -332,7 +351,7 @@ Plane = {path:str, box:[left,top,width,height], axes:[horizontal,vertical,fixed]
          flip_x:bool, labels:[left,right,top,bottom]}
 ```
 
-Each request publishes three 384×384 PNGs. With no map, key, unit and threshold are null. A view-only task key yields anatomy and a warning. Rest slices use the actual projected r image. Optional landmark dots appear within three slices of the fixed plane. The crosshair marks the nearest voxel to the requested RAS position.
+Each request publishes three 384×384 PNGs. The optional worker boolean `show_lesion` defaults to true. A translucent magenta fill and crisp contour mark the active mask over anatomy and any functional overlay. The Swift toggle also controls the cortical tint. Hiding it leaves proximity checks and export enabled. With no map, key, unit and threshold are null. A view-only task key yields anatomy and a warning. Rest slices use the actual projected r image. Optional landmark dots appear within three slices of the fixed plane. The crosshair marks the nearest voxel to the requested RAS position.
 
 | Plane | Axes | flip_x | Left, right, top, bottom |
 |---|---|---|---|
@@ -384,6 +403,8 @@ The folder and adjacent ZIP contain the T1 and overlays in the same 1 mm scanner
 ### Plan and embedded geometry
 
 `plan.json` retains source and working affines, source shape, resampling flag, T1 digest, `sources` keyed by source-relative path, output `images` digests, `maps` with model and projection or sampling provenance, `overlays`, `selection`, `targets`, `grids`, `landmarks` and `warnings`. Each `selection[].map_hash` is a **per-file dictionary**. The opaque pick token is stored as `selection[].source_digest` for bridge exports. Rest records include both source GIFTI hashes, `r`, `z:null`, `unit:"r"` and projection details. Projected correlations are preserved as signed float32. An ROI is the positive threshold mask intersected with the parcel. Custom targets share an all-cortex ROI per map and threshold. An empty ROI adds a warning.
+
+**Lesion provenance.** When a lesion is available, both export modes add `lesion_mask.nii.gz` as a binary ROI in the T1 grid (and embed it as a Paint ROI in native v21 drafts). The plan's `lesion` object records source, relative `mask_path`, source `mask_sha256`, volume, size flags, model, caution flags, warnings, output `file` and `export_sha256`. The output digest also appears in `images` and `SHA256SUMS`. `selection`, `targets` and every grid's `nodes` include `in_lesion` and `distance_to_lesion_mm`, including nodes of flat marker grids. `grid.tsv` appends `in_lesion` (0 or 1) and `distance_to_lesion_mm` (blank for an empty mask). Subjects without masks retain the prior export layout.
 
 **Pose provenance.** The engine computes every pose again during export and writes that fresh result, not the values that the client reviewed. `selection[]` holds the complete recomputed record of each target. For a trajectory, the `targets[]` entry holds the groups below, and so does the `grids[]` entry when the target has a grid.
 
@@ -529,7 +550,7 @@ Run these scripts from `viewer/` using `.venv/bin/python`.
 * `engine/brainsight_pack.py ID --derivatives PATH --out NEW.tmsdata [--anat-session ses-XX]` copies the selected inputs into a private directory outside Git. It follows file symlinks under their logical names, verifies hashes and publishes by rename. The result has `subject`, `out`, `manifest`, `file_count` and `total_bytes`. `MANIFEST.json` records the copied relative paths, byte counts, hashes and selected models.
 * `engine/brainsight_plan.py ID [--derivatives PATH] [--anat-session ses-XX] [--list] [--map KEY] [--region PARCEL …] [--overlay KEY …] [--all-overlays] [--threshold T] [--size N] [--spacing MM] [--trajectory] [--curved] [--angle DEG] [--angle-mode manual/gyrus or --align-gyrus] [--reuse-landmarks PLAN] [--out DIR] [--images-only]` is the batch or Tk planner. Repeat `--region` to batch peaks and provide `--out`. Repeat `--overlay` to add each extra functional map, or use `--all-overlays` to add every available one. Both behave like `extra_overlays` and `include_all_overlays` in an export request and require `--region`. Without the geometry options a batch target is a flat marker grid. `--trajectory` drafts a trajectory for each batch target and node, `--curved` bends the grids along the cortical envelope and `--angle DEG` sets a manual angle. `--angle-mode gyrus`, or its shorthand `--align-gyrus`, applies the [gyrus handle alignment](#gyrus-handle-alignment) and turns trajectories on by itself. It fails together with a nonzero `--angle`, and the two spellings cannot be combined. A batch peak of a task map has no surface vertex, so the fit starts from the vertex of the alignment surface nearest to the peak. A batch peak of a resting-state seed is itself a surface vertex, and the fit starts there. All of these geometry options require `--region`. Read the contact and alignment warnings of a batch draft in `plan.json` or `READ-ME.txt`, because a batch run shows no preview. Without regions it opens Tk. `--list` prints the map keys that can become overlays, then the parcels. The default key is `production/sprod_gt_evsem`. The default root is `BRAINSIGHT_DERIVATIVES` or the sibling `fmri/derivatives`. `engine/Brainsight.command` launches this planner.
 * `engine/brainsight_phantom.py NEW_FOLDER [--images-only | --embedded]` creates an asymmetric image-geometry check with two 3×3 grids (18 nodes), a left sphere, a right cube and four landmarks. The tilted lateral grid lies outside the opening slices. `--images-only` skips the native draft. `--embedded` builds the native draft with one synthetic blended surface, `TEST Asymmetric surface`. It is a tapered ellipsoid whose narrow end meets the left sphere (z = 5) and whose wider end meets the right cube (z = 8), and `CHECK-FIRST.txt` then adds surface checks. The two options cannot be combined. Use the separate `demo` study for embedded cortical and Skin checks.
-* `engine/brainsight_audit.py FOLDER` checks the original native bundle and matching ZIP, runs `Relink.command` in a temporary extraction, verifies bookmark resolution and compares all database contents except the bookmarks. The alternative `--capture PNG` checks two opening slices of a synthetic capture only.
+* `engine/brainsight_audit.py FOLDER` checks the original image or native bundle and matching ZIP (including any aligned lesion mask), runs `Relink.command` in a temporary extraction for native drafts, verifies bookmark resolution and compares all database contents except the bookmarks. The alternative `--capture PNG` checks two opening slices of a synthetic capture only.
 
 ## Verification
 

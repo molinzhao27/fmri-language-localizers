@@ -25,7 +25,9 @@ reports, check figures, MRIQC pages, and offline 3D viewers from molinpc into
 derivatives/. Excludes rawdata, 4D BOLD time series, *_space-* volumes,
 firstlevel/*/estimates/, and runs.npz. Within existing remote subject directories
 in firstlevel, rest, surface and validation, removes stale local files matching
-the transfer filters. Use --dry-run to review deletions.
+the transfer filters. Use --dry-run to review deletions. Stroke lesion outputs
+(derivatives/lesion/sub-*/) are copied without deletion and never replace a newer
+local file, so a locally reviewed mask is kept.
 
 Arguments:
   SUBJECT      Optional participant label(s) such as SUB01 or sub-SUB01.
@@ -237,7 +239,7 @@ for s in "${SUBJECTS[@]}"; do
     echo "Invalid subject label: $s" >&2
     exit 2
   fi
-  for tree in firstlevel rest surface validation; do
+  for tree in firstlevel rest surface validation lesion; do
     if [[ -L "$LOCAL_DERIV/$tree/sub-$s" ]]; then
       echo "Refusing to mirror into symlink: $LOCAL_DERIV/$tree/sub-$s" >&2
       exit 2
@@ -270,6 +272,7 @@ trap 'rm -rf "$EXISTING_PATHS_FILE" "${DRY_EMPTY_DIR:-}"; cleanup' EXIT
     echo "surface/${sub}"
     echo "validation/${sub}"
     echo "mriqc/${sub}"
+    echo "lesion/${sub}"
   done
 } | ssh "${SSH_COMMON_ARGS[@]}" "$SSH_TARGET" "
   while IFS= read -r rel; do
@@ -405,6 +408,7 @@ for s in "${SUBJECTS[@]}"; do
       --include='/ses-*/anat/' \
       --include='*_desc-preproc_T1w.nii.gz' \
       --include='*_desc-preproc_T1w.json' \
+      --include='*_from-orig_to-T1w_mode-image_xfm.txt' \
       --include='*_desc-brain_mask.nii.gz' \
       --include='*_desc-brain_mask.json' \
       --include='*_desc-aparcaseg_dseg.nii.gz' \
@@ -468,6 +472,7 @@ for s in "${SUBJECTS[@]}"; do
       --include='*_space-fsnative_desc-fc_stat-r.shape.gii' \
       --include='*_desc-restSignal.shape.gii' \
       --include='*_seed_masks.npz' \
+      --include='*_rest_lesion.json' \
       --include='*.tsv' \
       --exclude='*' \
       "${SSH_TARGET}:${REMOTE_DERIV}/rest/${sub}/" \
@@ -496,6 +501,23 @@ for s in "${SUBJECTS[@]}"; do
       --exclude='.DS_Store' \
       "${SSH_TARGET}:${REMOTE_DERIV}/validation/${sub}/" \
       "${LOCAL_DERIV}/validation/${sub}/"
+  fi
+
+  # 4g. Stroke lesion masks, probability map, metrics, QC figure and fsnative projections. No --delete;
+  #     if a local desc-reviewed_mask.nii.gz already exists, explicitly exclude it from rsync so remote
+  #     timestamps can never overwrite local human edits, and warn on checksum conflict.
+  if remote_dir_exists "lesion/${sub}"; then
+    ensure_dir "${LOCAL_DERIV}/lesion/${sub}"
+    local_reviewed="${LOCAL_DERIV}/lesion/${sub}/anat/${sub}_space-T1w_desc-reviewed_mask.nii.gz"
+    lesion_excludes=(--exclude='.DS_Store' --exclude='*.tmp*')
+    if [[ -f "${local_reviewed}" ]]; then
+      lesion_excludes+=(--exclude="*_desc-reviewed_mask.nii.gz")
+      echo "  [preserve] keeping local reviewed lesion mask: ${local_reviewed}"
+    fi
+    run_rsync "lesion/${sub}" \
+      "${lesion_excludes[@]}" \
+      "${SSH_TARGET}:${REMOTE_DERIV}/lesion/${sub}/" \
+      "${LOCAL_DERIV}/lesion/${sub}/"
   fi
 done
 

@@ -15,6 +15,9 @@ Outputs in derivatives/rest/sub-<label>/:
   sub-<label>_rest_runs.tsv           run QC, censoring, reduced models and exclusions
   sub-<label>_rest_summary.tsv        per-seed AP/PA split-half reliability & contralateral coupling
   sub-<label>_rest_task_corrob.tsv    spatial correlation r between each rest-FC map and surface task maps
+  sub-<label>_rest_lesion.json        only with a stroke lesion projection (lesion_seg.py): per-seed lesion
+                                      overlap (flagged at >= 25%) and the lesioned vertices left out of the
+                                      cortical global signal; the summary TSV gains the same two columns
 
 Usage: resting_state.py [SUBJECT ...]
 """
@@ -33,6 +36,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
 import firstlevel as fl
+import lesion_seg
 from native_regions import freesurfer_dir, regions
 import surface_figures as sf
 import surface_glm
@@ -285,6 +289,13 @@ def corr_map(cleaned, valid_dict, n_verts, seed_hemi, seed_mask):
     return out
 
 
+def global_signal(y, valid, lesion=None):
+    """Mean cortical signal over valid vertices of both hemispheres, without lesioned cortex if given."""
+    mask = valid if lesion is None else {h: valid[h] & ~lesion[h] for h in "LR"}
+    return sum(np.sum(y[h],axis=0,where=mask[h][:,None],dtype=float) for h in "LR") / sum(
+        mask[h].sum() for h in "LR")
+
+
 def fisher_average(entries, hemi):
     """Combine per-run Fisher z maps using the rank of each residual projection."""
     total = sum(dim for dim, _ in entries)
@@ -320,6 +331,8 @@ def fit_subject(sub):
         assert len(lab) == n_verts[h], (sub, h, len(lab), n_verts[h])
         annot_lab[h], annot_nm[h] = lab, [n.decode() for n in names]
 
+    # Lesioned cortex (CSF or necrotic tissue) is left out of the global signal and flagged in seeds.
+    lesion = lesion_seg.surface_lesion(fl.ROOT / "derivatives", sub, n_verts)
     seeds = seeds_for(sub)
     anatomical = {h: regions(sub, h) for h in "LR"}
 
@@ -347,7 +360,7 @@ def fit_subject(sub):
 
     for pL, pR in runs:
         tr = run_tr(pL)
-        y_raw, valid_run, run_ratios = {}, {}, {}
+        y_raw, valid_run, run_ratios, gs_unsmoothed = {}, {}, {}, {}
         run_label = pL.name.split("_hemi-")[0]
         side = fl.ROOT/"rawdata"/Path(*pL.parent.relative_to(fl.ROOT/"derivatives").parts[1:])/f"{run_label}_bold.json"
         pe = json.loads(side.read_text())["PhaseEncodingDirection"]
@@ -365,6 +378,9 @@ def fit_subject(sub):
             run_ratios[h] = mean/np.median(mean[ref])
             # Normalize each vertex to its steady-state mean and smooth in 128-TR chunks to save RAM
             y /= np.where(valid,mean,1)[:,None]
+            if lesion is not None:
+                gs_mask = valid & ~lesion[h]
+                gs_unsmoothed[h] = (np.sum(y, axis=0, where=gs_mask[:, None], dtype=float), int(gs_mask.sum()))
             y_raw[h] = np.empty_like(y)
             for i in range(0,len(startup),128):
                 part = slice(i,i+128)
@@ -372,9 +388,14 @@ def fit_subject(sub):
             del y
 
         n_trs = y_raw["L"].shape[1]
-        # Whole-cortex mean signal across valid vertices (for global signal regression)
-        gs = sum(np.sum(y_raw[h],axis=0,where=valid_run[h][:,None],dtype=float) for h in "LR") / sum(
-            valid_run[h].sum() for h in "LR")
+        # Whole-cortex mean signal across valid vertices (for global signal regression).
+        # With a lesion mask, compute GSR from unsmoothed normalized vertices outside the lesion so
+        # smoothed lesion signals cannot diffuse across the lesion boundary into the global signal.
+        if lesion is None:
+            gs = global_signal(y_raw, valid_run)
+        else:
+            denom = gs_unsmoothed["L"][1] + gs_unsmoothed["R"][1]
+            gs = (gs_unsmoothed["L"][0] + gs_unsmoothed["R"][0]) / denom
         Q, bad, fd_mean, fd_thr, qc = confounds_matrix(pL, n_trs, tr, gs)
         n_good = int((~bad).sum())
         run_info.append({
@@ -532,10 +553,21 @@ def fit_subject(sub):
             "contra_homolog_mean_r": contra_mean, "contra_homolog_peak_r": contra_peak,
             "pct_cortex_r>0.25": pct_pos, "top_task_match": f"{best_task} (r={best_r})" if best_task else "",
         })
+        if lesion is not None:
+            summary_rows[-1].update(lesion_seg.lesion_columns(seed_masks[key], lesion[sh]))
         print(f"  {key:<16} split_half r={split_r:.3f}, contra mean/peak={contra_mean:.3f}/{contra_peak:.3f}, "
               f"top task={best_task} (r={best_r})", flush=True)
 
     pd.DataFrame(summary_rows).to_csv(out / f"sub-{sub}_rest_summary.tsv", sep="\t", index=False)
+    if lesion is not None:
+        active = lesion_seg.active_lesion_mask(fl.ROOT / "derivatives", sub)
+        (out / f"sub-{sub}_rest_lesion.json").write_text(json.dumps({
+            "lesion_source": active.source, "mask_sha256": lesion_seg.sha256(active.path),
+            "flag_threshold_pct": lesion_seg.SEED_FLAG_PCT,
+            "gsr_excluded_vertices": {h: int((cortex[h] & lesion[h]).sum()) for h in "LR"},
+            "seeds": {r["seed"]: {"lesion_overlap_pct": r["lesion_overlap_pct"],
+                                  "lesion_flagged": r["lesion_flagged"]} for r in summary_rows},
+        }, indent=2))
     if corrob_rows:
         pd.DataFrame(corrob_rows).to_csv(out / f"sub-{sub}_rest_task_corrob.tsv", sep="\t", index=False)
     print(f"sub-{sub}: resting-state FC done ({out})", flush=True)

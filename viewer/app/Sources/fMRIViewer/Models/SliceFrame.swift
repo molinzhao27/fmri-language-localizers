@@ -109,6 +109,7 @@ struct SliceKey: Equatable, Sendable {
     let map: String
     let threshold: Double
     let voxel: [Int]
+    let showLesion: Bool
 }
 
 // Validates and decodes the three slice PNGs off the main actor.

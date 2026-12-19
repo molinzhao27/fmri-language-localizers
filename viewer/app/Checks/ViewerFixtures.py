@@ -28,6 +28,18 @@ def main():
     shutil.copyfile(maps / original, maps / original.replace("_stat-z", "_desc-unsmoothed_stat-z"))
     surface = destination / "surface/sub-DEMO"
     rest = destination / "rest/sub-DEMO"
+    # Synthetic reviewed mask around the demo production peak in scanner RAS.
+    t1 = nib.load(destination / "fmriprep/sub-DEMO/ses-01/anat/sub-DEMO_ses-01_desc-preproc_T1w.nii.gz")
+    center = nib.affines.apply_affine(np.linalg.inv(t1.affine), [-48., -2., 26.])
+    grid = np.ogrid[tuple(slice(n) for n in t1.shape)]
+    mask = sum((v - c)**2 for v, c in zip(grid, center)) <= 8**2
+    lesion = destination / "lesion/sub-DEMO/anat/sub-DEMO_space-T1w_desc-reviewed_mask.nii.gz"
+    lesion.parent.mkdir(parents=True)
+    image = nib.Nifti1Image(mask.astype(np.uint8), t1.affine)
+    image.header.set_xyzt_units("mm")
+    image.set_sform(t1.affine, 1)
+    image.set_qform(t1.affine, 1)
+    nib.save(image, lesion)
     counts = {}
     for side in "LR":
         pial = destination / f"fmriprep/sub-DEMO/ses-01/anat/sub-DEMO_ses-01_hemi-{side}_pial.surf.gii"

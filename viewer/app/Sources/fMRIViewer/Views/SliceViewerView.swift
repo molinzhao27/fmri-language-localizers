@@ -26,6 +26,7 @@ struct SliceViewerView: View {
                     .allowsHitTesting(false)
             }
         }
+        .onChange(of: state.showLesionOverlay) { state.refreshSlices() }
     }
 }
 

@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
 
 ENGINE_DIR = Path(__file__).resolve().parent
 if str(ENGINE_DIR) not in sys.path:
@@ -234,10 +234,20 @@ def cmd_discover(args):
         has_surfaces = any(all(_find_surface_file(deriv, sub, h, "pial", session) is not None
                                for h in "LR") for session in sessions if session is not None or len(t1s) == 1)
         _, _, models = sources.find_task_maps(deriv, sub)
-        subjects.append({"id": sub, "anat_session": sessions[0] if len(t1s) == 1 else None,
-                         "anat_sessions": sorted(set(filter(None, sessions))), "has_surfaces": has_surfaces,
-                         "task_count": len({k.split("/")[0] for k in models}), "map_count": len(models),
-                         "rest_seed_count": len(_find_rest_seeds(deriv, sub))})
+        lesion_error = None
+        try:
+            has_lesion = bool(sources.find_lesion(deriv, sub))
+        except ValueError as exc:
+            has_lesion = True
+            lesion_error = str(exc)
+        entry = {"id": sub, "anat_session": sessions[0] if len(t1s) == 1 else None,
+                 "anat_sessions": sorted(set(filter(None, sessions))), "has_surfaces": has_surfaces,
+                 "has_lesion": has_lesion,
+                 "task_count": len({k.split("/")[0] for k in models}), "map_count": len(models),
+                 "rest_seed_count": len(_find_rest_seeds(deriv, sub))}
+        if lesion_error:
+            entry["lesion_error"] = lesion_error
+        subjects.append(entry)
     return {"derivatives_root": str(deriv), "subjects": subjects, **_capabilities()}
 
 
@@ -272,12 +282,21 @@ def _cortex_info(study, h, mesh, cache):
     flags = cortex.vertex_flags(study, h).tobytes()
     tag = hashlib.sha256(data)
     tag.update(flags)
+    if study.lesion:
+        lesion_data = cortex.lesion_vertices(study, h, mesh).tobytes()
+        tag.update(lesion_data)
     path = cache / f"mesh_{tag.hexdigest()[:24]}" / f"mesh_{h}.bin"
     flags_path = path.with_name(f"flags_{h}.bin")
     _publish(flags_path, flags)
     descriptor = {**_descriptor(path, mesh, _publish(path, data)), "native": mesh.native,
                   "alignment_fraction": mesh.alignment, "flags_path": str(flags_path)}
-    study._mesh_files[h] = path, sources.fingerprint([path, flags_path]), descriptor
+    files = [path, flags_path]
+    if study.lesion:
+        lesion_path = path.with_name(f"lesion_{h}.bin")
+        _publish(lesion_path, lesion_data)
+        descriptor["lesion_path"] = str(lesion_path)
+        files.append(lesion_path)
+    study._mesh_files[h] = path, sources.fingerprint(files), descriptor
     return descriptor
 
 
@@ -314,6 +333,7 @@ def cmd_load(args):
             "supports_gyrus_alignment": True,
             "parcel_names": {str(k): v for k, v in NAMES.items()}, "landmark_names": list(LANDMARKS),
             "tasks": _task_list(study), "default_map": default, "warnings": warnings,
+            **catalog.lesion_metadata(study),
             "viewer": catalog.metadata(study, cortex.myelin(study)[1]), **_capabilities()}
 
 
@@ -542,13 +562,15 @@ def cmd_slices(args):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     out_dir = Path(tempfile.mkdtemp(prefix="slices_", dir=root))
     try:
-        return _render_slices(base, study, key, threshold, ijk, ras, landmarks, out_dir, show_overlay, warnings)
+        return _render_slices(base, study, key, threshold, ijk, ras, landmarks, out_dir, show_overlay, warnings,
+                              getattr(args, "show_lesion", True))
     except BaseException:
         shutil.rmtree(out_dir)
         raise
 
 
-def _render_slices(base, study, key, threshold, ijk, ras, landmarks, out_dir, show_overlay, warnings):
+def _render_slices(base, study, key, threshold, ijk, ras, landmarks, out_dir, show_overlay, warnings,
+                   show_lesion=True):
     width = height = 384
     bg = "#08101a"
     if not hasattr(base, "window"):
@@ -602,6 +624,11 @@ def _render_slices(base, study, key, threshold, ijk, ras, landmarks, out_dir, sh
         left, top, w, h = box
         img = Image.new("RGB", (width, height), bg)
         slice_img = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).resize((w, h), Image.Resampling.BILINEAR)
+        if show_lesion and study.lesion:
+            mask = Image.fromarray(_cut(study.lesion.mask) * 255).resize((w, h), Image.Resampling.NEAREST)
+            outline = ImageChops.subtract(mask, mask.filter(ImageFilter.MinFilter(3)))
+            slice_img.paste("#f00098", mask=mask.point(lambda pixel: pixel * .48))
+            slice_img.paste("#ff27c1", mask=outline)
         img.paste(slice_img, (left, top))
         pen = ImageDraw.Draw(img)
 
@@ -821,6 +848,7 @@ def build_parser():
     sl.add_argument("--threshold", type=float)
     sl.add_argument("--out", required=True)
     sl.add_argument("--landmarks")
+    sl.add_argument("--show-lesion", action=argparse.BooleanOptionalAction, default=True)
     ex = command("export", cmd_export, study=True)
     ex.add_argument("--request", required=True)
     ex.add_argument("--out", required=True)
@@ -841,6 +869,10 @@ def _arguments(cmd, args):
             bp.validate_angle_mode(value)
         if cmd == "pick" and name == "angle" and args.get("angle_mode") == "gyrus":
             require(bp.finite_number(value), "Invalid grid angle")
+        if cmd == "slices" and name == "show_lesion":
+            require(type(value) is bool, "show_lesion must be boolean")
+            argv.append("--show-lesion" if value else "--no-show-lesion")
+            continue
         if cmd == "pick" and name in ("curved", "trajectory"):
             require(type(value) is bool, f"{name} must be boolean")
             opposite = {"curved": "flat", "trajectory": "marker-only"}[name]

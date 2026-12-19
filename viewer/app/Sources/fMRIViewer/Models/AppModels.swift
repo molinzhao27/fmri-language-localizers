@@ -404,6 +404,21 @@ struct TargetPlan: Identifiable, Equatable, Sendable {
     var surfaceAnchor: [Double]?
     var markerRAS: [Double] { surfaceAnchor ?? pick.ras }
 
+    var lesionWarning: String? {
+        if pick.inLesion == true || pick.distanceToLesionMm == 0 { return "Target inside lesion" }
+        if let mm = pick.distanceToLesionMm, mm <= 5 { return "Target within 5 mm of lesion" }
+        if isEditing {
+            return (pick.inLesion != nil && pick.distanceToLesionMm != nil) ? "Rechecking grid against lesion" : nil
+        }
+        if pick.gridPoints.contains(where: { $0.inLesion == true || $0.distanceToLesionMm == 0 }) {
+            return "Grid intersects lesion"
+        }
+        if pick.gridPoints.contains(where: { ($0.distanceToLesionMm ?? .infinity) <= 5 }) {
+            return "Grid within 5 mm of lesion"
+        }
+        return nil
+    }
+
     var isEditing: Bool { grid != validatedGrid }
     var axes: [[Double]] {
         guard grid.angle != validatedGrid.angle else { return pick.axes }

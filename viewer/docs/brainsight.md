@@ -331,6 +331,14 @@ A batch run shows no preview, so nobody has seen its poses before the draft is w
 
 To export more functional maps than the targets use, add `--overlay KEY` once for each extra map, for example `--overlay almsemanticvisual/language_gt_control --overlay rest/55b_L`. Add `--all-overlays` instead to include every task map that has a native volume and every resting-state seed. Both options need `--region`, and an unknown key stops the export with an error. The extra maps start unchecked in the draft, as described in [Extra functional maps](#review-the-3d-surfaces-and-functional-overlays). `--list` prints the map keys that can become overlays, followed by the parcel names.
 
+## Review a stroke lesion
+
+The macOS viewer prefers the reviewed native T1w mask (`desc-reviewed_mask.nii.gz`) over the automated nnU-Net ATLASv2 result (`desc-nnunet_mask.nii.gz`). Check the source, volume and cautions in the **Lesion** section. **Show lesion** switches the magenta overlay on both the cortex and the three T1 planes. Always check the volume, including deep regions that the cortical projection cannot show. Confirm that the selected anatomical session matches the mask and that any `fsnative` projection was regenerated after review.
+
+Inspect small masks **below 20 cm³**, especially those **below 10 cm³**, and check periventricular margins against the original anatomy. An empty mask gives no usable distance. A warning identifies a target or grid node inside the mask or within 5 mm of a positive voxel centre. This threshold is a research review convention; voxel-center distances can overstate surface clearance by ~0.5 mm, and a larger distance cannot establish safety or rule out missed tissue. The check covers target points only and does not model the coil path, field spread or registration error.
+
+In Brainsight 2.6b exports, `lesion_mask.nii.gz` is written aligned to the exported T1w grid (and embedded as a Paint ROI in native v21 drafts). Verify orientation and boundaries in all three planes. Hiding the viewer overlay does not suppress export or warnings. Check `plan.json` for the source mask hash, aligned image hash, volume, review flags, warnings and target/node measurements. In `grid.tsv`, `in_lesion` is `1` inside and `0` outside; `distance_to_lesion_mm` is `0.0000` inside and blank for an empty mask. Without a lesion input, the export omits the mask, metadata and columns.
+
 ## Landmarks on the embedded Skin and session validation
 
 Place and verify the four landmarks in the viewer. The native draft embeds the same Skin that the viewer shows, and Brainsight uses it automatically during the session.

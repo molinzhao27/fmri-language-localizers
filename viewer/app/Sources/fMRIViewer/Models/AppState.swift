@@ -54,6 +54,7 @@ final class AppState {
     var threshold = 3.1
     var vmax = 10.0
     var showHatch = true
+    var showLesionOverlay = true
     var hemisphere: Hemispheres = .both
     var selection: SurfaceSelection?
     var inspection: Inspection?
@@ -325,6 +326,7 @@ final class AppState {
             self.selection = nil
             inspection = nil
             showHatch = true
+            showLesionOverlay = true
             measuring = false
             endpoints = []
             proposedLandmarks = false

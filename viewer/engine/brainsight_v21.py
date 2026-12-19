@@ -423,11 +423,12 @@ def _text(value, label):
 
 
 # Verify bundle containment, SHA-256, and strict 1 mm axis-aligned RAS+ NIfTI headers.
-def _image(folder, name, hashes):
+def _image(folder, name, hashes, *, allow_gz=False):
     _text(name, 'image filename')
     path = folder / name
-    _require(Path(name).name == name and path.suffix == '.nii' and '|' not in name and not path.is_symlink(),
-             f'Expected a local uncompressed NIfTI filename: {name}')
+    ok_ext = path.name.endswith(('.nii', '.nii.gz')) if allow_gz else path.suffix == '.nii'
+    _require(Path(name).name == name and ok_ext and '|' not in name and not path.is_symlink(),
+             f'Expected a local NIfTI filename: {name}')
     path = path.resolve(strict=True)
     _require(path.is_relative_to(folder) and path.is_file(), f'Image is outside the bundle: {name}')
     with path.open('rb') as stream:
@@ -722,7 +723,7 @@ def _load_plan(folder):
     paths = {anatomy}
 
     def overlay_image(filename, kind):
-        path, other = _image(folder, filename, hashes)
+        path, other = _image(folder, filename, hashes, allow_gz=(kind == 'roi'))
         if other.header['sform_code'] == 1:
             scanner_sforms.add(path)
         _require(path not in paths and other.shape == image.shape and

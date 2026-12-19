@@ -23,6 +23,11 @@ MRIQC_VERSION=24.0.2
 FMRIPREP_SIF="$CONTAINERS/fmriprep-$FMRIPREP_VERSION.sif"
 MRIQC_SIF="$CONTAINERS/mriqc-$MRIQC_VERSION.sif"
 ANALYSIS_SIF="$CONTAINERS/fmriprep-$ANALYSIS_VERSION.sif"
+# Optional stroke lesion segmentation (code/lesion_seg.py, docs/lesion_segmentation.md). The image is
+# built from code/nnunet_lesion.def; the weights come from the authors' OneDrive and are not in git.
+LESION_SIF="$CONTAINERS/nnunet-lesion.sif"
+NNUNET_RESULTS="${NNUNET_RESULTS:-$SOFTWARE/models/nnunet_lesion/results}"
+SYNTHSTRIP_MODEL="${SYNTHSTRIP_MODEL:-$SOFTWARE/models/nnunet_lesion/synthstrip.1.pt}"
 
 # The root disk on this machine is nearly full, so every cache lives on /mnt/bigd.
 export APPTAINER_CACHEDIR="$SOFTWARE/cache/apptainer"

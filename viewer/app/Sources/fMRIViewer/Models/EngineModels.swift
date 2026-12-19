@@ -23,12 +23,14 @@ struct SubjectSummary: Decodable, Sendable {
     let anatSession: String?
     let anatSessions: [String]?
     let hasSurfaces: Bool
+    let hasLesion: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id
         case anatSession = "anat_session"
         case anatSessions = "anat_sessions"
         case hasSurfaces = "has_surfaces"
+        case hasLesion = "has_lesion"
     }
 
     var options: [StudyID] {
@@ -61,6 +63,7 @@ struct MeshDescriptor: Decodable, Sendable {
     let nVerts: Int
     let nFaces: Int
     var flagsPath: String? = nil
+    var lesionPath: String? = nil
     var native: Bool? = nil
     var sha256: String? = nil
     var t1Sha256: String? = nil
@@ -68,6 +71,7 @@ struct MeshDescriptor: Decodable, Sendable {
     enum CodingKeys: String, CodingKey {
         case path
         case flagsPath = "flags_path"
+        case lesionPath = "lesion_path"
         case nVerts = "n_verts"
         case nFaces = "n_faces"
         case native, sha256
@@ -109,7 +113,33 @@ struct TaskGroup: Decodable, Identifiable, Sendable {
     let contrasts: [ContrastItem]
 }
 
+struct LesionSummary: Decodable, Sendable {
+    let source: String
+    let volumeCm3: Double
+    let smallLesion: Bool?
+    let verySmallLesion: Bool?
+    let cautionFlags: [String]?
+    let modelDataset: String?
+    let maskPath: String?
+    let maskSha256: String?
+    let probsegPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case source
+        case volumeCm3 = "volume_cm3"
+        case smallLesion = "small_lesion_lt20cm3"
+        case verySmallLesion = "very_small_lesion_lt10cm3"
+        case cautionFlags = "caution_flags"
+        case modelDataset = "model_dataset"
+        case maskPath = "mask_path"
+        case maskSha256 = "mask_sha256"
+        case probsegPath = "probseg_path"
+    }
+}
+
 struct LoadResponse: Decodable, Sendable {
+    let hasLesion: Bool?
+    let lesion: LesionSummary?
     let subject: String
     let anatSession: String?
     let t1Sha256: String
@@ -132,7 +162,8 @@ struct LoadResponse: Decodable, Sendable {
     var nativeExport: Bool { hasV21Template && canBuildNative == true }
 
     enum CodingKeys: String, CodingKey {
-        case subject, affine, meshes, skin, tasks, warnings, viewer
+        case subject, affine, meshes, skin, tasks, warnings, viewer, lesion
+        case hasLesion = "has_lesion"
         case parcelNames = "parcel_names"
         case anatSession = "anat_session"
         case t1Sha256 = "t1_sha256"
@@ -186,9 +217,13 @@ struct GridPoint: Decodable, Equatable, Sendable {
     var axes: [[Double]]? = nil
     var scalpRAS: [Double]? = nil
     var depthMM: Double? = nil
+    var inLesion: Bool? = nil
+    var distanceToLesionMm: Double? = nil
 
     enum CodingKeys: String, CodingKey {
         case i, j, ras, region, z, axes
+        case inLesion = "in_lesion"
+        case distanceToLesionMm = "distance_to_lesion_mm"
         case inROI = "in_roi"
         case scalpRAS = "scalp_ras"
         case depthMM = "depth_mm"
@@ -220,6 +255,8 @@ struct PickResponse: Decodable, Equatable, Sendable {
     let depthMM: Double?
     let axes: [[Double]]
     let gridPoints: [GridPoint]
+    let inLesion: Bool?
+    let distanceToLesionMm: Double?
     let gridInVolume: Bool?
     let nodesOutside: [[Int]]?
     let surfaceVertex: Int?
@@ -270,6 +307,8 @@ struct PickResponse: Decodable, Equatable, Sendable {
         case inROI = "in_roi"
         case depthMM = "depth_mm"
         case gridPoints = "grid_points"
+        case inLesion = "in_lesion"
+        case distanceToLesionMm = "distance_to_lesion_mm"
         case gridInVolume = "grid_in_volume"
         case nodesOutside = "nodes_outside"
         case surfaceVertex = "surface_vertex"

@@ -27,6 +27,21 @@ func checkExtendedViewer(_ root: URL, source: URL, install: EngineInstallation) 
     try expect(readout.values.first?.value == 5.5 && readout.values[2].value == -2.75, "Known task values")
 
     let key = "production/sprod_gt_evsem"
+    try expect(state.loaded?.lesion?.source == "reviewed" && state.showLesionOverlay &&
+               left.lesionMask?.contains(1) == true && meshes.cortex["R"]?.lesionMask?.contains(1) == false,
+               "Reviewed lesion projection in scanner RAS")
+    let ras = [-48.0, -2.0, 26.0]
+    let pick = try await bridge.pick(study, key: key, hit: SurfaceHit(ras: ras), threshold: 3.1)
+    try expect(pick.inLesion == true && pick.distanceToLesionMm == 0 && pick.gridPoints.first?.inLesion == true,
+               "Reviewed lesion pick and centre node")
+    let shown = try await bridge.slices(study, key: key, ras: ras, threshold: 3.1, showLesion: true, out: root)
+    let hidden = try await bridge.slices(study, key: key, ras: ras, threshold: 3.1, showLesion: false, out: root)
+    for (a, b) in zip(shown.planes, hidden.planes) {
+        try expect(!FileManager.default.contentsEqual(atPath: a.path, andPath: b.path), "Lesion slice toggle")
+    }
+    state.showLesionOverlay = false
+    try expect(!SceneSnapshot(state, meshes: meshes).showLesion, "Lesion visibility in SceneKit snapshot")
+    print("Reviewed lesion, hemisphere masks, proximity and three-plane toggle passed")
     state.swapConditions()
     try expect(state.readout?.values.first?.value == -5.5 && state.readout?.values[2].value == 2.75 &&
                state.readout?.myelin == ratio && state.planningKey == nil, "Live sign flip")

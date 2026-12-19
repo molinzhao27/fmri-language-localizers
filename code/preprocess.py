@@ -1,7 +1,9 @@
 """Build a deterministic per-visit and per-protocol fMRIPrep plan and verify actual SDC.
 
 Each pass sees a private BIDS input view containing one set of BOLDs, its linked
-spin-echo EPIs and the first T1 session. Never rewrite the acquired dataset.
+spin-echo EPIs and the first T1 session. Never rewrite the acquired dataset. An active stroke
+lesion mask (derivatives/lesion, see lesion_seg.py) is added to the view as fMRIPrep's
+*_label-lesion_roi.nii.gz, which masks the lesion out of the T1w-to-template registration cost.
 """
 
 from collections import defaultdict
@@ -15,6 +17,8 @@ import re
 import shlex
 import shutil
 import subprocess
+
+import lesion_seg
 
 ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parents[1])
 RAW = ROOT / "rawdata"
@@ -106,7 +110,50 @@ def plan(sub):
                 bold=[str(b.relative_to(RAW)) for b in images],
             )
         )
-    return dict(subject=sub, warnings=warnings, passes=passes)
+    recipe = dict(subject=sub, warnings=warnings, passes=passes)
+    lesion = lesion_seg.active_lesion_mask(DERIV, sub)
+    if lesion is not None:
+        recipe.update(lesion_mask=str(lesion.path.relative_to(ROOT)) if ROOT in lesion.path.parents
+                      else str(lesion.path), lesion_source=lesion.source)
+    return recipe
+
+
+def lesion_roi(batch):
+    """(active lesion mask, reference T1w, ROI filename in view) for the pass's T1w, or None.
+
+    fMRIPrep reads <T1w entities>_label-lesion_roi.nii.gz and requires it on that exact T1w's grid.
+    """
+    sub = Path(batch["anatomy"]).parts[0].removeprefix("sub-")
+    lesion = lesion_seg.active_lesion_mask(DERIV, sub)
+    if lesion is None:
+        return None
+    t1w = sorted((RAW / batch["anatomy"]).glob("*_T1w.nii.gz"))[0]
+    for source in (lesion.source, "nnunet"):
+        metrics_file = lesion_seg.metrics_path(DERIV, sub, source)
+        if metrics_file.is_file():
+            meta = json.loads(metrics_file.read_text())
+            if meta.get("input_t1w"):
+                recorded = Path(meta["input_t1w"]).name
+                if recorded != t1w.name:
+                    raise ValueError(f"Lesion mask was segmented from {recorded}, not the reference {t1w.name}")
+            if meta.get("input_t1w_sha256") and lesion_seg.sha256(t1w) != meta["input_t1w_sha256"]:
+                raise ValueError(f"Reference T1w {t1w.name} changed since lesion segmentation (SHA-256 mismatch)")
+            break
+    if not lesion_seg.grids_match_header(lesion.path, t1w):
+        raise ValueError(f"Lesion mask {lesion.path.name} grid/affine differs from {t1w.name}")
+    return lesion, t1w, t1w.name.removesuffix("_T1w.nii.gz") + "_label-lesion_roi.nii.gz"
+
+
+def _stage_file_atomic(src, dest):
+    """Install src at dest without ever truncating a hard-linked file in rawdata."""
+    dest.parent.mkdir(exist_ok=True, parents=True)
+    tmp = dest.with_name(dest.name + f".tmp-{os.getpid()}")
+    tmp.unlink(missing_ok=True)
+    try:
+        os.link(src, tmp)
+    except OSError:
+        shutil.copyfile(src, tmp)
+    tmp.replace(dest)
 
 
 # Build a temporary BIDS view for one pass using hard links into rawdata
@@ -119,8 +166,22 @@ def build_view(batch, folder):
         shutil.rmtree(bids)
     bids.mkdir(parents=True)
     (folder / ".generated").touch()
+    roi = lesion_roi(batch)
     files = [p for p in RAW.iterdir() if p.name.endswith(".json")]
-    files += list((RAW / batch["anatomy"]).glob("*"))
+    anat_dir = RAW / batch["anatomy"]
+    for p in sorted(anat_dir.glob("*")):
+        if roi is not None:
+            # Exclude pre-existing raw *_roi.* files so we never overwrite rawdata via hard links
+            # or leave multiple competing ROI masks in the generated BIDS view.
+            if p.name.endswith(("_roi.nii.gz", "_roi.nii", "_roi.json")):
+                continue
+            # Stage only the segmented T1w (and its JSON) so sMRIPrep does not merge multiple T1ws
+            # onto a different grid than the lesion cost-function mask.
+            _, ref_t1w, _ = roi
+            ref_stem = ref_t1w.name.removesuffix(".nii.gz")
+            if p.name.endswith(("_T1w.nii.gz", "_T1w.json")) and not p.name.startswith(ref_stem + "."):
+                continue
+        files.append(p)
     for rel in batch["bold"] + batch["fieldmaps"]:
         image = RAW / rel
         files += [image, image.with_suffix("").with_suffix(".json")]
@@ -140,10 +201,19 @@ def build_view(batch, folder):
                 info.pop("SliceTiming")
             dest.write_text(json.dumps(info, indent=2))
         elif not dest.exists():
-            try:
-                os.link(src, dest)
-            except OSError:
-                shutil.copyfile(src, dest)
+            _stage_file_atomic(src, dest)
+    record = folder / "lesion.json"
+    if roi is None:
+        record.unlink(missing_ok=True)
+    else:
+        lesion, ref_t1w, name = roi
+        dest = bids / batch["anatomy"] / name
+        _stage_file_atomic(lesion.path, dest)
+        record.write_text(json.dumps({"lesion_mask": str(lesion.path), "lesion_source": lesion.source,
+                                      "mask_sha256": lesion_seg.sha256(lesion.path),
+                                      "input_t1w": str(ref_t1w),
+                                      "input_t1w_sha256": lesion_seg.sha256(ref_t1w),
+                                      "roi": str(dest.relative_to(bids))}, indent=2))
     return bids
 
 
@@ -155,6 +225,10 @@ def link(src, dest):
     tmp = dest.with_name(dest.name + f".tmp-{os.getpid()}")
     os.link(src, tmp)
     tmp.replace(dest)
+
+
+def lesion_registration_path(sub):
+    return DERIV / "fmriprep" / f"sub-{sub}" / ".lesion_registration.json"
 
 
 # Check that every expected preprocessed file exists and fMRIPrep applied the planned SDC method
@@ -194,6 +268,20 @@ def verify(sub, recipe, fast=False):
     }
     if actual != expected:
         raise ValueError(f"Task run set differs from raw BIDS: {actual ^ expected}")
+    active = lesion_seg.active_lesion_mask(DERIV, sub)
+    if active is not None:
+        prov_file = lesion_registration_path(sub)
+        if not prov_file.is_file():
+            raise ValueError(
+                f"Active lesion mask exists for sub-{sub}, but fMRIPrep outputs lack lesion registration "
+                "provenance (previously run without a lesion mask?); rerun without --reuse-preproc."
+            )
+        prov = json.loads(prov_file.read_text())
+        if not prov.get("completed") or prov.get("mask_sha256") != lesion_seg.sha256(active.path):
+            raise ValueError(
+                f"fMRIPrep registration for sub-{sub} used a different lesion mask "
+                f"({prov.get('mask_sha256')}) than the active {active.source} mask; rerun without --reuse-preproc."
+            )
 
 
 def anatomy_view(primary, subject, folder):
@@ -281,6 +369,14 @@ def run(args, recipe):
             subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, check=True)
         if "fMRIPrep finished successfully" not in log.read_text(errors="replace"):
             raise RuntimeError(f"Missing finish marker in {log}")
+        if i == 0:
+            pass_lesion = folder / "lesion.json"
+            prov = (json.loads(pass_lesion.read_text()) if pass_lesion.is_file()
+                    else {"lesion_mask": None, "lesion_source": None, "mask_sha256": None})
+            prov["completed"] = True
+            prov_path = lesion_registration_path(sub)
+            prov_path.parent.mkdir(parents=True, exist_ok=True)
+            prov_path.write_text(json.dumps(prov, indent=2))
         # Hard-link outputs and figures from secondary passes back into derivatives/fmriprep
         if out != primary:
             src = out / f"sub-{sub}"

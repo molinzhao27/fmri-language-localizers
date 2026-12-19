@@ -19,6 +19,8 @@ import shutil
 import sys
 from pathlib import Path
 
+import lesion_seg
+
 ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parent.parent)
 DERIV = ROOT / "derivatives"
 COLUMNS = ["task", "contrast", "runs", "fd_spikes", "nvox_z>3.1", "peak_z", "LI_all", "LI_IFG",
@@ -140,6 +142,73 @@ def viewer_page():
     return out
 
 
+LESION_IQMS = [("snr_total", "SNR", "{:.2f}"), ("cnr", "CNR", "{:.2f}"), ("efc", "EFC", "{:.3f}"),
+               ("fber", "FBER", "{:.0f}"), ("fwhm_avg", "FWHM (vox)", "{:.2f}"), ("inu_med", "INU median", "{:.3f}"),
+               ("qi_1", "QI 1", "{:.4f}"), ("cjv", "CJV", "{:.3f}")]
+
+
+def fmt(value, spec="{:.2f}"):
+    return "n/a" if value is None else spec.format(value)
+
+
+def lesion_section(sub, deriv=None):
+    """Lesion segmentation and QC for the active mask, or [] without one."""
+    deriv = DERIV if deriv is None else deriv
+    m = lesion_seg.active_lesion_metrics(deriv, sub)
+    if m is None:
+        return []
+    reviewed = m["source"] == "reviewed"
+    source = "Reviewed (human-edited mask)" if reviewed else "nnU-Net ATLASv2 (automated, unreviewed)"
+    parts = ["<h2 id=\"lesion\">Lesion Segmentation &amp; QC</h2>",
+             f"<p>Source: <b>{source}</b>. Chronic T1w model of Truzman, Lambon Ralph &amp; Halai (2026): "
+             "nnU-Net v2.3.1 ensemble of 3d_fullres and 3d_fullres_resenc (ATLAS v2, folds 0–4), "
+             "postprocessed and restricted to a SynthStrip brain mask. A reviewed mask "
+             "(<code>desc-reviewed_mask.nii.gz</code>) always takes precedence. The mask is passed to fMRIPrep "
+             "as a cost-function mask for template registration and is drawn with purple cross-hatching on the "
+             "surface panels and in the 3D viewer.</p>"]
+    if m.get("stale"):
+        parts.append("<div class='warning fail'><strong>Lesion metrics are out of date</strong> for the mask on "
+                     f"disk. Run <code>code/lesion_seg.py metrics {html.escape(sub)}</code> in the analysis image."
+                     "</div>")
+        return parts
+    if m.get("small_lesion_lt20cm3"):
+        size = "10" if m.get("very_small_lesion_lt10cm3") else "20"
+        parts.append("<div class='warning fail'><strong>Small-lesion caution: segmented volume "
+                     f"{m['volume_cm3']:.2f} cm³ &lt; {size} cm³.</strong> Truzman et al. (2026) report lower "
+                     "agreement with manual tracing for lesions below 20 cm³, and lowest below 10 cm³. Check every "
+                     "slice for missed or false-positive voxels before using this mask"
+                     + (" (no lesion voxels were detected)" if m.get("voxel_count") == 0 else "") + ".</div>")
+    parts.append("<p class='warning'><b>Review reminder.</b> Check periventricular voxels and enlarged ventricles: "
+                 "the model can label ventricular CSF or ex vacuo dilatation as lesion and miss periventricular "
+                 "white-matter damage. Masks from healthy controls are expected false positives. FreeSurfer "
+                 "surfaces may cross or skip lesion cavities. Research use only.</p>")
+    hemi = m.get("hemisphere_cm3") or {}
+    rows = [{"volume (cm³)": fmt(m.get("volume_cm3")), "% brain": fmt(m.get("pct_brain_volume")),
+             "left RAS x<0 (cm³)": fmt(hemi.get("left")), "right RAS x≥0 (cm³)": fmt(hemi.get("right")),
+             "components": m.get("component_count", ""), "brain volume (cm³)": fmt(m.get("brain_volume_cm3"), "{:.0f}"),
+             "voxels removed by brain mask": "n/a" if m.get("brain_mask_voxels_removed") is None
+             else m["brain_mask_voxels_removed"],
+             "caution flags": ", ".join(m.get("caution_flags", [])) or "none"}]
+    parts.append(table(rows, list(rows[0])))
+    components = [{"id": c["id"], "volume (cm³)": fmt(c["volume_cm3"], "{:.3f}"), "voxels": c["voxel_count"],
+                   "centroid RAS (mm)": ", ".join(f"{v:.1f}" for v in c["centroid_ras"])}
+                  for c in m.get("components", [])[:10]]
+    if components:
+        parts.append("<details><summary>Largest components (26-connected, up to 10)</summary>"
+                     + table(components, list(components[0])) + "</details>")
+    iqm = m.get("mriqc_t1w") or {}
+    if iqm:
+        row = {label: spec.format(iqm[k]) for k, label, spec in LESION_IQMS if k in iqm}
+        parts.append("<p>MRIQC quality of the segmented T1w (low SNR/CNR or high INU, EFC or CJV can degrade "
+                     "segmentation):</p>" + table([row], list(row)))
+    png = lesion_seg.qc_png_path(deriv, sub)
+    if png.exists():
+        parts.append("<p>Axial, coronal and sagittal slices through the largest component (red fill, yellow "
+                     f"outline; left on the left):</p><a href='{rel(png)}'><img src='{rel(png)}' "
+                     "style='max-width:960px'></a>")
+    return parts
+
+
 def rest_section(sub, rest_dir=None):
     """Build the resting tables and panels independently of task model selection."""
     parts = []
@@ -191,9 +260,14 @@ def rest_section(sub, rest_dir=None):
                                  "Fewer than 40 indicate low degrees of freedom. Startup frames remain "
                                  "censored in all modes. Skipped runs contribute no data.</p>")
                 parts.append(table(reader, [c for c in columns if c in fields]))
-        parts.append("<p>Task matches and spatial correlations below use the original AR(1) surface maps.</p>" + table(rrows, ["seed", "title", "runs", "total_min", "split_half_r",
-                                               "contra_homolog_mean_r", "contra_homolog_peak_r",
-                                               "pct_cortex_r>0.25", "top_task_match"]))
+        columns = ["seed", "title", "runs", "total_min", "split_half_r", "contra_homolog_mean_r",
+                   "contra_homolog_peak_r", "pct_cortex_r>0.25", "top_task_match"]
+        if rrows and "lesion_overlap_pct" in rrows[0]:
+            columns += ["lesion_overlap_pct", "lesion_flagged"]
+            parts.append("<p>Seeds with at least 25% of their vertices in the lesion are flagged "
+                         "(<code>lesion_flagged</code>). Lesioned cortex is left out of the global signal.</p>")
+        parts.append("<p>Task matches and spatial correlations below use the original AR(1) surface maps.</p>"
+                     + table(rrows, columns))
         rest_corrob = rest_dir / f"sub-{sub}_rest_task_corrob.tsv"
         if rest_corrob.exists() and rest_corrob.stat().st_size > 3:
             with rest_corrob.open() as f:
@@ -260,6 +334,7 @@ def main(sub):
         head = "".join(f"<th>{c}</th>" for c in cols)
         body = "".join("<tr>" + "".join(f"<td>{r.get(c, '')}</td>" for c in cols) + "</tr>" for r in qc_rows)
         parts.append(f"<h2>Scan quality (MRIQC)</h2><table><tr>{head}</tr>{body}</table>")
+    parts.extend(lesion_section(sub))
 
     checks = DERIV / "validation" / f"sub-{sub}"
     validation = checks / f"sub-{sub}_validation.tsv"

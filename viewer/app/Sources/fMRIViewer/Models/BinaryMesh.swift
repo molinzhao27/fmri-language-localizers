@@ -28,6 +28,7 @@ struct BinaryMesh: Sendable {
     let indices: Data
     let baseTexcoords: Data
     let flags: Data
+    let lesionMask: Data?
     let labels: Data
     let bvh: MeshBVH
     let radius: Float
@@ -52,6 +53,8 @@ struct BinaryMesh: Sendable {
               data.count == facesEnd + 8 * n || (skin && data.count == facesEnd) else { throw invalid }
 
         let flags = try mask(skin ? nil : descriptor.flagsPath, count: n)
+        let lesion = try (skin ? nil : descriptor.lesionPath).map { try mask($0, count: n) }
+        guard lesion?.allSatisfy({ $0 <= 1 }) != false else { throw PlanningError("Invalid binary lesion mask.") }
         var radiusSquared: Float = 0
         var bounds = MeshBVH.Bounds()
         var coords = Data(count: skin ? 0 : n * 8)
@@ -73,7 +76,8 @@ struct BinaryMesh: Sendable {
                         minGray = min(minGray, gray)
                         maxGray = max(maxGray, gray)
                         output.storeBytes(of: gray, toByteOffset: i * 8, as: Float.self)
-                        output.storeBytes(of: Float(flags[i]), toByteOffset: i * 8 + 4, as: Float.self)
+                        let bits = (flags[i] & 7) | ((lesion?[i] ?? 0) << 3)
+                        output.storeBytes(of: Float(bits), toByteOffset: i * 8 + 4, as: Float.self)
                     }
                 }
                 // No sulc file: the legacy/demo curvature fallback is normalized
@@ -95,7 +99,7 @@ struct BinaryMesh: Sendable {
         let bvh = try MeshBVH(vertices: vertices, indices: indices, bounds: bounds)
         return BinaryMesh(vertexCount: n, faceCount: f, vertices: vertices,
                           normals: data.subdata(in: positionsEnd..<normalsEnd), indices: indices,
-                          baseTexcoords: coords, flags: flags,
+                          baseTexcoords: coords, flags: flags, lesionMask: lesion,
                           labels: skin ? Data() : data.subdata(in: (facesEnd + 4 * n)..<data.count),
                           bvh: bvh, radius: sqrt(radiusSquared))
     }

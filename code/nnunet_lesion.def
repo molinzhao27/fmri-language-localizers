@@ -1,0 +1,60 @@
+# Apptainer image for code/lesion_seg.py: the environment of the upstream run_lesionseg.sh
+# (Truzman, Lambon Ralph & Halai 2026; https://github.com/AjayHalai/Lesion-Segmentation-nnUNet):
+# Python 3.11, PyTorch 2.0.0 (CUDA 11.8 wheels), nnU-Net v2.3.1, hiddenlayer, nipreps SynthStrip,
+# ANTsPy, nibabel, SimpleITK and NumPy. Upstream leaves the supporting libraries unpinned; the versions
+# below are pinned for reproducibility and the full `pip freeze` is kept in /opt/lesion_env_freeze.txt.
+# The model weights are NOT included: bind $NNUNET_RESULTS and $SYNTHSTRIP_MODEL at run time.
+#
+# Build: apptainer build --fakeroot nnunet-lesion.sif code/nnunet_lesion.def   (or code/pull_containers.sh --lesion)
+# GPU:   run with --nv (code/run_lesion_seg.sh adds it when nvidia-smi works).
+Bootstrap: docker
+From: python:3.11-slim-bookworm
+
+%post
+    set -eu
+    apt-get update
+    apt-get install -y --no-install-recommends git ca-certificates libgomp1
+    rm -rf /var/lib/apt/lists/*
+    pip install --no-cache-dir --upgrade "pip<25"
+    # Shared constraints applied to every pip transaction so nnU-Net's unconstrained
+    # dependencies (e.g. imagecodecs) cannot upgrade NumPy past 1.x (torch 2.0 ABI).
+    cat <<'EOF' > /tmp/constraints.txt
+numpy==1.26.4
+scipy==1.11.4
+imagecodecs==2024.9.22
+nibabel==5.2.1
+SimpleITK==2.3.1
+matplotlib==3.8.4
+Pillow==10.3.0
+antspyx==0.4.2
+nipreps-synthstrip==0.0.1
+EOF
+    pip install --no-cache-dir -c /tmp/constraints.txt \
+        torch==2.0.0 torchvision==0.15.1 torchaudio==2.0.1 \
+        --index-url https://download.pytorch.org/whl/cu118
+    # Call nipreps-synthstrip via its CLI (no nipype/traits C-extension build needed).
+    pip install --no-cache-dir -c /tmp/constraints.txt \
+        numpy scipy imagecodecs nibabel SimpleITK matplotlib Pillow antspyx nipreps-synthstrip
+    pip install --no-cache-dir -c /tmp/constraints.txt "git+https://github.com/MIC-DKFZ/nnUNet.git@v2.3.1"
+    pip install --no-cache-dir -c /tmp/constraints.txt --upgrade "git+https://github.com/FabianIsensee/hiddenlayer.git"
+    rm -f /tmp/constraints.txt
+    pip check
+    pip freeze > /opt/lesion_env_freeze.txt
+    python -c "import numpy as np, torch, nnunetv2, ants, SimpleITK; assert np.__version__.startswith('1.'), np.__version__; assert torch.from_numpy(np.zeros((2, 2), np.float32)).shape == (2, 2); print(torch.__version__, np.__version__)"
+    nnUNetv2_predict --help >/dev/null
+    nipreps-synthstrip --help >/dev/null
+
+%environment
+    export OPENBLAS_NUM_THREADS=2 GOTO_NUM_THREADS=2 OMP_NUM_THREADS=2
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
+    export MPLCONFIGDIR=/tmp/matplotlib
+
+%labels
+    Description nnU-Net v2.3.1 stroke lesion segmentation (Truzman et al. 2026 replica)
+    nnUNet v2.3.1
+    torch 2.0.0+cu118
+
+%help
+    Runs code/lesion_seg.py. Bind the project, code/ and the model folders, e.g.
+    apptainer exec --nv -B $PROJECT -B $CODE -B $SOFTWARE/models nnunet-lesion.sif \
+        python $CODE/lesion_seg.py run SUB01

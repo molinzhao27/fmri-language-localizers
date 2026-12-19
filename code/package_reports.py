@@ -3,8 +3,10 @@
 
 Starts from derivatives/reports/sub-*.html, follows each local src/href (and the links inside any
 HTML page it reaches, such as the fMRIPrep and MRIQC reports and the 3D viewers), and writes a zip
-with an index.html at the top. Image volumes (NIfTI, GIFTI) are left out. Every link inside the zip
-is checked to resolve; missing targets are listed and the zip is not written.
+with an index.html at the top. Image volumes (NIfTI, GIFTI) are left out. Lesion QC figures
+(derivatives/lesion/sub-*/anat/sub-*_desc-lesion_qc.png) are included for reported subjects, but never
+the lesion masks, probability maps or metrics. Every link inside the zip is checked to resolve; missing
+targets are listed and the zip is not written.
 
 Usage: package_reports.py OUT.zip
 """
@@ -20,6 +22,7 @@ ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parent.parent)
 DERIV = ROOT / "derivatives"
 LINK = re.compile(r"""(?:src|href)\s*=\s*["']([^"'#?]+)""", re.I)
 SKIP = (".nii", ".nii.gz", ".gii", ".mgz", ".h5")
+LESION_BLOCKED_SUFFIXES = (".json", ".nii", ".nii.gz", ".gii")
 
 
 # Yield resolved local file paths from src/href attributes, ignoring external URI schemes.
@@ -34,17 +37,21 @@ def links(page):
 # Crawl all report HTML pages and local assets, fail if any link is broken, then write the zip.
 def main():
     out = Path(sys.argv[1])
+    root = ROOT.resolve()
+    lesion_root = (DERIV / "lesion").resolve()
     reports = sorted((DERIV / "reports").glob("sub-*.html"))
-    files, missing, todo = set(reports), set(), list(reports)
+    files, missing, todo = set(r.resolve() for r in reports), set(), list(reports)
     while todo:
         page = todo.pop()
         for target in links(page):
             if target.name.endswith(SKIP) or target in files:
                 continue
-            if not target.is_file():
-                missing.add((page.relative_to(ROOT), target))
+            if lesion_root in target.parents and target.name.endswith(LESION_BLOCKED_SUFFIXES):
                 continue
-            if ROOT not in target.parents:
+            if not target.is_file():
+                missing.add((page.resolve().relative_to(root), target))
+                continue
+            if root not in target.parents:
                 continue
             files.add(target)
             if target.suffix == ".html":
@@ -64,7 +71,7 @@ def main():
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         z.writestr("index.html", index)
         for f in sorted(files):
-            z.write(f, f.relative_to(ROOT))
+            z.write(f, f.relative_to(root))
     print(f"{out}: {len(files)} files + index.html, {out.stat().st_size / 1e6:.0f} MB")
 
 

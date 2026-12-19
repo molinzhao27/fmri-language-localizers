@@ -336,6 +336,23 @@ def plan_geometry(study, ras, size, spacing, coil_angle=0., curved=False, trajec
     if size > 1 and (curved or pose["trajectory"]):
         pose["nodes"] = curved_grid_nodes(study, ras, pose["axes"], size, spacing,
                                           curved=curved, trajectory=pose["trajectory"], center=pose)
+    if study.lesion:
+        pose.update(study.lesion.sample(ras, study.voxel(ras)))
+        if size > 1:
+            if "nodes" not in pose:
+                flat = dict(ras=ras, size=size, spacing=spacing, axes=pose["axes"])
+                pose["nodes"] = [dict(i=i, j=j, ras=point.tolist(), axes=pose["axes"],
+                                      scalp_ras=None, depth_mm=pose["depth_mm"] if i == j == 0 else None,
+                                      trajectory_method=pose["trajectory_method"])
+                                 for i, j, point in grid_points(flat)]
+            for node in pose["nodes"]:
+                try:
+                    voxel = study.voxel(node["ras"])
+                except ValueError:
+                    # Preserve out-of-volume preview diagnostics and draft rejection.
+                    node.update(in_lesion=None, distance_to_lesion_mm=None)
+                else:
+                    node.update(study.lesion.sample(node["ras"], voxel))
     pose["warnings"] = geometry_warnings(pose, site=site)
     return pose
 
@@ -378,6 +395,9 @@ def geometry_warnings(pose, *, site=None):
     off_surface = sum(abs(node.get("envelope_residual_mm") or 0.) > 1.5 for node in nodes)
     if off_surface:
         warnings.append(f"Curved grid deviates >1.5 mm from cortical envelope at {off_surface} node(s).")
+    if "in_lesion" in pose:
+        from brainsight_lesion import proximity_warnings
+        warnings.extend(proximity_warnings(pose, pose.get("nodes", [])))
     return list(dict.fromkeys(warnings))
 
 
@@ -469,7 +489,9 @@ class Study:
             from brainsight_skin import padding_planes
             self.source_cuts = padding_planes(data, .15 * float(np.median(self.t1[self.brain])))
         self.head_inputs_hash = self.hashes(self.inputs)
-        self.inputs_hash = self.head_inputs_hash
+        from brainsight_lesion import load_lesion
+        self.lesion = load_lesion(self)
+        self.inputs_hash = self.hashes(self.inputs)
         self._head = None
         self._geometry_cache = {}
         self.has_atlas = False
@@ -759,6 +781,8 @@ def grid_samples(study, item):
         except ValueError:
             yield entry
             continue
+        if study.lesion and "in_lesion" not in entry:
+            entry.update(study.lesion.sample(point, v))
         label = NAMES.get(int(study.labels[v]), "-")
         in_parcel = label == item["region"] or (item["region"] == "custom" and bool(study.cortex[v]))
         volume_value = float(study.z[v])
@@ -990,6 +1014,15 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
         nodes[0] += "\tscalp_R_mm\tscalp_A_mm\tscalp_S_mm\tdepth_mm\ttraj_Zx\ttraj_Zy\ttraj_Zz\tenvelope_residual_mm"
         nodes[0] += "\t" + "\t".join((*ANGLE_FIELDS, "local_coil_angle", *CONTACT_FIELDS,
                                       "traj_Yx", "traj_Yy", "traj_Yz"))
+    if study.lesion:
+        lesion = study.lesion
+        filename = "lesion_mask.nii.gz"
+        save_nii(out / filename, lesion.mask, study.ref)
+        plan["overlays"].append(dict(file=filename, name="lesion_mask", kind="roi", min=0, max=1))
+        plan["lesion"] = dict(lesion.info, mask_path=study.source_key(lesion.paths["mask"]),
+                              file=filename, warnings=lesion.warnings.copy())
+        plan["warnings"].extend(lesion.warnings)
+        nodes[0] += "\tin_lesion\tdistance_to_lesion_mm"
     done = set()
     custom_rois = {}
 
@@ -1078,6 +1111,13 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
             metadata.update({k: site[k] for k in SITE_FIELDS})
         target = dict(name="DRAFT_" + ident, ras=item["ras"], roi=roi_name, annotation_type=annotation)
         target.update(metadata)
+        if study.lesion:
+            from brainsight_lesion import proximity_warnings
+            for field in ("in_lesion", "distance_to_lesion_mm"):
+                require(item.get(field) == expected_pose[field], "Stale lesion evaluation")
+                target[field] = expected_pose[field]
+            plan["lesion"]["warnings"].extend(f"{ident}: {w}" for w in
+                                               proximity_warnings(item, item.get("nodes", [])))
         if trajectory:
             target["axes"] = item["axes"]
         plan["targets"].append(target)
@@ -1109,6 +1149,9 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
                     row.extend("" if x is None else str(x) for x in (
                         *(item.get(k) for k in ANGLE_FIELDS), sample.get("local_coil_angle"),
                         *(sample.get(k) for k in CONTACT_FIELDS), *forward))
+                if study.lesion:
+                    distance = sample["distance_to_lesion_mm"]
+                    row.extend([str(int(sample["in_lesion"])), "" if distance is None else f"{distance:.4f}"])
                 nodes.append("\t".join(row))
             grid_png(view, item, out / f"grid_{ident}.png", samples)
 
@@ -1153,8 +1196,12 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
     # Reopen every input, including surfaces used by batch exports without a display hash.
     plan["sources"] = {study.source_key(p): sha(p) for p in sorted(sources)}
     require(expected == plan["sources"], "Source files changed. Reload.")
+    require(src.find_lesion(study.deriv, study.subject) == (study.lesion.paths if study.lesion else {}),
+            "Lesion inputs changed. Reload.")
     plan["warnings"] = list(dict.fromkeys(plan["warnings"]))
-    plan["images"] = {p.name: sha(p) for p in sorted(out.glob("*.nii"))}
+    plan["images"] = {p.name: sha(p) for p in sorted(out.iterdir()) if p.name.endswith((".nii", ".nii.gz"))}
+    if study.lesion:
+        plan["lesion"]["export_sha256"] = plan["images"]["lesion_mask.nii.gz"]
     (out / "plan.json").write_text(json.dumps(plan, indent=2, allow_nan=False) + "\n")
     warning_block = ""
     if plan["warnings"]:
@@ -1177,6 +1224,11 @@ FreeSurfer Pial surfaces when included and blending is enabled.
 The separate reconstruction viewer can start with overlays hidden.
 Brainsight samples volume overlays. Values can differ from the viewer's vertex data.
 When included, Skin is a separate scalp surface with blending off. Verify alignment before use."""
+    if study.lesion:
+        instructions += """
+Lesion mask: lesion_mask.nii.gz is aligned to the exported T1w grid (and embedded
+as a Paint ROI when a native draft is included). Verify lesion boundaries in all
+three planes and check target/grid warnings in plan.json and distances in grid.tsv."""
     (out / "READ-ME.txt").write_text(f"""RESEARCH DRAFT  |  {sub}  |  Brainsight 2.6b
 Keep this folder together. T1 includes the face. Transfer only on approved systems.
 {instructions}

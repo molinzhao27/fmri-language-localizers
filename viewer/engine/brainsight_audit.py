@@ -138,7 +138,6 @@ def check_transfer(folder):
     """Rehearse moving a trusted export into a new directory without opening Brainsight."""
     folder = folder.resolve(strict=True)
     archive = folder.with_name(folder.name + ".zip")
-    original = bs.validate(folder)
     manifest = folder / "SHA256SUMS"
     files = {"SHA256SUMS": sha(manifest)}
     for line in manifest.read_text().splitlines():
@@ -146,8 +145,27 @@ def check_transfer(folder):
         require(Path(name).name == name and name not in files and not (folder / name).is_symlink()
                 and sha(folder / name) == digest, "Invalid or changed master file")
         files[name] = digest
-    require(files.get("Relink.command") == sha(Path(__file__).with_name("Relink.command")),
-            "Bundle helper differs from the local version")
+    require("plan.json" in files, "Missing plan manifest entry")
+    raw = json.loads((folder / "plan.json").read_text())
+    images = {raw["anatomy"], *(overlay["file"] for overlay in raw["overlays"])}
+    require(set(raw["images"]) == images and all(files.get(k) == raw["images"][k] for k in images),
+            "Image manifest mismatch")
+    lesion = raw.get("lesion")
+    filename = "lesion_mask.nii.gz"
+    require((filename in images) == (lesion is not None) == ((folder / filename).exists()),
+            "Incomplete lesion bundle")
+    if lesion:
+        require(lesion["file"] == filename and lesion["export_sha256"] == files[filename]
+                and lesion["source"] in ("reviewed", "nnunet")
+                and raw["sources"].get(lesion["mask_path"]) == lesion["mask_sha256"],
+                "Lesion provenance mismatch")
+    native = (folder / bs.DRAFT).exists()
+    if native:
+        require(bs.DRAFT in files and files.get("Relink.command") == sha(Path(__file__).with_name("Relink.command")),
+                "Bundle helper differs from the local version")
+        original = bs.validate(folder)
+    else:
+        require("Relink.command" not in files, "Missing draft project")
     with tempfile.TemporaryDirectory(prefix="Moved project ") as temp:
         moved = Path(temp).resolve()
         # Unpack the transfer ZIP into a fresh path, run Relink.command, and verify LOCAL-DRAFT.bsproj.
@@ -158,6 +176,12 @@ def check_transfer(folder):
                 with z.open(folder.name + "/" + name) as src, (moved / name).open("xb") as dst:
                     shutil.copyfileobj(src, dst)
                 require(sha(moved / name) == digest, f"Transfer mismatch for {name}")
+        if not native:
+            # Same image, ROI, grid, contact and bounds checks as native creation.
+            plan = bs._load_plan(moved)
+            return dict(archive_sha256=sha(archive), images_only=True, resolved_files=len(images),
+                        targets=len(plan.targets), grids=len(plan.grids),
+                        grid_nodes=sum(g.size ** 2 for g in plan.grids), landmarks=len(plan.landmarks))
         subprocess.run(["/bin/bash", str(moved / "Relink.command")], stdout=subprocess.PIPE,
                        check=True, timeout=120)
         local = moved / "LOCAL-DRAFT.bsproj"

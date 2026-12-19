@@ -6,6 +6,7 @@ This note summarizes the preprocessing, modeling, validation, reporting, and vis
 
 - **Raw scan QC (`code/run_mriqc.sh`):** MRIQC 24.0.2 runs on anatomical and functional scans with telemetry disabled. Long resting-state runs are processed individually.
 - **BIDS view preparation (`code/preprocess.py`):** Per-visit and per-fieldmap-group BIDS views are generated under `work/passes/sub-*/` without altering `rawdata/`. The planner checks fieldmap `IntendedFor` links and opposite phase-encoding directions, verifies duplicate uncompressed images byte for byte, and strips invalid spin-echo slice times only in generated views.
+- **Optional stroke lesion segmentation (`code/lesion_seg.py`, `process_subject.sh --lesion`):** Replicates the nnU-Net v2.3.1 inference of Truzman, Lambon Ralph & Halai (2026). The chronic T1w model (`Dataset013_ATLASv2`, folds 0–4) ensembles the `3d_fullres` and `3d_fullres_resenc` architectures, applies the ensemble postprocessing and restricts the mask to a SynthStrip brain mask of the N4-corrected T1w. Probabilities are averaged across the two architectures. The active mask is either a human-reviewed mask, which takes precedence, or the automated one. It is linked into the BIDS views as fMRIPrep's `_label-lesion_roi` cost-function mask and projected onto the fsnative white–pial ribbon. Details and caveats are in [lesion_segmentation.md](lesion_segmentation.md).
 - **Anatomical and functional preprocessing (`code/run_fmriprep.sh`):** fMRIPrep 25.2.8 with FreeSurfer cortical surface reconstruction (using T2w pial refinement when available). BOLD preprocessing includes slice-timing correction to the midpoint of slice acquisition, head-motion estimation, susceptibility distortion correction, and 6-dof boundary-based registration (`bbregister`) to the participant's T1w.
   - **Distortion correction:** Linked opposite-polarity spin-echo pairs use PEPOLAR (FSL TOPUP via SDCFlows). Unlinked scans fall back to fieldmap-less SyN.
   - **Output spaces:** Task runs are written to native T1w, `MNI152NLin2009cAsym` (2 mm), and `fsnative` surfaces. Resting-state runs use `fsnative`.
@@ -40,7 +41,7 @@ Because single-subject AR(1) models can underestimate variance at the block time
 
 Native-surface seed-based connectivity (`code/resting_state.py`) uses 5 mm surface smoothing and simultaneous projection of a 0.01–0.10 Hz cosine passband with nuisance terms (up to 24 motion terms, 10 combined-mask aCompCor components, linear trend, cortical global signal and its derivative). Startup volumes and frames with FD > 0.5 mm or standardized DVARS > 1.5 (plus one adjacent frame on each side) are censored; runs losing more than 30% of frames are excluded, and remaining runs step down nuisance/padding complexity if needed to retain at least 20 residual degrees of freedom. Usable runs are combined by Fisher-z averaging weighted by residual dimension.
 
-Eighteen bilateral anatomical seeds are computed from native FreeSurfer parcellations, expanding to 24 when bilateral HCP-MMP1 fsaverage annotations are supplied under `atlases/HCP-MMP1/`. Spatial comparisons exclude the seed and a 5 mm mesh buffer, and sensitivity checks test omitting global signal regression or DVARS censoring. Acquisition details and seed definitions are in [hcp_rest.md](hcp_rest.md).
+With a lesion projection, lesioned cortical vertices are left out of the cortical global signal, and seeds with at least 25% lesion overlap are flagged (`lesion_overlap_pct`, `lesion_flagged`). Eighteen bilateral anatomical seeds are computed from native FreeSurfer parcellations, expanding to 24 when bilateral HCP-MMP1 fsaverage annotations are supplied under `atlases/HCP-MMP1/`. Spatial comparisons exclude the seed and a 5 mm mesh buffer, and sensitivity checks test omitting global signal regression or DVARS censoring. Acquisition details and seed definitions are in [hcp_rest.md](hcp_rest.md).
 
 ## 5. Validation and diagnostics
 
@@ -60,6 +61,7 @@ Eighteen bilateral anatomical seeds are computed from native FreeSurfer parcella
 ## 7. Interpretation limits
 
 - Display thresholds (`|z| > 3.1` for task maps, `|r| > 0.25` for resting FC) are uncorrected and exploratory.
+- Automated lesion masks are less reliable below 20 cm³ (and least reliable below 10 cm³), near the ventricles and periventricular white matter, and in healthy controls (any mask there is a false positive). Review them before interpreting lesion-adjacent results.
 - Synthetic label-shuffle diagnostics and GLS simulations check calibration and stress-test designs; they do not supply family-wise corrected p-values for a selected cluster or peak.
 - Repeated runs within a single visit share visit-level shifts (head position, alertness, distortion, stimulus order) and cannot establish cross-visit stability.
 - All maps, coordinates, and Brainsight drafts are offline research outputs and are not validated for clinical or neurosurgical decision-making.

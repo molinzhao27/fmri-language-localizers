@@ -1,4 +1,4 @@
-// Target picking, control confirmation, undoable deletion, and curved grid syncing.
+// Target picking, control confirmation, undoable deletion, coil alignment, and curved grid syncing.
 
 import AppKit
 
@@ -13,23 +13,37 @@ extension AppState {
     }
 
     // Previews a clicked cortical point by asking the engine for region, value, and orientation.
+    // With auto-alignment on, the same pick also turns the coil handle across the local gyrus.
     func pickCortex(_ hit: SurfaceHit) {
-        guard tmsMode, !measuring, let study, let key = planningKey, overlay?.info.key == key,
+        guard tmsMode, !measuring, study != nil, let key = planningKey, overlay?.info.key == key,
               !isBusy, hit.ras.isPoint, placingLandmark == nil else { return }
         clearPreview()
-        let threshold = threshold
         preview = PickPreview(hit: hit, key: key, threshold: threshold)
         crosshair = hit.ras
+        requestPreview(GridSettings(size: 1, angleMode: autoAlignsNewTargets ? .gyrus : .manual))
+    }
+
+    // One engine pick for the open preview. `grid` carries the coil angle and how it is chosen.
+    // In gyrus mode the engine resolves the angle itself and reports it in the same reply.
+    private func requestPreview(_ grid: GridSettings) {
+        guard let study, let preview else { return }
+        let hit = preview.hit, key = preview.key, threshold = preview.threshold
         request(.preview, operation: { [bridge] in
-            try await bridge.pick(study, key: key, hit: hit, threshold: threshold, grid: GridSettings(size: 1))
+            try await bridge.pick(study, key: key, hit: hit, threshold: threshold, grid: grid,
+                                  angleMode: grid.angleMode.rawValue)
         }, failure: { [self] error in
-            preview = nil
+            // A first pick that fails leaves nothing to show. A failed re-pick keeps the reviewed pose.
+            if self.preview?.pick == nil { self.preview = nil }
             report(error, in: .preview)
             refreshSlices()
         }) { [self] pick in
             guard key == selectedContrastKey, threshold == self.threshold else { return }
-            preview?.pick = pick
-            if hit.vertex == nil { preview?.surfaceAnchor = surfaceAnchor(for: pick) }
+            // Keep the angle and mode that the engine applied to these axes, never the requested ones.
+            let applied = grid.confirmed(by: pick)
+            self.preview?.pick = pick
+            self.preview?.coilAngle = applied.angle
+            self.preview?.angleMode = applied.angleMode
+            if hit.vertex == nil { self.preview?.surfaceAnchor = surfaceAnchor(for: pick) }
             crosshair = pick.ras
             refreshSlices()
         }
@@ -46,7 +60,9 @@ extension AppState {
             return
         }
         overrideSize = nil
-        let grid = GridSettings(size: size, spacing: 10, angle: 0, curved: size > 1)
+        // Start from the coil angle and mode of the previewed pose, so the target keeps what was reviewed.
+        let grid = GridSettings(size: size, spacing: 10, angle: preview.coilAngle, curved: size > 1,
+                                angleMode: preview.angleMode)
         if size == 1 {
             commitTarget(pick, preview: preview, grid: grid, control: needsControl)
             return
@@ -61,13 +77,18 @@ extension AppState {
         self.preview?.addingSize = size
         request(.preview, operation: { [bridge, space] in
             let result = try await bridge.pick(study, key: preview.key, hit: preview.hit,
-                                               threshold: preview.threshold, grid: grid)
+                                               threshold: preview.threshold, grid: grid,
+                                               angleMode: grid.angleMode.rawValue)
             guard space?.contains(result.gridPoints) == true else {
                 throw PlanningError("This \(GridSettings.label(size)) grid extends outside the T1.")
             }
             guard result.ijk == pick.ijk, result.region == pick.region, result.mapHash == pick.mapHash,
                   result.requiresOverride(at: preview.threshold) == needsControl else {
                 throw PlanningError("The selected location changed. Pick the target again.")
+            }
+            // The grid must keep the automatic angle that the preview showed.
+            guard !result.isGyrusMode || CoilAngle.isSame(result.resolvedCoilAngle ?? .nan, preview.coilAngle) else {
+                throw PlanningError("The automatic coil angle changed. Pick the target again.")
             }
             return result
         }, failure: { [self] error in
@@ -154,6 +175,8 @@ extension AppState {
         }
     }
 
+    // An angle set here is a manual angle. Size, spacing and curvature keep the target's angle mode,
+    // so a gyrus-aligned target stays aligned when its grid changes.
     func editGrid(_ id: UUID, size: Int? = nil, spacing: Double? = nil, angle: Double? = nil, curved: Bool? = nil) {
         guard tmsMode, let index = targets.firstIndex(where: { $0.id == id }),
               targets[index].pick.isOriented, !isBusy else { return }
@@ -163,8 +186,17 @@ extension AppState {
             grid.size = size
         }
         if let spacing { grid.spacing = min(20, max(5, spacing)) }
-        if let angle { grid.angle = min(360, max(0, angle)) }
+        if let angle {
+            grid.angle = min(360, max(0, angle))
+            grid.angleMode = .manual
+        }
         if let curved, grid.size > 1 { grid.curved = curved }
+        applyGrid(grid, to: index, syncNow: size != nil || curved != nil)
+    }
+
+    // Stores an edited grid and starts its validation by the engine.
+    private func applyGrid(_ grid: GridSettings, to index: Int, syncNow: Bool) {
+        let id = targets[index].id
         guard grid != targets[index].grid else { return }
         cancel(.grid(id))
         dismissIssue(.grid(id))
@@ -172,11 +204,73 @@ extension AppState {
         dirty = true
         // A drag sends nothing until mouse-up. The debounce also covers
         // accessibility and keyboard changes that have no editing callback.
-        if size != nil || curved != nil { syncGrid(id, snap: false) }
+        if syncNow { syncGrid(id, snap: false) }
         else if draggingGrid != id { syncGrid(id, snap: false, delay: .milliseconds(160)) }
     }
 
+    // The setter of the coil angle slider. The knob rests on the 5° step nearest the true angle, so
+    // only a move to a different step is an edit. Layout and redraws therefore never replace an
+    // angle that the engine resolved, which is rarely a multiple of 5°.
+    func setCoilAngle(_ id: UUID, fromSlider value: Double) {
+        guard let target = targets.first(where: { $0.id == id }) else { return }
+        let tick = CoilAngle.tick(value)
+        guard tick != CoilAngle.tick(target.grid.angle) else { return }
+        editGrid(id, angle: tick)
+    }
+
+    // Turns the coil handle across the local gyrus and lets the engine confirm the angle.
+    // Without an id it acts on the open preview, or else on the selected target.
+    // It does nothing where the engine found no clear gyrus direction.
+    func alignCoilToGyrus(_ id: UUID? = nil) {
+        guard tmsMode, supportsGyrusAlignment, !isBusy else { return }
+        if id == nil, let preview {
+            guard preview.addingSize == nil, preview.angleMode != .gyrus,
+                  preview.pick?.validGyrusAngle != nil else { return }
+            requestPreview(GridSettings(size: 1, angleMode: .gyrus))
+            return
+        }
+        guard let index = targets.firstIndex(where: { $0.id == id ?? selectedTargetID }),
+              let angle = targets[index].pick.validGyrusAngle else { return }
+        var grid = targets[index].grid
+        // Show the engine's last reported gyrus angle at once. Its reply then fixes the exact angle.
+        grid.angle = angle
+        grid.angleMode = .gyrus
+        applyGrid(grid, to: index, syncNow: true)
+    }
+
+    // Turns the coil by half a turn, so the handle points the opposite way along the same line.
+    // The result is a manual angle. Without an id it acts on the open preview, or else on the
+    // selected target.
+    func flipCoil(_ id: UUID? = nil) {
+        guard tmsMode, !isBusy else { return }
+        if id == nil, let preview {
+            guard preview.addingSize == nil, preview.pick?.isOriented == true else { return }
+            requestPreview(GridSettings(size: 1, angle: CoilAngle.flipped(preview.coilAngle), angleMode: .manual))
+            return
+        }
+        guard let index = targets.firstIndex(where: { $0.id == id ?? selectedTargetID }),
+              targets[index].pick.isOriented else { return }
+        var grid = targets[index].grid
+        grid.angle = CoilAngle.flipped(grid.angle)
+        grid.angleMode = .manual
+        applyGrid(grid, to: index, syncNow: true)
+    }
+
+    // Sets the session preference for new targets. An open preview is picked again in the new mode,
+    // so the HUD shows the pose that Point, 3×3 and 5×5 will add. Existing targets keep their mode.
+    func setAutoAlignToGyrus(_ enabled: Bool) {
+        guard autoAlignToGyrus != enabled else { return }
+        autoAlignToGyrus = enabled
+        guard tmsMode, supportsGyrusAlignment, !isBusy, let preview, preview.addingSize == nil else { return }
+        if let pick = preview.pick {
+            guard pick.isOriented, (preview.angleMode == .gyrus) != enabled else { return }
+        }
+        requestPreview(GridSettings(size: 1, angleMode: enabled ? .gyrus : .manual))
+    }
+
     // Re-evaluates a modified grid (or snaps to the ROI peak) and reverts to the last valid grid on failure.
+    // The pick is made in the target's own angle mode. A gyrus-aligned target is therefore aligned
+    // again in the same call, also at the new centre after Snap to Peak.
     func syncGrid(_ id: UUID, snap: Bool, delay: Duration = .zero) {
         guard let study, let target = targets.first(where: { $0.id == id }),
               snap ? target.pick.region != "custom" : target.isEditing else { return }
@@ -184,7 +278,8 @@ extension AppState {
             let hit = SurfaceHit(ras: target.pick.ras, hemisphere: target.pick.hemisphere, vertex: target.pick.vertex)
             let result = try await bridge.pick(study, key: target.key, hit: snap ? nil : hit,
                                                peakInRegion: snap ? target.pick.region : nil,
-                                               threshold: target.threshold, grid: target.grid)
+                                               threshold: target.threshold, grid: target.grid,
+                                               angleMode: target.grid.angleMode.rawValue)
             guard space?.contains(result.gridPoints) == true else { throw PlanningError("Grid extends outside the T1.") }
             guard result.mapHash == target.pick.mapHash else { throw PlanningError("Source files changed. Reload the subject.") }
             guard result.region == target.pick.region, snap || result.ijk == target.pick.ijk else {
@@ -216,16 +311,5 @@ extension AppState {
             }
             dirty = true
         }
-    }
-}
-
-private extension GridSettings {
-    // Legacy engines return only flat nodes. Keep the checkbox and export in
-    // sync with what was actually evaluated, including after Snap to Peak.
-    func confirmed(by pick: PickResponse) -> Self {
-        var result = self
-        if size > 1 { result.curved = pick.curved == true }
-        if !pick.isOriented { result.angle = 0 }
-        return result
     }
 }

@@ -1,7 +1,7 @@
 """Full-head envelope and dependency-free (NumPy/SciPy) Surface Nets in scanner RAS."""
 
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 from itertools import product
 
 import numpy as np
@@ -218,6 +218,37 @@ class Skin:
     @cached_property
     def tree(self):
         return cKDTree(self.verts)
+
+    def vertex_ball(self, center, radius):
+        """Reuse the exact tree order for repeated searches on this Skin."""
+        return self._vertex_balls(tuple(center), radius)
+
+    @cached_property
+    def _vertex_balls(self):
+        tree = self.tree
+
+        # A 5x5 grid typically needs a seed, a patch and a disk per node.
+        # Cache only indices, with the lifetime of this mesh, never poses.
+        @lru_cache(maxsize=96)
+        def query(center, radius):
+            group = tree.query_ball_point(center, radius, return_sorted=False)
+            ids = np.fromiter(group, dtype=np.intp, count=len(group))
+            ids.flags.writeable = False
+            return ids
+
+        return query
+
+    @cached_property
+    def tri_tree(self):
+        """Face centroids for exact ray and nearest-triangle candidate searches."""
+        return cKDTree(self.verts[self.faces].mean(axis=1, dtype=np.float64))
+
+    @cached_property
+    def max_tri_radius(self):
+        # Every point on a triangle lies within its farthest corner's radius.
+        centers = self.tri_tree.data
+        return float(max(np.linalg.norm(self.verts[idx] - centers, axis=1).max(initial=0.)
+                         for idx in self.faces.T))
 
     @cached_property
     def concavity(self):

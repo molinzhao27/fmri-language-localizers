@@ -1,6 +1,7 @@
 """Real line protocol, cache invalidation, latency and the Swift decoding boundary."""
 from argparse import Namespace
 from contextlib import closing, redirect_stderr
+import csv
 from io import StringIO
 import json
 import os
@@ -128,6 +129,100 @@ class WorkerTests(unittest.TestCase):
         for reply in (discovery, self.load):
             self.assertIs(reply["has_v21_template"], template)
             self.assertIs(reply["can_build_native"], template and sys.platform == "darwin" and bool(shutil.which("swift")))
+
+    def test_gyrus_cold_warm_manual_flip_and_native_readback(self):
+        self.assertIs(self.load["supports_gyrus_alignment"], True)
+        worker = Pipe()
+        self.addCleanup(worker.close)
+        grid = {"trajectory": True, "curved": True, "size": 3, "spacing": 6.}
+        args = dict(self.args, map=plan.DEFAULT_MAP, peak_in_region="L-precentral", **grid)
+        auto = worker.run("pick", dict(args, angle_mode="gyrus"))
+        self.assertEqual(auto, worker.run("pick", dict(args, angle_mode="gyrus", angle=0.)))
+        self.assertEqual(auto, self.worker.run("pick", dict(args, angle_mode="gyrus")))
+        self.assertEqual((auto["alignment_status"], auto["contact_status"]), ("ok", "ok"))
+        self.assertEqual(auto["coil_angle"], auto["gyrus_angle"])
+        self.assertGreater(auto["gyrus_coherence"], .30)
+        self.assertGreater(auto["gyrus_sign_score"], .10)
+        self.assertNotEqual(round(auto["coil_angle"], 5), auto["coil_angle"])
+        flip = (auto["coil_angle"] + 180.) % 360.
+        manual = worker.run("pick", dict(args, angle_mode="manual", angle=flip))
+        self.assertEqual(manual["input_coil_angle"], flip)
+        self.assertEqual(manual["coil_angle"], flip)
+        self.assertEqual(manual["gyrus_angle"], auto["gyrus_angle"])
+        for a, b in zip(auto["grid_points"], reversed(manual["grid_points"]), strict=True):
+            self.assertEqual((a["i"], a["j"]), (-b["i"], -b["j"]))
+            np.testing.assert_allclose(a["ras"], b["ras"], atol=1e-10, rtol=0)
+            np.testing.assert_allclose(a["axes"], np.diag([-1., -1., 1.]) @ b["axes"], atol=1e-10, rtol=0)
+            self.assertAlmostEqual(a["value"], b["value"])
+            self.assertEqual(a["in_roi"], b["in_roi"])
+
+        selected = {k: auto[k] for k in ("key", "ras", "threshold", "region", "map_hash", "hemisphere",
+                                         "vertex", "surface_vertex")}
+        automatic = dict(selected, **grid, name="Gyrus", angle_mode="gyrus", expected_coil_angle=auto["coil_angle"])
+        flipped = dict(selected, **grid, name="Flipped", angle_mode="manual", angle=flip)
+        folder = self.tmp / "gyrus"
+        native = self.load["can_build_native"]
+        export = dict(self.args, out=str(folder), images_only=not native)
+        stale = dict(automatic, expected_coil_angle=flip)
+        error = worker.run("export", dict(export, request={"targets": [stale]}), error=True)
+        self.assertIn("Stale expected_coil_angle", error)
+        self.assertFalse(folder.exists())
+        self.assertFalse(folder.with_suffix(".zip").exists())
+        report = worker.run("export", dict(export, request={"targets": [automatic, flipped]}))
+        self.assertEqual(report["has_bsproj"], native)
+        raw = json.loads((folder / "plan.json").read_text())
+        self.assertEqual(len(raw["warnings"]), len(set(raw["warnings"])))
+        self.check_gyrus_tsv(folder, raw, (auto, manual))
+        if native:
+            self.assertEqual(v21.validate(folder)["grid_nodes"], 18)
+            project = v21._load_plan(folder)
+            with closing(v21._open_readonly(folder / v21.DRAFT)) as db:
+                parents = db.execute("SELECT * FROM ZTARGETNODE WHERE ZTYPE=2 ORDER BY Z_PK")
+                for parent, preview in zip(parents, (auto, manual), strict=True):
+                    self.assertEqual((parent["ZNODETWIST"], parent["ZCURVATURE"]), (0., 0.))
+                    center = project.world @ v21._read_transform(parent["ZPOSITION"])
+                    rows = db.execute("SELECT * FROM ZTARGETNODE WHERE ZPARENT=? ORDER BY ZINDEXY,ZINDEXX",
+                                      (parent["Z_PK"],))
+                    for row, node in zip(rows, preview["grid_points"], strict=True):
+                        m = center @ v21._read_transform(row["ZTRANSFORM"]) @ v21._read_transform(row["ZPOSITION"])
+                        np.testing.assert_allclose(m[:3, 3], node["ras"], atol=1e-10, rtol=0)
+                        np.testing.assert_allclose(m[:3, :3], np.asarray(node["axes"]).T, atol=1e-10, rtol=0)
+
+    def check_gyrus_tsv(self, folder, raw, previews):
+        legacy = ["grid", "column", "row", "R_mm", "A_mm", "S_mm", "aparc", "z", "in_functional_ROI",
+                  "brainsight_node", "unit", "value", "volume_value", "volume_in_ROI", "scalp_R_mm",
+                  "scalp_A_mm", "scalp_S_mm", "depth_mm", "traj_Zx", "traj_Zy", "traj_Zz", "envelope_residual_mm"]
+        angles = ["angle_mode", "coil_angle", "input_coil_angle", "gyrus_angle", "gyrus_coherence", "gyrus_trace",
+                  "gyrus_sign_score", "alignment_method", "alignment_status", "alignment_vertex",
+                  "alignment_hemisphere", "alignment_source"]
+        contact = ["trajectory_version", "contact_status", "angle_from_brain_deg", "tilt_deg",
+                   "min_skin_distance_mm", "disk_rise_mm"]
+        with (folder / "grid.tsv").open() as stream:
+            table = csv.DictReader(stream, delimiter="\t")
+            self.assertEqual(table.fieldnames, legacy + angles + ["local_coil_angle"] + contact +
+                             ["traj_Yx", "traj_Yy", "traj_Yz"])
+            rows = list(table)
+        self.assertEqual(len(rows), 18)
+        for k, preview in enumerate(previews):
+            grid = raw["grids"][k]
+            for record in (raw["selection"][k], raw["targets"][k], grid, grid["nodes"][4], preview["grid_points"][4]):
+                for field in angles + contact + ["axes", "scalp_ras", "depth_mm",
+                                                 "alignment_warnings", "contact_warnings"]:
+                    self.assertEqual(record[field], preview[field], field)
+            self.assertEqual(raw["selection"][k]["source_digest"], preview["map_hash"])
+            for row, node, sample in zip(rows[9*k:9*k + 9], grid["nodes"], preview["grid_points"], strict=True):
+                self.assertEqual(node, {key: sample[key] for key in node})
+                self.assertEqual(row["brainsight_node"], f"{grid['name']} ({node['i']+2},{node['j']+2})")
+                self.assertEqual(int(row["in_functional_ROI"]), int(sample["in_roi"]))
+                self.assertAlmostEqual(float(row["value"]), sample["value"])
+                for field in angles:
+                    self.assertEqual(row[field], str(preview[field]), field)
+                for field in contact:
+                    self.assertEqual(row[field], str(sample[field]), field)
+                np.testing.assert_array_equal([float(row[f"traj_Y{axis}"]) for axis in "xyz"], node["axes"][1])
+                angle = float(row["local_coil_angle"])
+                self.assertEqual(angle, sample["local_coil_angle"])
+                np.testing.assert_allclose(plan.trajectory_axes(node["axes"][2], angle), node["axes"], atol=1e-12)
 
     def test_worker_rejects_bad_overlay_options_before_retrying_same_output(self):
         folder = self.tmp / "overlay-retry"

@@ -343,6 +343,9 @@ func checkScene(_ state: AppState) async throws {
     try save(view.snapshot(), name: "both")
     try expect(scalp.geometry?.firstMaterial?.writesToDepthBuffer == false &&
                abs((scalp.geometry?.firstMaterial?.transparency ?? 0) - 0.35) < 1e-5, "Translucent skin")
+    // The point checks below turn a manual 0° coil to 90°. Auto-align starts on and would start the coil at the
+    // gyrus angle instead. The pick fixes the mode, so turn it off before the click.
+    state.autoAlignToGyrus = false
     let cortexStart = clock.now
     view.pick(at: p)
     let cortexElapsed = elapsedMS(cortexStart.duration(to: clock.now))
@@ -405,6 +408,7 @@ func checkScene(_ state: AppState) async throws {
     try expect(state.selectedTargetID == point.id && state.preview == nil, "Pin selection radius")
     state.deleteTarget(point.id)
     state.clearPreview()
+    try await checkHostedGyrusGuide(state, hit: firstHit, previewNode: previewNode, sync: sync)
     state.setSurface(.skin)
     state.triggerCamera(.face)
     try await Task.sleep(for: .milliseconds(330))
@@ -502,4 +506,97 @@ func checkScene(_ state: AppState) async throws {
     state.undoManager?.removeAllActions(withTarget: state)
     state.triggerCamera(.overview)
     print("Hosted viewer/TMS gating, ruler, camera persistence, cortex/skin, pin anchoring and validated voxel checks passed")
+}
+
+// The gyrus guide in the hosted 3D view. A manual 0° preview already shows the guide where the engine
+// found a gyrus direction. Turning auto-align on picks the open preview again at the gyrus angle, so the
+// handle lies on the long bar of the guide. The guide belongs to the cortex: it keeps its place in the
+// scene while Flip 180° turns the handle the other way and Align to gyrus turns it back. Auto-align is
+// off again at the end, so the checks after this one start from a manual 0° coil.
+@MainActor
+private func checkHostedGyrusGuide(_ state: AppState, hit: SurfaceHit, previewNode: SCNNode,
+                                   sync: () -> Void) async throws {
+    guard let pose = previewNode.childNode(withName: "trajectory", recursively: false),
+          let guide = pose.childNode(withName: "gyrusGuide", recursively: false),
+          let across = guide.childNode(withName: "gyrusPerpendicular", recursively: false),
+          let handle = pose.childNode(withName: "handle", recursively: false) else {
+        throw PlanningError("The preview trajectory lacks the gyrus guide or the coil handle")
+    }
+    try expect(state.supportsGyrusAlignment && !state.autoAlignToGyrus && state.preview == nil,
+               "The hosted gyrus guide check needs a gyrus-capable engine, auto-align off and no open preview")
+    // The world direction of the long bar of the guide, and the direction from the coil centre to the handle.
+    func acrossLine() -> SIMD3<Float> { simd_normalize(across.simdConvertVector(SIMD3(0, 1, 0), to: nil)) }
+    func handleLine() -> SIMD3<Float> { simd_normalize(handle.simdWorldPosition - pose.simdWorldPosition) }
+    func near(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ tolerance: Float = 1e-4) -> Bool { simd_distance(a, b) < tolerance }
+
+    state.pickCortex(hit)
+    try await settle(state, "manual preview for the gyrus guide")
+    sync()
+    guard let manual = state.preview, let manualPick = manual.pick, let gyrus = manualPick.validGyrusAngle else {
+        throw PlanningError("The hosted demo click has no gyrus angle · \(state.preview?.pick?.alignmentStatus ?? "no pick")")
+    }
+    try expect(manual.angleMode == .manual && manual.coilAngle == 0 && manualPick.angleMode == "manual" &&
+               !previewNode.isHidden && !pose.isHidden && !guide.isHidden,
+               "A manual 0° preview must still show the gyrus guide where the engine found a gyrus direction")
+    let guideOrigin = guide.simdWorldPosition
+    let guideLine = acrossLine()
+
+    state.setAutoAlignToGyrus(true)
+    try expect(state.autoAlignToGyrus && state.running.contains(.preview),
+               "Turning auto-align on must pick the open preview again")
+    try await settle(state, "gyrus-aligned preview")
+    sync()
+    guard let aligned = state.preview, let pick = aligned.pick, let resolved = pick.resolvedCoilAngle,
+          let status = pick.alignmentStatus, let coherence = pick.validGyrusCoherence, let tilt = pick.validTiltDeg else {
+        throw PlanningError("The aligned preview lacks the resolved angle, alignment status, coherence or tilt")
+    }
+    try expect(aligned.angleMode == .gyrus && pick.isGyrusMode && aligned.coilAngle == resolved &&
+               ["ok", "ambiguous_sign"].contains(status) && CoilAngle.isSame(resolved, gyrus) &&
+               pick.validGyrusAngle.map { CoilAngle.isSame($0, gyrus) } == true && coherence >= 0.30 && tilt <= 0.05,
+               "The aligned preview must use the gyrus angle of the manual preview · \(status) \(resolved)° \(gyrus)°")
+    try expect(aligned.gyrusGuide?.isPerpendicular == true && abs(aligned.gyrusGuide?.angle ?? .nan) < 1e-9,
+               "The aligned preview must draw the guide on the coil frame")
+    try expect(!guide.isHidden && near(acrossLine(), pick.axes[1].vectorF) && near(acrossLine(), -handleLine()),
+               "The handle of the aligned preview must lie on the long bar of the gyrus guide")
+    try expect(near(guide.simdWorldPosition, guideOrigin, 1e-3) && near(acrossLine(), guideLine),
+               "Auto-align moved the gyrus guide instead of the coil")
+    let alignedAxes = pick.axes
+    let alignedHandle = handleLine()
+
+    state.flipCoil()
+    try expect(state.running.contains(.preview), "Flip 180° must pick the preview again")
+    try await settle(state, "flipped preview")
+    sync()
+    guard let flipped = state.preview, let flippedPick = flipped.pick else { throw PlanningError("Flip 180° lost the preview") }
+    try expect(flipped.angleMode == .manual && !flippedPick.isGyrusMode && flipped.coilAngle == CoilAngle.flipped(resolved) &&
+               flippedPick.resolvedCoilAngle.map { CoilAngle.isSame($0, flipped.coilAngle) } == true,
+               "Flip 180° must give a manual preview at the opposite angle")
+    try expect(simd_distance(flippedPick.axes[0].vector, -alignedAxes[0].vector) < 1e-6 &&
+               simd_distance(flippedPick.axes[1].vector, -alignedAxes[1].vector) < 1e-6 &&
+               simd_distance(flippedPick.axes[2].vector, alignedAxes[2].vector) < 1e-9,
+               "Flip 180° must reverse the in-plane axes about the same coil axis")
+    try expect(!guide.isHidden && flipped.gyrusGuide?.isPerpendicular == true && near(handleLine(), -alignedHandle) &&
+               near(guide.simdWorldPosition, guideOrigin, 1e-3) && near(acrossLine(), guideLine),
+               "After Flip 180° the handle must point the other way while the gyrus guide stays in place")
+
+    state.alignCoilToGyrus()
+    try expect(state.running.contains(.preview), "Align to gyrus must pick the preview again")
+    try await settle(state, "realigned preview")
+    sync()
+    guard let realigned = state.preview, let realignedPick = realigned.pick else {
+        throw PlanningError("Align to gyrus lost the preview")
+    }
+    try expect(realigned.angleMode == .gyrus && realignedPick.isGyrusMode && CoilAngle.isSame(realigned.coilAngle, resolved) &&
+               zip(realignedPick.axes, alignedAxes).allSatisfy { simd_distance($0.vector, $1.vector) < 1e-6 },
+               "Align to gyrus must restore the automatic angle and coil frame")
+    try expect(!guide.isHidden && near(handleLine(), alignedHandle) && near(guide.simdWorldPosition, guideOrigin, 1e-3) &&
+               near(acrossLine(), guideLine), "Align to gyrus must turn the handle back onto the gyrus guide")
+
+    state.clearPreview()
+    state.setAutoAlignToGyrus(false)
+    sync()
+    try expect(previewNode.isHidden && !state.autoAlignToGyrus && state.running.isEmpty && state.preview == nil,
+               "The gyrus guide check must leave no preview and auto-align off")
+    print("Hosted gyrus guide · \(status) at \(String(format: "%.4f", resolved))° (coherence " +
+          "\(String(format: "%.2f", coherence)), tilt \(String(format: "%.4f", tilt))°) · flip and realign kept the guide in place")
 }

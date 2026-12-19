@@ -9,6 +9,8 @@ from nibabel.affines import apply_affine
 import numpy as np
 from scipy import ndimage as ndi
 from scipy.interpolate import RegularGridInterpolator
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 from brainsight_plan import LABELS, NAMES, Study, Volume, as_ras, cached, read_image, require
@@ -20,10 +22,8 @@ from brainsight_v21 import Mesh, SURFACE_NAMES
 _largest_mesh_component = brainsight_skin._largest_mesh_component
 
 
-def _compute_vertex_normals(verts: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Compute area-weighted unit outward vertex normals; flip winding if inward."""
-    v = np.asarray(verts, dtype=np.float64)
-    f = np.asarray(faces, dtype=np.int32).copy()
+def _area_weighted_normals(v, f):
+    """Unit vertex normals and the unnormalized face vectors used to weight them."""
     v0 = v[f[:, 0]]
     v1 = v[f[:, 1]]
     v2 = v[f[:, 2]]
@@ -35,6 +35,14 @@ def _compute_vertex_normals(verts: np.ndarray, faces: np.ndarray) -> tuple[np.nd
     lengths = np.linalg.norm(normals, axis=1, keepdims=True)
     lengths = np.where(lengths > 1e-12, lengths, 1.0)
     normals /= lengths
+    return normals, face_normals
+
+
+def _compute_vertex_normals(verts: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute area-weighted unit outward vertex normals; flip winding if inward."""
+    v = np.asarray(verts, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int32).copy()
+    normals, _ = _area_weighted_normals(v, f)
     # Flip normals and triangle winding if they point toward the mesh centroid.
     center = v.mean(axis=0)
     if float(np.mean(np.sum((v - center) * normals, axis=1))) < 0.0:
@@ -733,6 +741,173 @@ def rest_volume(study, deriv, seed):
     return Volume(key, data, (), tuple(files), study.hashes(files), info, float(data.max()))
 
 
+def _adjacency(mesh):
+    """Build a symmetric boolean graph so shared edges occur only once."""
+    if not hasattr(mesh, "_adjacency"):
+        a = mesh.faces.ravel()
+        b = mesh.faces[:, [1, 2, 0]].ravel()
+        graph = csr_matrix((np.ones(len(a), bool), (a, b)), shape=(len(mesh.mid),) * 2)
+        mesh._adjacency = graph.maximum(graph.T)
+    return mesh._adjacency
+
+
+def _alignment_geometry(mesh):
+    """Cache metric geometry on measured mid, or on native pial itself."""
+    if not hasattr(mesh, "_alignment_geometry"):
+        # Without an inner surface, mesh.mid is a synthetic display offset.
+        tree = mesh.tree if mesh.measured_mid else cKDTree(mesh.verts)
+        points = tree.data
+        normals, cross = _area_weighted_normals(points, mesh.faces)
+        # A cross product has twice the face area, shared among three vertices.
+        share = np.linalg.norm(cross, axis=1) / 6.
+        area = sum(np.bincount(ids, weights=share, minlength=len(points)) for ids in mesh.faces.T)
+        graph = _adjacency(mesh).astype(float)
+        rows = np.repeat(np.arange(len(points)), np.diff(graph.indptr))
+        graph.data[:] = np.linalg.norm(points[rows] - points[graph.indices], axis=1)
+        mesh._alignment_geometry = tree, normals.astype(np.float32), area, graph
+    return mesh._alignment_geometry
+
+
+def _handle_polarity(study, h, z, handle, warnings):
+    """Choose a sign using the unpitched head frame, or scanner RAS if unavailable."""
+    from brainsight_head import MAX_MSP_RMS
+
+    try:
+        frame = getattr(getattr(study, "head", None), "frame", None)
+    except ValueError:  # A small brain mask may not support a symmetry fit.
+        frame = None
+    if frame is not None and getattr(frame, "rms", 0.) > MAX_MSP_RMS:
+        frame = None
+    if frame is None:
+        right, anterior, superior = np.eye(3)
+        warnings.append("Head symmetry unavailable. Handle preference uses scanner RAS axes.")
+    else:
+        right = np.asarray(frame.x, dtype=float)
+        require(right.shape == (3,) and abs(np.linalg.norm(right) - 1.) < 1e-6 and abs(right[1]) < 1.,
+                "Invalid head symmetry axis")
+        anterior, superior = brainsight_skin.unpitched_axes(right)
+    side = -1. if h == "L" else 1.
+    pref = -anterior + .25 * side * right - .25 * superior
+    pref -= (pref @ z) * z
+    length = np.linalg.norm(pref)
+    score = float(handle @ (pref / length)) if length > 1e-12 else 0.
+    if score < 0. or (score == 0. and tuple(handle) < tuple(-handle)):
+        handle = -handle
+    if abs(score) < .10:
+        warnings.append("Gyrus handle polarity is ambiguous. Review the direction or flip by 180°.")
+    if handle @ anterior >= 0.:
+        warnings.append("The suggested handle points anteriorly. Review face and coil access.")
+    return handle, min(1., abs(score))
+
+
+def _alignment_site(study, p, site, region):
+    """Resolve the selected side and vertex without using the sign of scanner R."""
+    site = {} if site is None else site
+    require(isinstance(site, dict), "Invalid cortical selection")
+    h, vertex = site.get("hemisphere"), site.get("surface_vertex")
+    require(h in (None, "L", "R"), "Use hemisphere L or R")
+    if vertex is not None:
+        require(h is not None and isinstance(vertex, (int, np.integer)) and not isinstance(vertex, bool)
+                and vertex >= 0, "Invalid surface vertex or hemisphere")
+        vertex = int(vertex)
+    if site.get("vertex") is not None:
+        require(type(site["vertex"]) is int and site["vertex"] == vertex, "Stale clicked surface vertex")
+    if site.get("ras") is not None:
+        require(np.allclose(as_ras(site["ras"]), p, rtol=0., atol=1e-6), "Stale cortical selection")
+    if site.get("ijk") is not None:
+        require(tuple(site["ijk"]) == study.voxel(p), "Selection and voxel disagree")
+    region = region if region is not None else site.get("region")
+    if region is not None and region != "custom":
+        require(isinstance(region, str) and region.startswith(("L-", "R-")), "Invalid cortical region")
+        require(h is None or h == region[0], "Selection and region hemispheres disagree")
+        h = region[0]
+    if hasattr(study, "labels"):
+        label = NAMES.get(int(study.labels[study.voxel(p)]))
+        if label is not None:
+            require(h is None or h == label[0], "Selection and cortical label hemispheres disagree")
+            h = label[0]
+    return h, vertex
+
+
+def align_coil_to_gyrus(study, p_target, z_axis, *, site=None, region=None):
+    """Fit one handle line to a connected, ipsilateral 10 mm cortical patch."""
+    from brainsight_trajectory import _wrap_degrees, axes_from_normal
+
+    p = as_ras(p_target)
+    frame = axes_from_normal(z_axis, 0.)
+    x0, y0, z = frame
+    h, vertex = _alignment_site(study, p, site, region)
+    warnings = []
+    result = dict(gyrus_angle=None, gyrus_coherence=None, gyrus_trace=None, gyrus_sign_score=None,
+                  alignment_method="mid_normal_tensor_v1", alignment_status="unavailable",
+                  alignment_vertex=vertex, alignment_hemisphere=h, alignment_source=None,
+                  alignment_warnings=warnings)
+
+    def fallback(reason, status="unavailable"):
+        result["alignment_status"] = status
+        warnings.append(f"Gyrus alignment unavailable. {reason}")
+        return result
+
+    if h is None:
+        return fallback("No ipsilateral cortical label or selected hemisphere.")
+    if not hasattr(study, "hemispheres") or not _has_native_pial(study, h):
+        return fallback(f"No native {h} cortical surface.")
+    mesh = hemisphere(study, h)  # Preserve native topology and scanner alignment errors.
+    require(mesh.native, "Native cortical surface changed during selection. Reload.")
+    if mesh.files:
+        require(all(stamp is not None and study._input_stamps.get(path) == stamp
+                    for path, stamp in src.fingerprint(mesh.files).items()),
+                "Source files changed. Reload.")
+    if mesh.measured_mid:
+        averaged = mesh.mid_method in ("pial_white_average", "pial_white_mid")
+        result["alignment_source"] = "pial_white_mid" if averaged else "midthickness"
+    else:
+        result.update(alignment_source="pial", alignment_method="pial_normal_tensor_v1")
+    tree, normals, area, graph = _alignment_geometry(mesh)
+    if vertex is None:
+        vertex = int(tree.query(p)[1])
+        result["alignment_vertex"] = vertex
+    require(vertex < tree.n, f"Invalid {h} surface vertex {vertex}")
+    cortex = mesh.cortex_mask if mesh.cortex_mask is not None else mesh.labels != 0
+    if not cortex[vertex] or np.linalg.norm(tree.data[vertex] - p) > 3. + 1e-6:
+        return fallback("The selected site needs a cortical vertex within 3 mm.")
+
+    # A path of length <=10 mm cannot leave the Euclidean ball. Restrict the
+    # graph before Dijkstra to exclude the medial wall and disconnected banks.
+    ids = np.sort(tree.query_ball_point(tree.data[vertex], 10.))
+    ids = ids[cortex[ids]]
+    distance = dijkstra(graph[ids][:, ids], indices=np.searchsorted(ids, vertex), limit=10.)
+    keep = np.isfinite(distance)
+    ids, distance = ids[keep], distance[keep]
+    weights = area[ids] * np.exp(-distance**2 / 50.)
+    total = weights.sum()
+    require(total > 0. and np.isfinite(total), "Invalid cortical patch area")
+    n_eff = total**2 / (weights @ weights)
+    # Retain projection magnitude. Opposite walls reinforce the same line,
+    # while normals almost parallel to Z contribute very little evidence.
+    projected = normals[ids] @ frame[:2].T
+    tensor = projected.T @ (weights[:, None] * projected) / total
+    eigen, vectors = np.linalg.eigh(tensor)
+    trace = float(eigen.sum())
+    coherence = float(np.clip((eigen[1] - eigen[0]) / trace, 0., 1.)) if trace > 0. else 0.
+    result.update(gyrus_coherence=coherence, gyrus_trace=trace)
+    if n_eff < 10.:
+        return fallback("Fewer than 10 effective cortical samples.", "low_coherence")
+    if trace < .05:
+        return fallback("Projected cortical normals have too little energy (trace < 0.05).", "low_coherence")
+    if coherence < .30:
+        return fallback("Low coherence of the gyrus direction (< 0.30).", "low_coherence")
+
+    handle = vectors[:, -1] @ frame[:2]
+    handle, score = _handle_polarity(study, h, z, handle / np.linalg.norm(handle), warnings)
+    y = -handle
+    angle = _wrap_degrees(np.degrees(np.arctan2(-y @ x0, y @ y0)))
+    require(np.linalg.norm(axes_from_normal(z, angle)[1] - y) <= 1e-9, "Invalid gyrus handle rotation")
+    result.update(gyrus_angle=angle, gyrus_sign_score=score,
+                  alignment_status="ambiguous_sign" if score < .10 else "ok")
+    return result
+
+
 def _same_bank(mesh, vertex, candidates):
     """A spatial neighbour across a fold may be distant along the surface.
 
@@ -742,13 +917,7 @@ def _same_bank(mesh, vertex, candidates):
     nearest = mesh.tree.query(candidates)[1]
     if np.all(nearest == vertex):
         return np.ones(len(candidates), bool)
-    if not hasattr(mesh, "_adjacency"):
-        from scipy.sparse import csr_matrix
-        a = mesh.faces.ravel()
-        b = mesh.faces[:, [1, 2, 0]].ravel()
-        graph = csr_matrix((np.ones(len(a), bool), (a, b)), shape=(len(mesh.mid),) * 2)
-        mesh._adjacency = graph.maximum(graph.T)
-    graph = mesh._adjacency
+    graph = _adjacency(mesh)
     allowed = set(mesh.tree.query_ball_point(mesh.mid[vertex], 4.))
     pending = [vertex]
     found = {vertex}
@@ -855,7 +1024,11 @@ def locate(study, key, threshold, *, ras=None, peak=None, h=None, vertex=None, r
     warnings = []
     if h and _has_native_pial(study, h):
         mesh = hemisphere(study, h)
-        index = vertex if vertex is not None else int(mesh.tree.query(snapped)[1])
+        if vertex is not None:
+            index = vertex
+        else:
+            query_tree = mesh.tree if mesh.measured_mid else _alignment_geometry(mesh)[0]
+            index = int(query_tree.query(snapped)[1])
         surface_label = NAMES.get(int(mesh.labels[index]))
         # A task peak or slice pick is defined by its volume. Comparing it to a
         # bilateral overlay is optional, while rest and vertex picks stay strict.

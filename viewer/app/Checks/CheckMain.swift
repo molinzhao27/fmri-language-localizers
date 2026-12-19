@@ -36,6 +36,7 @@ struct CheckMain {
             try checkContracts(root, mesh: mesh, descriptor: descriptor)
             try checkExportOptions()
             try checkLandmarkFeedback()
+            try checkGyrusAlignment(root)
             try checkSurfaceBoundaries(root, mesh: mesh, descriptor: descriptor)
             try await checkStaleRequests()
             try await checkWorker(root)

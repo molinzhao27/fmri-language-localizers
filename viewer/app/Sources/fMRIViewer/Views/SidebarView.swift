@@ -363,6 +363,11 @@ private struct TargetList: View {
             if let blocker = state.planningBlocker {
                 Text(blocker).font(.caption).foregroundStyle(ViewerStyle.muted)
             }
+            // The preference applies to the next pick, so it stays reachable with no target selected.
+            // A selected coil target shows the same toggle beside its angle controls instead.
+            if state.supportsGyrusAlignment && state.selectedTarget?.pick.isOriented != true {
+                AutoAlignToggle().font(.callout)
+            }
             ForEach(state.targets) { target in
                 let selected = target.id == state.selectedTargetID
                 Button {
@@ -432,8 +437,12 @@ private struct TargetEditor: View {
                     .controlSize(.small)
             }
             if target.pick.isOriented {
-                GridSlider(label: "Coil angle", suffix: "°", value: target.grid.angle, bounds: 0...360, step: 5,
-                           id: target.id) { state.editGrid(target.id, angle: $0) }
+                // The only stepped coil control. Its knob rests on the 5° step nearest the true angle,
+                // and the label shows the true angle. Only a move to another step sets a manual angle.
+                GridSlider(label: "Coil angle", suffix: "°", value: target.grid.angle,
+                           bounds: CoilAngle.sliderBounds, step: CoilAngle.sliderStep,
+                           id: target.id) { state.setCoilAngle(target.id, fromSlider: $0) }
+                CoilAlignmentRow(target: target)
             }
             HStack {
                 Button("Snap to Peak") { state.syncGrid(target.id, snap: true) }
@@ -476,10 +485,111 @@ private struct GridSlider: View {
                 Spacer()
                 Text("\(Int(value.rounded()))\(suffix)")
             }
-            Slider(value: Binding(get: { value }, set: { set($0) }), in: bounds, step: step) { editing in
+            // The knob shows the nearest step, so a value between two steps never asks the slider to move it.
+            Slider(value: Binding(get: { CoilAngle.tick(value, in: bounds, step: step) }, set: { set($0) }),
+                   in: bounds, step: step) { editing in
                 state.setGridEditing(editing, id: id)
             }
             .accessibilityLabel(label)
+        }
+    }
+}
+
+// The session preference for new targets. It changes no existing target.
+private struct AutoAlignToggle: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        Toggle("Auto-align to gyrus", isOn: Binding(get: { state.autoAlignToGyrus },
+                                                    set: { state.setAutoAlignToGyrus($0) }))
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+            .help("A new target starts with the coil handle (−Y) turned across the local gyrus at 90°. Targets that already exist keep their angle.")
+    }
+}
+
+// Sits right below the coil angle slider: the auto-align preference, Align and Flip 180°, and a
+// short readout of how the angle was chosen, the gyrus coherence, the scalp tilt and any notices.
+private struct CoilAlignmentRow: View {
+    @Environment(AppState.self) private var state
+    let target: TargetPlan
+
+    var body: some View {
+        let supported = state.supportsGyrusAlignment
+        VStack(alignment: .leading, spacing: 5) {
+            // One row where the sidebar is wide enough for it, otherwise the buttons go below the toggle.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) {
+                    if supported { AutoAlignToggle().fixedSize() }
+                    Spacer(minLength: 6)
+                    buttons(supported)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    if supported { AutoAlignToggle() }
+                    buttons(supported)
+                }
+            }
+            if supported, let readout = target.coilReadout {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(readout.lines) { CoilReadoutLine(line: $0, primary: $0 == readout.alignment) }
+                }
+                .help(readout.detail)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Coil alignment")
+                .accessibilityValue(readout.lines.map(\.text).joined(separator: ". "))
+            }
+        }
+    }
+
+    private func buttons(_ supported: Bool) -> some View {
+        HStack(spacing: 4) {
+            if supported {
+                let aligned = target.grid.angleMode == .gyrus
+                Button("Align") { state.alignCoilToGyrus(target.id) }
+                    .disabled(aligned || !target.canAlignToGyrus)
+                    .help(aligned ? "The engine already chose this angle from the local gyrus" :
+                            (target.canAlignToGyrus ? "Turn the coil handle (−Y) across the local gyrus at 90°" :
+                                "The engine found no clear gyrus direction at this point"))
+            }
+            Button("Flip 180°") { state.flipCoil(target.id) }
+                .help("Turn the coil half a turn, so the handle (−Y) and Forward +Y swap ends along the same line")
+        }
+        .controlSize(.small)
+        .fixedSize()
+    }
+}
+
+// One readout line: a symbol for its tone, then the text, which wraps in full.
+private struct CoilReadoutLine: View {
+    let line: CoilReadout.Line
+    let primary: Bool
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: symbol)
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            Text(line.text)
+                .foregroundStyle(primary || line.tone == .caution ? ViewerStyle.ink : ViewerStyle.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.system(size: 11))
+    }
+
+    private var symbol: String {
+        switch line.tone {
+        case .good: "checkmark.circle.fill"
+        case .note: "info.circle"
+        case .caution: "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var tint: Color {
+        switch line.tone {
+        case .good: ViewerStyle.good
+        case .note: ViewerStyle.muted
+        case .caution: ViewerStyle.caution
         }
     }
 }

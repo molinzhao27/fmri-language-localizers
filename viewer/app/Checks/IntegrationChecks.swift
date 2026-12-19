@@ -36,6 +36,31 @@ private struct ExportedPlan: Decodable {
     let grids: [Grid]
 }
 
+// The pose groups of one exported trajectory target in plan.json. They are kept apart from
+// ExportedPlan.Target, whose equality compares the native export with the images-only export.
+private struct ExportedGyrusPlan: Decodable {
+    struct Target: Decodable {
+        let ras: [Double]
+        let axes: [[Double]]
+        let scalp_ras: [Double]?
+        let depth_mm: Double?
+        let trajectory_method: String?
+        let trajectory_version: String?
+        let contact_status: String?
+        let tilt_deg: Double?
+        let angle_mode: String?
+        let input_coil_angle: Double?
+        let coil_angle: Double?
+        let gyrus_angle: Double?
+        let alignment_method: String?
+        let alignment_status: String?
+        let hemisphere: String?
+        let surface_vertex: Int?
+    }
+    let targets: [Target]
+    let warnings: [String]
+}
+
 // The engine writes every digest as 64 lowercase hexadecimal characters.
 private func isSHA256(_ value: String) -> Bool {
     value.utf8.count == 64 && value.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
@@ -170,6 +195,9 @@ func checkIntegration(_ root: URL) async throws {
     print(String(format: "Warm task pick median %.2f ms, maximum %.2f ms", times.sorted()[6], times.max()!))
     try expect(times.sorted()[6] < 50, "Warm worker missed the 50 ms median target")
 
+    // The checks below turn a manual 0° point to 90° and compare it with the 0° pick above. Auto-align
+    // would start the point at the gyrus angle, so keep it off here. checkLiveGyrusAlignment covers it.
+    state.autoAlignToGyrus = false
     state.pickCortex(hit)
     try expect(state.preview?.hit == hit && state.preview?.pick == nil, "Immediate feedback")
     try await settle(state, "first click")
@@ -250,6 +278,7 @@ func checkIntegration(_ root: URL) async throws {
     try expect(state.canExport, "Verification · \(state.landmarkIssue ?? state.checkError ?? "unknown")")
     state.setSurface(.cortex)
     state.setViewMode(.surface3D)
+    try await checkLiveGyrusAlignment(state, bridge: bridge, study: study, key: key, hit: hit, manual: warm, root: root)
     state.pickCortex(hit)
     state.setThreshold(8)
     try await settle(state, "stale click")
@@ -439,6 +468,178 @@ private func checkFunctionalOverlays(explicit: ExportRequestPayload, result: Exp
     try expect(functional(allPlan) == maps && allPlan.images == plan.images,
                "Export all and the explicit extra map produced different overlays or images")
     print("Extra functional maps passed ·", maps.count, "maps with one explicit extra and the same with export all")
+}
+
+// The automatic coil angle against the live engine. With auto-align on, a click previews the coil at the
+// gyrus angle with a flush scalp contact. A committed point keeps gyrus mode. Flip 180° and a manual angle
+// make it manual, and Align to gyrus restores the automatic pose. The aligned point then exports with its
+// reviewed angle and surface vertex, and the engine refuses a stale angle or vertex. `manual` is the
+// engine's 0° pick of the same click. The earlier targets and selection stay as they were, and auto-align
+// is off again at the end.
+@MainActor
+private func checkLiveGyrusAlignment(_ state: AppState, bridge: EngineBridge, study: StudyContext, key: String,
+                                     hit: SurfaceHit, manual: PickResponse, root: URL) async throws {
+    try expect(state.loaded?.supportsGyrusAlignment == true && state.supportsGyrusAlignment,
+               "The live engine must report supports_gyrus_alignment")
+    let earlier = state.targets.map(\.id)
+    let selected = state.selectedTargetID
+    state.autoAlignToGyrus = true
+    state.pickCortex(hit)
+    try await settle(state, "gyrus preview")
+    guard let preview = state.preview, let pick = preview.pick, let coil = pick.resolvedCoilAngle,
+          let gyrus = pick.validGyrusAngle, let coherence = pick.validGyrusCoherence, let status = pick.alignmentStatus,
+          let tilt = pick.validTiltDeg, let depth = pick.validDepthMM, let scalp = pick.scalpRAS,
+          let nearest = pick.minSkinDistanceMm, let rise = pick.validDiskRiseMm else {
+        throw PlanningError("The gyrus preview lacks its angle, fit, contact or depth · " +
+                            (state.preview?.pick?.alignmentStatus ?? "no pick"))
+    }
+    print("Live gyrus pick ·", status, String(format: "coil %.6f°, coherence %.3f, tilt %.4f°, depth %.2f mm, " +
+                                               "nearest skin %.2f mm, disk rise %.2f mm", coil, coherence, tilt, depth, nearest, rise))
+    try expect(pick.angleMode == "gyrus" && pick.isGyrusMode && preview.angleMode == .gyrus && preview.coilAngle == coil,
+               "The preview must keep the exact gyrus-mode angle of the engine")
+    try expect(["ok", "ambiguous_sign"].contains(status) && CoilAngle.isSame(coil, gyrus) && coherence >= 0.30 &&
+               ["mid_normal_tensor_v1", "pial_normal_tensor_v1"].contains(pick.alignmentMethod ?? ""),
+               "The demo click needs an accepted gyrus fit · \(status), method \(pick.alignmentMethod ?? "none")")
+    try expect(pick.trajectoryVersion == "skin_ray_v2" && pick.contactStatus == "ok" && pick.trajectoryMethod == "scalp_normal" &&
+               tilt < 0.05 && nearest <= depth + 1e-9 && depth - nearest <= 1.0 + 1e-9,
+               "The gyrus preview needs a flush skin_ray_v2 contact within 1 mm of the nearest skin")
+    try expect(simd_distance(scalp.vector, pick.ras.vector + depth * pick.axes[2].vector) < 1e-4,
+               "scalp_ras must lie on the coil axis at depth_mm")
+    // The coil angle turns the frame about the coil axis only, so the contact is the one of the 0° pick.
+    let turned = GridSettings(angle: coil).rotatedAxes(manual.axes, from: 0, angleSign: manual.angleSign ?? 1)
+    try expect(pick.ras == manual.ras && manual.scalpRAS.map { simd_distance($0.vector, scalp.vector) < 1e-6 } == true &&
+               zip(pick.axes, turned).allSatisfy { simd_distance($0.vector, $1.vector) < 1e-6 },
+               "The gyrus pick must turn the 0° frame about the same axis and keep its contact")
+
+    state.addPreviewTarget(size: 1)
+    guard state.targets.count == earlier.count + 1, let target = state.selectedTarget, target.id == state.targets.last?.id else {
+        throw PlanningError("The gyrus point was not added directly")
+    }
+    try expect(target.grid.angleMode == .gyrus && target.grid.angle == coil && !target.isEditing && target.pick.isGyrusMode &&
+               target.canAlignToGyrus && target.gyrusGuide?.isPerpendicular == true,
+               "A committed point must keep the gyrus angle and mode of the preview")
+    let sent = target.payload
+    try expect(sent.angle_mode == "gyrus" && sent.angle == coil && sent.expected_coil_angle == coil &&
+               sent.surface_vertex != nil && sent.surface_vertex == target.pick.surfaceVertex && sent.trajectory && !sent.curved,
+               "The gyrus point payload must carry angle_mode, the reviewed angle and the surface vertex")
+    let alignedAxes = target.pick.axes
+
+    state.flipCoil(target.id)
+    try expect(state.running.contains(.grid(target.id)), "Flip 180° must validate the point")
+    try await settle(state, "flip the gyrus point")
+    guard let flipped = state.targets.first(where: { $0.id == target.id }) else { throw PlanningError("Flip 180° lost the point") }
+    try expect(flipped.grid.angleMode == .manual && flipped.grid.angle == CoilAngle.flipped(coil) && !flipped.isEditing &&
+               !flipped.pick.isGyrusMode && flipped.pick.resolvedCoilAngle.map { CoilAngle.isSame($0, flipped.grid.angle) } == true,
+               "Flip 180° must make the point manual at the opposite angle")
+    try expect(simd_distance(flipped.pick.axes[0].vector, -alignedAxes[0].vector) < 1e-6 &&
+               simd_distance(flipped.pick.axes[1].vector, -alignedAxes[1].vector) < 1e-6 &&
+               simd_distance(flipped.pick.axes[2].vector, alignedAxes[2].vector) < 1e-9 &&
+               flipped.pick.scalpRAS == target.pick.scalpRAS && flipped.gyrusGuide?.isPerpendicular == true &&
+               flipped.payload.angle_mode == nil && flipped.payload.expected_coil_angle == nil && flipped.payload.surface_vertex == nil,
+               "Flip 180° must reverse the handle about the same axis and contact and export as a manual angle")
+
+    state.editGrid(target.id, angle: 45)
+    try expect(state.running.contains(.grid(target.id)), "A manual angle must validate the point")
+    try await settle(state, "manual angle on the gyrus point")
+    guard let turnedPoint = state.targets.first(where: { $0.id == target.id }) else { throw PlanningError("The manual angle lost the point") }
+    try expect(turnedPoint.grid.angleMode == .manual && turnedPoint.grid.angle == 45 && !turnedPoint.isEditing &&
+               turnedPoint.pick.angleMode == "manual" && turnedPoint.pick.resolvedCoilAngle == 45 &&
+               turnedPoint.pick.validGyrusAngle.map { CoilAngle.isSame($0, gyrus) } == true && turnedPoint.canAlignToGyrus,
+               "A manual angle must make the point manual and keep the engine's gyrus fit")
+
+    state.alignCoilToGyrus(target.id)
+    try expect(state.targets.first(where: { $0.id == target.id })?.grid.angleMode == .gyrus &&
+               state.running.contains(.grid(target.id)), "Align to gyrus must show gyrus mode at once and validate it")
+    try await settle(state, "align the point to the gyrus")
+    guard let realigned = state.targets.first(where: { $0.id == target.id }) else { throw PlanningError("Align to gyrus lost the point") }
+    try expect(realigned.grid.angleMode == .gyrus && realigned.pick.isGyrusMode && !realigned.isEditing &&
+               realigned.pick.resolvedCoilAngle == realigned.grid.angle && CoilAngle.isSame(realigned.grid.angle, coil) &&
+               zip(realigned.pick.axes, alignedAxes).allSatisfy { simd_distance($0.vector, $1.vector) < 1e-6 } &&
+               realigned.payload.angle_mode == "gyrus" && realigned.payload.expected_coil_angle == realigned.grid.angle,
+               "Align to gyrus must restore the automatic angle and frame of the point")
+
+    let full = try state.makePayload()
+    guard full.targets.count == earlier.count + 1, let entry = full.targets.first(where: { $0.name == realigned.name }) else {
+        throw PlanningError("The export request lacks the gyrus point")
+    }
+    try expect(entry.angle_mode == "gyrus" && entry.angle == realigned.grid.angle &&
+               entry.expected_coil_angle == realigned.grid.angle && entry.surface_vertex == realigned.pick.surfaceVertex &&
+               full.targets.filter { $0.angle_mode != nil }.count == 1,
+               "Only the gyrus point may carry angle_mode, with its reviewed angle and surface vertex")
+    let native = state.loaded?.nativeExport == true
+    let single = ExportRequestPayload(t1_sha256: full.t1_sha256, targets: [entry], landmarks: full.landmarks)
+    let result = try await bridge.exportProject(study, payload: single, out: root.appendingPathComponent("gyrus-export"),
+                                                imagesOnly: !native)
+    try expect(AppState.exportModeIssue(result, imagesOnly: !native) == nil && result.summary.targets == 1 &&
+               result.summary.landmarks == full.landmarks.count, "Gyrus point export mode or summary")
+    let folder = URL(fileURLWithPath: result.folder)
+    let saved = try JSONDecoder().decode(ExportedGyrusPlan.self, from: Data(contentsOf: folder.appendingPathComponent("plan.json")))
+    guard saved.targets.count == 1, let pose = saved.targets.first, let savedScalp = pose.scalp_ras,
+          let savedDepth = pose.depth_mm, pose.axes.count == 3 else {
+        throw PlanningError("plan.json lacks the exported gyrus pose")
+    }
+    try expect(pose.angle_mode == "gyrus" && pose.input_coil_angle == 0 &&
+               pose.coil_angle.map { CoilAngle.isSame($0, realigned.grid.angle) } == true &&
+               pose.gyrus_angle.map { CoilAngle.isSame($0, realigned.grid.angle) } == true &&
+               pose.alignment_status == realigned.pick.alignmentStatus && pose.alignment_method == realigned.pick.alignmentMethod,
+               "plan.json must record gyrus mode, a zero input angle and the reviewed coil angle")
+    try expect(pose.trajectory_version == "skin_ray_v2" && pose.contact_status == "ok" && pose.trajectory_method == "scalp_normal" &&
+               (pose.tilt_deg ?? .infinity) < 0.05 &&
+               simd_distance(savedScalp.vector, pose.ras.vector + savedDepth * pose.axes[2].vector) < 1e-4,
+               "plan.json must record a flush skin_ray_v2 contact on the coil axis")
+    try expect(simd_distance(pose.ras.vector, realigned.pick.ras.vector) < 1e-6 &&
+               zip(pose.axes, realigned.pick.axes).allSatisfy { simd_distance($0.vector, $1.vector) < 1e-6 } &&
+               realigned.pick.scalpRAS.map { simd_distance($0.vector, savedScalp.vector) < 1e-6 } == true &&
+               pose.hemisphere == realigned.pick.hemisphere && pose.surface_vertex == realigned.pick.surfaceVertex,
+               "plan.json must hold the reviewed pose and surface vertex")
+    // Each alignment and contact sentence of the point reaches the plan warnings, prefixed with its target.
+    let sentences = (realigned.pick.alignmentWarnings ?? []) + (realigned.pick.contactWarnings ?? [])
+    for sentence in sentences {
+        try expect(saved.warnings.contains { $0.hasPrefix("Target 1 (") && $0.hasSuffix("): \(sentence)") },
+                   "plan.json warnings omit “\(sentence)”")
+    }
+    if native {
+        let file = try folder.appendingPathComponent("DRAFT.bsproj").resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        try expect(result.hasBsproj && file.isRegularFile == true && (file.fileSize ?? 0) > 0, "Missing or empty gyrus point draft")
+    }
+    print("Gyrus point export ·", native ? "Brainsight 2.6b draft" : "images only",
+          "· plan.json keeps gyrus mode, the reviewed angle and \(sentences.count) prefixed alignment or contact warnings")
+
+    // The engine fits the handle again at export and refuses an angle or a vertex that nobody reviewed.
+    var staleAngle = entry
+    staleAngle.expected_coil_angle = CoilAngle.normalized(entry.angle + 0.01)
+    var staleVertex = entry
+    staleVertex.surface_vertex = (entry.surface_vertex ?? 0) + 1
+    let wrongAngle = ExportTargetPayload(name: entry.name, key: entry.key, region: entry.region, ras: entry.ras,
+                                         threshold: entry.threshold, size: entry.size, spacing: entry.spacing,
+                                         angle: CoilAngle.normalized(entry.angle + 0.01), curved: entry.curved,
+                                         trajectory: entry.trajectory, allow_below_threshold: entry.allow_below_threshold,
+                                         map_hash: entry.map_hash, hemisphere: entry.hemisphere, vertex: entry.vertex,
+                                         angle_mode: entry.angle_mode, surface_vertex: entry.surface_vertex)
+    let refusals = [(staleAngle, "Stale expected_coil_angle. Review the automatic angle again."),
+                    (staleVertex, "Surface vertex changed during export. Re-pick the target."),
+                    (wrongAngle, "For angle_mode 'gyrus', angle must be zero or match the resolved coil_angle.")]
+    for (n, (stale, text)) in refusals.enumerated() {
+        let request = ExportRequestPayload(t1_sha256: full.t1_sha256, targets: [stale], landmarks: full.landmarks)
+        var refusal: String?
+        do {
+            _ = try await bridge.exportProject(study, payload: request, out: root.appendingPathComponent("gyrus-stale-\(n + 1)"),
+                                               imagesOnly: true)
+        } catch {
+            refusal = error.localizedDescription
+        }
+        try expect(refusal?.contains(text) == true, "The engine must refuse a stale gyrus target with “\(text)” · \(refusal ?? "it exported")")
+    }
+
+    state.deleteTarget(target.id)
+    state.undoManager?.removeAllActions(withTarget: state)
+    state.clearPreview()
+    state.autoAlignToGyrus = false
+    state.selectTarget(selected)
+    try await settle(state, "remove the gyrus point")
+    try expect(state.targets.map(\.id) == earlier && state.selectedTargetID == selected && state.preview == nil &&
+               !state.autoAlignToGyrus, "The gyrus checks must leave the earlier plan unchanged")
+    print("Live gyrus alignment passed · preview, point, Flip 180°, manual angle, Align to gyrus, export and three stale refusals")
 }
 
 func comparePoints(_ local: [GridPoint], _ remote: [GridPoint]) throws {

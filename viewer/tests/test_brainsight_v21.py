@@ -210,6 +210,50 @@ class BrainsightDraft(unittest.TestCase):
         np.testing.assert_array_equal(points[4], [14., 0., 19.])
         np.testing.assert_array_equal(points[-1], [14., 10., 29.])
 
+    def test_versioned_contact_tampering_on_target_grid_and_node(self):
+        target, grid = self.plan["targets"][0], self.plan["grids"][0]
+        axes = np.asarray(grid["axes"])  # Outward Z is scanner R, not scanner S.
+        grid["nodes"] = [
+            {"i": i, "j": j, "ras": (grid["ras"] + grid["spacing"] * (i * axes[0] + j * axes[1])).tolist()}
+            for j in range(-1, 2) for i in range(-1, 2)
+        ]
+        for entry in (target, grid, *grid["nodes"]):
+            entry.update(annotation_type="trajectory", axes=axes.tolist(), trajectory_method="scalp_normal",
+                         trajectory_version="skin_ray_v2", depth_mm=5.,
+                         scalp_ras=(entry["ras"] + 5. * axes[2]).tolist())
+        self.write_plan()
+        bs._load_plan(self.folder)
+        for entry in (target, grid, grid["nodes"][0]):
+            original = entry.copy()
+            for depth, delta, reason in (
+                (4.99, [5., 0., 0.], "Inconsistent scalp contact"),  # collinear, stale depth
+                (5., [4., 3., 0.], "Inconsistent scalp contact"),  # same length and positive dot
+                (5., [5., 8e-5, 8e-5], "Inconsistent scalp contact"),  # norm exceeds 1e-4
+                (0., [0., 0., 0.], "Invalid depth"),
+                (-5., [-5., 0., 0.], "Invalid depth"),
+                (None, [5., 0., 0.], "Invalid depth"),
+            ):
+                with self.subTest(name=entry.get("name", "node"), depth=depth, delta=delta):
+                    entry.update(depth_mm=depth, scalp_ras=(np.asarray(entry["ras"]) + delta).tolist())
+                    self.write_plan()
+                    with self.assertRaisesRegex(ValueError, reason):
+                        bs._load_plan(self.folder)
+                    entry.update(original)
+
+    def test_ray_tolerance_legacy_blend_and_estimated_depth(self):
+        ras, axes = np.zeros(3), np.eye(3)
+        exact = {"trajectory_method": "scalp_normal", "trajectory_version": "skin_ray_v2",
+                 "depth_mm": 5., "scalp_ras": [1e-4, 0., 5.]}
+        bs._check_contact(exact, "ray", ras, axes, "trajectory")
+        legacy = {"trajectory_method": "scalp_normal", "depth_mm": 5., "scalp_ras": [3., 0., 4.]}
+        bs._check_contact(legacy, "legacy", ras, axes, "trajectory")
+        with self.assertRaisesRegex(ValueError, "Inconsistent scalp contact"):
+            bs._check_contact(dict(legacy, depth_mm=4.), "legacy", ras, axes, "trajectory")
+        fallback = dict(exact, trajectory_method="brain_normal", scalp_ras=None)
+        bs._check_contact(fallback, "estimate", ras, axes, "trajectory")
+        with self.assertRaisesRegex(ValueError, "Missing scalp contact"):
+            bs._check_contact(dict(exact, scalp_ras=None), "ray", ras, axes, "trajectory")
+
     def test_rejects_unsupported_inputs(self):
         shifted = self.affine.copy()
         shifted[0, 3] += 2

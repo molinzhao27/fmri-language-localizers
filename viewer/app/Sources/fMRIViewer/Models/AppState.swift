@@ -73,6 +73,9 @@ final class AppState {
     var selectedTargetID: UUID?
     var dirty = false
     var draggingGrid: UUID?
+    // Session preference: a new target starts with its coil handle turned across the local gyrus.
+    // It lives in memory only and starts on with every launch. Change it with setAutoAlignToGyrus.
+    var autoAlignToGyrus = true
     @ObservationIgnored weak var undoManager: UndoManager?
 
     var landmarks = LandmarkEntry.rows()
@@ -111,6 +114,10 @@ final class AppState {
     }
 
     var isBusy: Bool { running.contains(.study) || running.contains(.export) }
+    // True when the loaded engine can resolve the coil angle itself (angle_mode "gyrus").
+    var supportsGyrusAlignment: Bool { loaded?.supportsGyrusAlignment == true }
+    // True when the next picked target asks the engine for the gyrus-aligned angle.
+    var autoAlignsNewTargets: Bool { autoAlignToGyrus && supportsGyrusAlignment }
     var hasUnsavedTargets: Bool { dirty && !targets.isEmpty }
 
     func cancel(_ channel: Channel) {
@@ -299,6 +306,7 @@ final class AppState {
             issues = []
             study = result.context
             study?.t1Sha256 = result.response.t1Sha256
+            study?.supportsGyrusAlignment = result.response.supportsGyrusAlignment == true
             subjects = result.options
             loaded = result.response
             meshes = result.meshes

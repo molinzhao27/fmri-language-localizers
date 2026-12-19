@@ -42,7 +42,8 @@ final class SceneMarkers {
         if grid.size > 1, let pick = preview.pick { points = grid.points(center: pick.ras, axes: pick.axes) }
         else { points = [] }
         previewNode.update(anchor: preview.markerRAS, pick: preview.pick, axes: preview.pick?.axes ?? [], points: points,
-                           grid: grid, color: .green, selected: true, surface: surface, meshes: meshes)
+                           grid: grid, color: .green, selected: true, surface: surface, meshes: meshes,
+                           guide: preview.gyrusGuide)
     }
 
     func updateTargets(_ plans: [TargetPlan], selected: UUID?, surface: SurfaceMode, meshes: MeshBundle? = nil) {
@@ -62,7 +63,7 @@ final class SceneMarkers {
             }
             node.update(anchor: plan.markerRAS, pick: plan.pick, axes: plan.axes, points: plan.points, grid: plan.grid,
                         color: active ? .selected : (plan.allowBelowThreshold ? .amber : .target), selected: active,
-                        surface: surface, meshes: meshes)
+                        surface: surface, meshes: meshes, guide: active ? plan.gyrusGuide : nil)
             previous[plan.id] = plan
         }
         self.selected = selected
@@ -85,7 +86,7 @@ final class SceneMarkers {
 
 // Flat unlit materials and shared unit spheres reused across markers.
 private enum MarkerColor: CaseIterable {
-    case selected, target, amber, green, insideROI, outsideROI, unknown, line, normal, field
+    case selected, target, amber, green, insideROI, outsideROI, unknown, line, normal, field, gyrus
 
     @MainActor func material() -> SCNMaterial {
         let rgb: Int = switch self {
@@ -99,6 +100,7 @@ private enum MarkerColor: CaseIterable {
         case .line: 0x243848
         case .normal: 0x496779
         case .field: 0x0079ad
+        case .gyrus: 0x7a3e9d
         }
         let material = SCNMaterial()
         material.lightingModel = .constant
@@ -134,15 +136,17 @@ private final class MarkerNode {
         root.addChildNode(pin)
     }
 
+    // `guide` is the gyrus direction to draw with the coil mark, or nil to draw none.
     func update(anchor: [Double], pick: PickResponse?, axes: [[Double]], points: [GridPoint],
-                grid: GridSettings, color: MarkerColor, selected: Bool, surface: SurfaceMode, meshes: MeshBundle?) {
+                grid: GridSettings, color: MarkerColor, selected: Bool, surface: SurfaceMode, meshes: MeshBundle?,
+                guide: GyrusGuide? = nil) {
         root.simdPosition = anchor.vectorF
         pin.isHidden = surface == .skin
         if pin.geometry !== color.sphere { pin.geometry = color.sphere }
         pin.simdScale = SIMD3(repeating: selected ? 1.35 : 1.1)
         if let pick, pick.isOriented {
             if trajectory == nil { trajectory = TrajectoryNode(parent: root) }
-            trajectory?.update(pick: pick, axes: axes, surface: surface, anchor: anchor.vectorF)
+            trajectory?.update(pick: pick, axes: axes, surface: surface, anchor: anchor.vectorF, guide: guide)
         } else {
             trajectory?.root.isHidden = true
         }
@@ -251,7 +255,7 @@ private struct GridWire {
 }
 
 private extension MarkerColor {
-    @MainActor static let cylinders: [MarkerColor: SCNCylinder] = Dictionary(uniqueKeysWithValues: [line, normal, field].map {
+    @MainActor static let cylinders: [MarkerColor: SCNCylinder] = Dictionary(uniqueKeysWithValues: [line, normal, field, gyrus].map {
         let cylinder = SCNCylinder(radius: 1, height: 1)
         cylinder.radialSegmentCount = 12
         cylinder.firstMaterial = $0.material()
@@ -263,11 +267,16 @@ private extension MarkerColor {
 
 // A single transform orients the complete coil indicator. The local +Y tip
 // and longer -Y handle turn about +Z without replacing any SceneKit geometry.
+// The handle is the dark bar that ends in a thick grip. Forward +Y is the blue bar that ends in a
+// cone. It is the forward axis of the coil frame, not a measured current or field direction.
+// The gyrus guide is a thin cross that stays with the cortex while the coil turns: its long line is
+// perpendicular to the local gyrus, where an aligned handle lies, and its short line runs along it.
 @MainActor
 private final class TrajectoryNode {
     let root = SCNNode()
     private let stem = SCNNode(geometry: MarkerColor.line.cylinder)
     private let contact = SCNNode(geometry: ring)
+    private let gyrusGuide = SCNNode()
     private static let ring: SCNTorus = {
         let ring = SCNTorus(ringRadius: 1.3, pipeRadius: 0.18)
         ring.ringSegmentCount = 32
@@ -303,13 +312,37 @@ private final class TrajectoryNode {
         let tip = SCNNode(geometry: Self.tip)
         tip.name = "fieldTip"
         tip.simdPosition.y = 5.9
-        for node in [stem, contact, handle, wings, forward, tip] { root.addChildNode(node) }
+        // A thick grip on the far end of the handle. Together with the cone on the forward end it
+        // makes the two ends of the Y bar impossible to confuse from any side.
+        let grip = SCNNode(geometry: MarkerColor.line.cylinder)
+        grip.name = "handleGrip"
+        grip.simdScale = SIMD3(0.66, 2.6, 0.66)
+        grip.simdPosition.y = -7.7
+        // The guide reaches past both ends of the coil mark, so it stays visible under an aligned coil.
+        gyrusGuide.name = "gyrusGuide"
+        gyrusGuide.isHidden = true
+        let across = SCNNode(geometry: MarkerColor.gyrus.cylinder)
+        across.name = "gyrusPerpendicular"
+        across.simdScale = SIMD3(0.12, 26, 0.12)
+        across.simdPosition.y = -1
+        let along = SCNNode(geometry: MarkerColor.gyrus.cylinder)
+        along.name = "gyrusAxis"
+        along.simdScale = SIMD3(0.12, 12, 0.12)
+        along.simdOrientation = simd_quatf(angle: .pi / 2, axis: SIMD3(0, 0, 1))
+        gyrusGuide.addChildNode(across)
+        gyrusGuide.addChildNode(along)
+        for node in [stem, contact, handle, wings, forward, tip, grip, gyrusGuide] { root.addChildNode(node) }
     }
 
     // Align the coil indicator to the engine's local frame and connect it to the cortex pin.
-    func update(pick: PickResponse, axes: [[Double]], surface: SurfaceMode, anchor: SIMD3<Float>) {
+    func update(pick: PickResponse, axes: [[Double]], surface: SurfaceMode, anchor: SIMD3<Float>, guide: GyrusGuide? = nil) {
         let normal = axes[2].vectorF
         root.simdOrientation = simd_quatf(simd_float3x3(columns: (axes[0].vectorF, axes[1].vectorF, normal)))
+        // The guide turns about +Z from the drawn coil frame to the frame of the gyrus-aligned coil.
+        gyrusGuide.isHidden = guide == nil
+        if let guide {
+            gyrusGuide.simdOrientation = simd_quatf(angle: Float(guide.angle * .pi / 180), axis: SIMD3(0, 0, 1))
+        }
         if surface != .cortex, let scalp = pick.scalpRAS, pick.validDepthMM != nil {
             // Keep the ring at the measured scalp contact, independent of the
             // visual anchor offset. Lift the bar just clear of the skin.

@@ -13,6 +13,7 @@ import argparse
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -30,8 +31,9 @@ import brainsight_sources as src
 from brainsight_catalog import THRESHOLD as DEFAULT_THRESHOLD
 from brainsight_v21 import GRID_ATOL
 from brainsight_trajectory import (
-    CorticalEnvelope, _compute_depth_mm, axes_from_normal as trajectory_axes,
-    brain_normal, curved_grid_nodes, optimize_trajectory, transport_frame,
+    DISK_WARNING, CorticalEnvelope, _compute_depth_mm, _wrap_degrees,
+    axes_from_normal as trajectory_axes, brain_normal, curved_grid_nodes,
+    optimize_trajectory, transport_frame,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +41,20 @@ DEFAULT_DERIV = Path(os.environ.get("BRAINSIGHT_DERIVATIVES", ROOT.parent / "fmr
 DEFAULT_MAP = "production/sprod_gt_evsem"
 # The planning cutoff differs from the web viewer's resting-state display default.
 DEFAULT_REST_THRESHOLD = .3
+ANGLE_MODES = ("manual", "gyrus")
+SITE_FIELDS = ("hemisphere", "vertex", "surface_vertex")
+# Alignment is solved once at the centre. Contacts are measured separately at each node.
+ANGLE_FIELDS = (
+    "angle_mode", "coil_angle", "input_coil_angle", "gyrus_angle", "gyrus_coherence",
+    "gyrus_trace", "gyrus_sign_score", "alignment_method", "alignment_status",
+    "alignment_vertex", "alignment_hemisphere", "alignment_source",
+)
+CONTACT_FIELDS = (
+    "trajectory_version", "contact_status", "angle_from_brain_deg", "tilt_deg",
+    "min_skin_distance_mm", "disk_rise_mm",
+)
+POSE_FIELDS = (*ANGLE_FIELDS, *CONTACT_FIELDS, "trajectory_method", "scalp_ras", "depth_mm",
+               "contact_warnings", "alignment_warnings")
 # Shared order of the planning menu and the batch export catalog.
 TASK_LABELS = {
     "production": "Production",
@@ -170,11 +186,29 @@ def as_ras(ras):
     return np.asarray(ras, dtype=float)
 
 
-def validate_grid(size, spacing, angle, curved=False, trajectory=False):
+def validate_angle_mode(angle_mode):
+    require(type(angle_mode) is str and angle_mode in ANGLE_MODES,
+            "angle_mode must be 'manual' or 'gyrus'")
+
+
+def same_coil_angle(angle, reference):
+    """Compare signed or wrapped degrees without rounding the reviewed twist."""
+    if not finite_number(angle) or not finite_number(reference):
+        return False
+    delta = math.remainder(float(angle) % 360. - float(reference) % 360., 360.)
+    # Allow for one rounding step at a full turn on the inclusive boundary.
+    return abs(delta) <= 1e-5 + math.ulp(360.)
+
+
+def validate_grid(size, spacing, angle, curved=False, trajectory=False, *, angle_mode="manual"):
+    validate_angle_mode(angle_mode)
     require(type(curved) is bool and type(trajectory) is bool, "curved and trajectory must be boolean")
     require(type(size) is int and size in (1, 3, 5) and finite_number(spacing) and 0 < spacing <= 30,
             "Use 1, 3 or 5 rows and spacing in (0, 30] mm")
     require(finite_number(angle), "Invalid grid angle")
+    if angle_mode == "gyrus":
+        require(trajectory, "angle_mode 'gyrus' requires trajectory=true")
+        require(angle == 0., "Use angle 0 or omit angle for angle_mode 'gyrus'")
     require(size > 1 or trajectory or angle == 0, "A single marker has no orientation. Use angle 0 or add a grid.")
 
 
@@ -262,28 +296,31 @@ def grid_frame(study, ijk, angle=0.0):
     return plane(study.brain, ijk, angle), "brain_mask_gradient_sigma9mm"
 
 
-def plan_geometry(study, ras, size, spacing, angle, curved=False, trajectory=False, *, preview=False):
+def plan_geometry(study, ras, size, spacing, coil_angle=0., curved=False, trajectory=False, *,
+                  angle_mode="manual", site=None, region=None, preview=False):
     """Recompute geometry from anatomy for both the interactive pick and the draft."""
-    validate_grid(size, spacing, angle, curved, trajectory)
+    validate_grid(size, spacing, coil_angle, curved, trajectory, angle_mode=angle_mode)
     curved = curved and size > 1
     pose = dict(curved=curved, trajectory=trajectory, trajectory_method="unoriented_marker",
-                scalp_ras=None, depth_mm=None)
+                scalp_ras=None, depth_mm=None, angle_mode=angle_mode)
     if trajectory:
         try:
-            pose.update(optimize_trajectory(study, ras, angle))
-        except ValueError:
-            if size > 1 or not preview:
+            pose.update(optimize_trajectory(study, ras, coil_angle, angle_mode=angle_mode,
+                                            site=site, region=region))
+        except ValueError as exc:
+            # A missing brain gradient can still be previewed as a point. Surface
+            # validation and stale-site errors must reach the caller unchanged.
+            if size > 1 or not preview or not str(exc).startswith("No clear boundary"):
                 raise
             pose.update(trajectory=False, axes=np.eye(3).tolist(), axes_method="unoriented_marker",
-                        trajectory_method="unoriented_marker",
+                        trajectory_method="unoriented_marker", angle_mode="manual",
                         geometry_fallback="No clear boundary for an automatic trajectory here; using point marker.")
-            angle = 0.0
         else:
             pose["axes_method"] = pose["trajectory_method"]
     elif size > 1 or preview:
         ijk = study.voxel(ras)
         try:
-            axes, method = grid_frame(study, ijk, angle)
+            axes, method = grid_frame(study, ijk, coil_angle)
         except ValueError:
             if size > 1:
                 raise
@@ -293,19 +330,44 @@ def plan_geometry(study, ras, size, spacing, angle, curved=False, trajectory=Fal
                 pose["depth_mm"] = _compute_depth_mm(study, ijk, axes[2])
         pose.update(axes=axes.tolist(), axes_method=method)
     if size > 1 or pose["trajectory"]:
-        pose["coil_angle"] = float(angle)
+        pose["input_coil_angle"] = float(coil_angle)
+        if not pose["trajectory"]:
+            pose["coil_angle"] = float(coil_angle)
     if size > 1 and (curved or pose["trajectory"]):
         pose["nodes"] = curved_grid_nodes(study, ras, pose["axes"], size, spacing,
                                           curved=curved, trajectory=pose["trajectory"], center=pose)
+    pose["warnings"] = geometry_warnings(pose, site=site)
     return pose
 
 
-# Flag missing scalp contacts, steep coil angles, or off-envelope curved grid nodes.
-def geometry_warnings(pose):
-    warnings = []
+def geometry_warnings(pose, *, site=None):
+    """Keep site, contact and alignment notices in order, including off-centre nodes."""
+    warnings = list(site.get("warnings", ())) if site is not None else []
     if pose.get("geometry_fallback"):
         warnings.append(pose["geometry_fallback"])
     nodes = pose.get("nodes", [pose])
+    raised = []
+    for location in (pose, *pose.get("nodes", ())):
+        # Keep the centre warning and each node's own record intact. Only
+        # condense off-centre disk warnings in the combined review list.
+        rise = location.get("disk_rise_mm")
+        off_center = location.get("i") or location.get("j")
+        for warning in location.get("contact_warnings", ()):
+            if off_center and rise is not None and warning == DISK_WARNING.format(rise):
+                raised.append(location)
+            else:
+                warnings.append(warning)
+        if pose.get("angle_mode") == "gyrus":
+            warnings.extend(location.get("alignment_warnings", ()))
+    if raised:
+        highest = max(raised, key=lambda node: node["disk_rise_mm"])
+        index = (highest["i"], highest["j"])
+        if len(raised) == 1:
+            warnings.append(f"Grid node {index}. " + DISK_WARNING.format(highest["disk_rise_mm"]))
+        else:
+            warnings.append(f"Skin rises more than 2 mm above the 28 mm tangent disk at {len(raised)} "
+                            f"off-centre grid nodes. Maximum rise {highest['disk_rise_mm']:.2f} mm "
+                            f"at node {index}. Review coil access.")
     if pose["trajectory"]:
         missing = sum(node.get("scalp_ras") is None for node in nodes)
         if missing:
@@ -316,7 +378,7 @@ def geometry_warnings(pose):
     off_surface = sum(abs(node.get("envelope_residual_mm") or 0.) > 1.5 for node in nodes)
     if off_surface:
         warnings.append(f"Curved grid deviates >1.5 mm from cortical envelope at {off_surface} node(s).")
-    return warnings
+    return list(dict.fromkeys(warnings))
 
 
 def grid_points(grid):
@@ -588,8 +650,9 @@ class Study:
 
     # Validate a candidate site and assemble its geometry, metadata, and run evidence.
     def draft(self, region, threshold, point=None, spacing=10.0, size=3, coil_angle=0.0,
-              allow_below_threshold=False, name=None, site=None, *, curved=False, trajectory=False):
-        validate_grid(size, spacing, coil_angle, curved, trajectory)
+              allow_below_threshold=False, name=None, site=None, *, curved=False, trajectory=False,
+              angle_mode="manual"):
+        validate_grid(size, spacing, coil_angle, curved, trajectory, angle_mode=angle_mode)
         validate_threshold(self.key, threshold)
         require(type(allow_below_threshold) is bool, "allow_below_threshold must be a boolean")
         auto = point is None
@@ -632,17 +695,19 @@ class Study:
         }
         if rest:
             item.update(r=value, projection=self.map_info["method"])
-        if site:
+        # Batch task peaks have no display site. Even manual trajectories can
+        # report an advisory gyrus fit from the native surfaces and cortex mask.
+        if site is not None or trajectory:
             from brainsight_cortex import display_files
             item["display_hash"] = self.hashes(display_files(self, self.key))
-            for field in ("hemisphere", "vertex", "surface_vertex", "surface_value", "snap_mm", "warnings", "in_seed",
+        if site is not None:
+            for field in (*SITE_FIELDS, "surface_value", "snap_mm", "in_seed",
                           "threshold_disagreement", "surface_label", "volume_label"):
                 item[field] = site[field]
         if allow_below_threshold:
             item["allow_below_threshold"] = True
-        item.update(plan_geometry(self, item["ras"], size, spacing, coil_angle, curved, trajectory))
-        if warnings := geometry_warnings(item):
-            item["warnings"] = [*item.get("warnings", []), *warnings]
+        item.update(plan_geometry(self, item["ras"], size, spacing, coil_angle, curved, trajectory,
+                                  angle_mode=angle_mode, site=site, region=region))
         if size > 1:
             for i, j, pt in grid_points(item):
                 try:
@@ -678,10 +743,17 @@ def grid_samples(study, item):
         if "nodes" in item:
             entry.update(item["nodes"][k])
         else:
-            centre = (i, j) == (0, 0)
-            entry.update(axes=item["axes"], scalp_ras=item.get("scalp_ras") if centre else None,
-                         depth_mm=item.get("depth_mm") if centre else None,
+            entry.update(axes=item["axes"], scalp_ras=None, depth_mm=None,
                          trajectory_method=item.get("trajectory_method", "unoriented_marker"))
+        if i == j == 0:
+            entry.update({k: item[k] for k in POSE_FIELDS if k in item})
+        if item.get("trajectory"):
+            # Transport preserves the centre's orientation along the surface,
+            # but the local zero-angle reference changes with the node normal.
+            _, y, z = np.asarray(entry["axes"])
+            x0, y0, _ = trajectory_axes(z)
+            entry["local_coil_angle"] = (item["coil_angle"] if i == j == 0 else
+                                         _wrap_degrees(np.degrees(np.arctan2(-y @ x0, y @ y0))))
         try:
             v = study.voxel(point)
         except ValueError:
@@ -859,7 +931,7 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
                    else "RESEARCH DRAFT. Requires independent review. No coil poses or registration."),
         "frame": "native NIfTI scanner RAS+ mm", "affine": study.ref.affine.tolist(),
         "source_affine": study.source_affine.tolist(), "source_shape": study.source_shape,
-        "resampled": study.resampled, "t1_sha256": study.refhash, "maps": [], "selection": items,
+        "resampled": study.resampled, "t1_sha256": study.refhash, "maps": [], "selection": [],
     }
     sources = set(study.inputs)
     expected = study.inputs_hash.copy()
@@ -874,7 +946,8 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
     def track_inputs(view, item=None):
         sources.update(view.map_files)
         expected.update(view.map_hash)
-        if view.map_info["map_kind"] == "rest" or (item is not None and "display_hash" in item):
+        if view.map_info["map_kind"] == "rest" or (
+                item is not None and ("display_hash" in item or item.get("trajectory"))):
             from brainsight_cortex import display_files
             files = display_files(view, view.key)
             display_hash = view.hashes(files)
@@ -915,6 +988,8 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
              "\tunit\tvalue\tvolume_value\tvolume_in_ROI"]
     if extended:
         nodes[0] += "\tscalp_R_mm\tscalp_A_mm\tscalp_S_mm\tdepth_mm\ttraj_Zx\ttraj_Zy\ttraj_Zz\tenvelope_residual_mm"
+        nodes[0] += "\t" + "\t".join((*ANGLE_FIELDS, "local_coil_angle", *CONTACT_FIELDS,
+                                      "traj_Yx", "traj_Yy", "traj_Yz"))
     done = set()
     custom_rois = {}
 
@@ -935,15 +1010,38 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
                 and np.isclose(view.z[p], item["volume_value"]), "Stale selection")
         validate_threshold(key, threshold)
         curved, trajectory = item.get("curved", False), item.get("trajectory", False)
-        expected_pose = plan_geometry(study, item["ras"], item["size"], item["spacing"],
-                                      item.get("coil_angle", 0.), curved, trajectory)
+        angle_mode = item.get("angle_mode", "manual")
+        site = None
+        if trajectory and any(k in item for k in SITE_FIELDS):
+            from brainsight_cortex import locate
+            # Reuse the explicit click (including vertex zero). For a slice
+            # pick the freshly located nearest vertex must still be the same.
+            require(all(k in item for k in SITE_FIELDS), "Incomplete surface selection")
+            site = locate(view, key, threshold, ras=item["ras"], region=region,
+                          h=item["hemisphere"], vertex=item["vertex"])
+            require(tuple(site["ijk"]) == p and all(site[k] == item[k] for k in SITE_FIELDS),
+                    "Stale surface selection")
+        input_angle = item.get("input_coil_angle", 0. if angle_mode == "gyrus" else item.get("coil_angle", 0.))
+        expected_pose = plan_geometry(view, item["ras"], item["size"], item["spacing"],
+                                      input_angle, curved, trajectory, angle_mode=angle_mode,
+                                      site=site, region=region)
         if "axes" in expected_pose:
-            require(np.allclose(item["axes"], expected_pose["axes"], rtol=0, atol=1e-6)
-                    and item["axes_method"] == expected_pose["axes_method"], "Stale grid axes")
+            require(same_coil_angle(item.get("coil_angle"), expected_pose["coil_angle"]),
+                    "Stale coil_angle. Review the orientation again.")
+            require(np.shape(item.get("axes")) == (3, 3)
+                    and np.allclose(item["axes"], expected_pose["axes"], rtol=0, atol=1e-6)
+                    and item.get("axes_method") == expected_pose["axes_method"], "Stale grid axes")
+        else:
+            require("axes" not in item and "coil_angle" not in item, "Unexpected orientation on a single marker")
         require(item.get("nodes") == expected_pose.get("nodes"), "Stale grid nodes")
         if trajectory:
-            require(all(item[k] == expected_pose[k] for k in ("scalp_ras", "depth_mm", "trajectory_method")),
+            require(all(item.get(k) == expected_pose.get(k) for k in POSE_FIELDS if k != "coil_angle"),
                     "Stale trajectory")
+        # Publish the fresh authoritative recomputation even when the reviewed angle was
+        # equivalent modulo a full turn or the input axes agreed within tolerance.
+        warnings = list(dict.fromkeys([*item.get("warnings", ()), *expected_pose["warnings"]]))
+        item = {**item, **expected_pose, "warnings": warnings}
+        plan["selection"].append(item)
         require(item.get("allow_below_threshold") is True or
                 (study.cortex[p] and float(view.z[p]) >= threshold and item["value"] >= threshold),
                 "Click within the highlighted functional ROI")
@@ -975,13 +1073,18 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
             overlay(roi_name, roi.astype(np.uint8), "roi", 0, 1)
         plan["warnings"].extend(f"Target {n} ({ident}): {w}" for w in item.get("warnings", []))
         annotation = "trajectory" if trajectory else "marker"
+        metadata = {k: item[k] for k in (POSE_FIELDS if trajectory else ANGLE_FIELDS) if k in item}
+        if site is not None:
+            metadata.update({k: site[k] for k in SITE_FIELDS})
         target = dict(name="DRAFT_" + ident, ras=item["ras"], roi=roi_name, annotation_type=annotation)
+        target.update(metadata)
         if trajectory:
-            target.update({k: item[k] for k in ("axes", "scalp_ras", "depth_mm", "trajectory_method")})
+            target["axes"] = item["axes"]
         plan["targets"].append(target)
         if item["size"] > 1:
             grid = {k: item[k] for k in ("size", "spacing", "axes", "ras", "axes_method")}
             grid.update(name="GRID_" + ident, annotation_type=annotation, curved=curved)
+            grid.update(metadata)
             if "nodes" in item:
                 grid["nodes"] = item["nodes"]
             plan["grids"].append(grid)
@@ -1002,6 +1105,10 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
                     row.extend("" if x is None else f"{x:.10g}"
                                for x in (*contact, sample["depth_mm"], *direction,
                                          sample.get("envelope_residual_mm")))
+                    forward = sample["axes"][1] if trajectory else [None] * 3
+                    row.extend("" if x is None else str(x) for x in (
+                        *(item.get(k) for k in ANGLE_FIELDS), sample.get("local_coil_angle"),
+                        *(sample.get(k) for k in CONTACT_FIELDS), *forward))
                 nodes.append("\t".join(row))
             grid_png(view, item, out / f"grid_{ident}.png", samples)
 
@@ -1046,6 +1153,7 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
     # Reopen every input, including surfaces used by batch exports without a display hash.
     plan["sources"] = {study.source_key(p): sha(p) for p in sorted(sources)}
     require(expected == plan["sources"], "Source files changed. Reload.")
+    plan["warnings"] = list(dict.fromkeys(plan["warnings"]))
     plan["images"] = {p.name: sha(p) for p in sorted(out.glob("*.nii"))}
     (out / "plan.json").write_text(json.dumps(plan, indent=2, allow_nan=False) + "\n")
     warning_block = ""
@@ -1115,6 +1223,14 @@ def main():
     parser.add_argument("--threshold", type=float, help="Defaults to z=3.1 or r=0.3")
     parser.add_argument("--size", type=int, choices=[1, 3, 5], default=3)
     parser.add_argument("--spacing", type=float, default=10)
+    parser.add_argument("--trajectory", action="store_true", help="Draft oriented batch targets")
+    parser.add_argument("--curved", action="store_true", help="Bend batch grids along the cortical envelope")
+    parser.add_argument("--angle", type=float, default=0., help="Manual batch grid or trajectory angle in degrees")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--angle-mode", choices=ANGLE_MODES, default="manual",
+                      help="Batch handle alignment. Gyrus mode enables trajectories.")
+    mode.add_argument("--align-gyrus", dest="angle_mode", action="store_const", const="gyrus",
+                      help="Shorthand for --angle-mode gyrus")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--reuse-landmarks", type=Path, help="plan.json with exactly matching T1 hash")
     parser.add_argument("--images-only", action="store_true")
@@ -1125,13 +1241,17 @@ def main():
         return
     if (args.overlay or args.all_overlays) and not args.region:
         parser.error("--overlay and --all-overlays require a batch export with --region")
+    if (args.trajectory or args.curved or args.angle or args.angle_mode == "gyrus") and not args.region:
+        parser.error("Batch geometry options require --region")
     marks = restore(study, args.reuse_landmarks) if args.reuse_landmarks else {}
     args.threshold = planning_threshold(args.map, args.threshold)
     study.select(args.map)
     if args.region:
         require(args.out, "Supply --out with --region")
         items = [
-            study.draft(r, args.threshold, spacing=args.spacing, size=args.size) for r in args.region
+            study.draft(r, args.threshold, spacing=args.spacing, size=args.size, coil_angle=args.angle,
+                        curved=args.curved, trajectory=args.trajectory or args.angle_mode == "gyrus",
+                        angle_mode=args.angle_mode) for r in args.region
         ]
         confirmed = [{"name": k, "ras": v, "verified": True, "source": "manual"} for k, v in marks.items()]
         print(export(study, items, confirmed, args.out, native=not args.images_only,

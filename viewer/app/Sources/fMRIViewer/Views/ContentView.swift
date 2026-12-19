@@ -100,6 +100,12 @@ enum ViewerStyle {
     static let warning = Color(.sRGB, red: 178.0/255, green: 24.0/255, blue: 43.0/255)
     // Dark amber for warnings that do not block export. It keeps a 5:1 contrast on white.
     static let caution = Color(.sRGB, red: 166.0/255, green: 90.0/255, blue: 0)
+    // Dark green for a confirmed state, such as a flush coil. It keeps a 5:1 contrast on white.
+    static let good = Color(.sRGB, red: 20.0/255, green: 122.0/255, blue: 62.0/255)
+    // The colours of the 3D coil mark: the handle bar, the forward tip and the gyrus guide.
+    static let coilHandle = Color(.sRGB, red: 0x24/255.0, green: 0x38/255.0, blue: 0x48/255.0)
+    static let coilForward = Color(.sRGB, red: 0, green: 0x79/255.0, blue: 0xad/255.0)
+    static let gyrusGuide = Color(.sRGB, red: 0x7a/255.0, green: 0x3e/255.0, blue: 0x9d/255.0)
 }
 
 // Floating error/warning banner with optional overlay retry.
@@ -145,6 +151,9 @@ private struct WorkArea: View {
                         if state.surface != .skin && state.placingLandmark == nil && state.meshes?.cortex.isEmpty == false {
                             MeasureBar().padding(10)
                         }
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if state.tmsMode, let legend = CoilLegend(state) { legend.padding(10) }
                     }
                     .overlay(alignment: .bottom) {
                         if state.tmsMode, let preview = state.preview {
@@ -240,6 +249,61 @@ private struct MeasureBar: View {
     }
 }
 
+// Names the parts of the 3D coil mark while one is on screen. The forward tip is the +Y axis of the
+// coil frame. Nothing here states a measured current or field direction.
+private struct CoilLegend: View {
+    let showsGyrus: Bool
+
+    // Nil while the scene shows no coil mark.
+    @MainActor init?(_ state: AppState) {
+        let preview = state.preview?.pick?.isOriented == true
+        guard preview || state.targets.contains(where: { $0.pick.isOriented }) else { return nil }
+        showsGyrus = state.preview?.gyrusGuide != nil || state.selectedTarget?.gyrusGuide != nil
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            item("Handle −Y") {
+                HStack(spacing: 0) {
+                    RoundedRectangle(cornerRadius: 1.5).fill(ViewerStyle.coilHandle).frame(width: 6, height: 6)
+                    Rectangle().fill(ViewerStyle.coilHandle).frame(width: 10, height: 3)
+                }
+            }
+            item("Forward +Y") {
+                HStack(spacing: 0) {
+                    Rectangle().fill(ViewerStyle.coilForward).frame(width: 9, height: 2.5)
+                    Image(systemName: "arrowtriangle.right.fill").font(.system(size: 8)).foregroundStyle(ViewerStyle.coilForward)
+                }
+            }
+            if showsGyrus {
+                item("Gyrus guide") {
+                    ZStack {
+                        Rectangle().fill(ViewerStyle.gyrusGuide).frame(width: 16, height: 1.5)
+                        Rectangle().fill(ViewerStyle.gyrusGuide).frame(width: 1.5, height: 8)
+                    }
+                }
+            }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(ViewerStyle.ink)
+        .padding(.horizontal, 9).frame(height: 26)
+        .background(.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ViewerStyle.divider))
+        .fixedSize()
+        .help(showsGyrus
+              ? "The thick dark bar is the coil handle, along −Y. The blue tip is Forward +Y, the forward axis of the coil frame. The long thin line of the gyrus guide is perpendicular to the local gyrus and the short one runs along it. An aligned coil has its handle on the long line."
+              : "The thick dark bar is the coil handle, along −Y. The blue tip is Forward +Y, the forward axis of the coil frame.")
+        .accessibilityElement(children: .combine)
+    }
+
+    private func item(_ label: String, @ViewBuilder swatch: () -> some View) -> some View {
+        HStack(spacing: 4) {
+            swatch().frame(width: 18, height: 10)
+            Text(label)
+        }
+    }
+}
+
 // Bottom HUD for an active cortical click to commit a point or TMS grid.
 private struct PreviewHUD: View {
     @Environment(AppState.self) private var state
@@ -257,12 +321,21 @@ private struct PreviewHUD: View {
                 }
                 VStack(alignment: .leading, spacing: 7) { readout; actions }
             }
+            // How the coil of this preview is turned and how it rests on the scalp.
+            if state.supportsGyrusAlignment, let coil = preview.coilReadout {
+                Text(coil.lines.map(\.text).joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(coil.needsReview ? ViewerStyle.caution : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(coil.detail)
+            }
             if let pick = preview.pick {
-                let messages = pick.notices(at: preview.threshold, clickedValue: preview.hit.value)
+                // The coil line above already carries the engine's sentences about alignment and contact.
+                let messages = preview.siteNotices
                 if control || !messages.isEmpty {
                     let reason = (pick.statistic ?? 0) < preview.threshold ? "Below threshold" : "Outside ROI"
                     Text(((control ? [reason] : []) + messages).joined(separator: " · "))
-                        .font(.caption).foregroundStyle(control || !(pick.warnings ?? []).isEmpty ? ViewerStyle.warning : Color.secondary)
+                        .font(.caption).foregroundStyle(control || !preview.siteWarnings.isEmpty ? ViewerStyle.warning : Color.secondary)
                 }
             }
         }

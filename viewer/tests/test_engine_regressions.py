@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -16,6 +17,7 @@ import zipfile
 import nibabel as nib
 import numpy as np
 from PIL import Image
+from scipy.spatial import cKDTree
 
 import brainsight_cortex as cortex
 import brainsight_pack as pack
@@ -23,6 +25,7 @@ import brainsight_phantom as phantom
 import brainsight_plan as plan
 import brainsight_sources as sources
 import brainsight_surface as bridge
+import brainsight_trajectory as trajectory
 import brainsight_v21 as v21
 
 FC = "rest/55b_L"
@@ -42,6 +45,217 @@ def args(root, **kwargs):
 def target(pick, **kwargs):
     return {**{k: pick[k] for k in ("key", "ras", "region", "threshold", "map_hash", "hemisphere", "vertex")},
             "size": 1, "angle": 0., "spacing": 10., **kwargs}
+
+
+def ribbon(profile, width=11):
+    """Triangulate a folded (A, S) profile along scanner R, at 1 mm intervals."""
+    verts = np.array([(i - width // 2, a, s) for a, s in profile for i in range(width)], float)
+    faces = np.array([tri for k in range(len(verts) - width) if k % width < width - 1
+                      for tri in ((k, k + 1, k + 1 + width), (k, k + 1 + width, k + width))])
+    return verts, faces
+
+
+class GyrusAlignment(unittest.TestCase):
+    """Exercise measured normals and metric graph distances on small analytic meshes."""
+
+    def mesh(self, points, faces, *, pial=None, measured=True):
+        pial = points if pial is None else pial
+        normals, _ = cortex._compute_vertex_normals(pial, faces)
+        return cortex.Hemisphere(pial, normals, faces, points, np.full(len(points), 1024),
+                                 cKDTree(points), (), True, measured, 1.,
+                                 mid_method="midthickness" if measured else None)
+
+    def fit(self, mesh, vertex=0, *, p=None, h="L", z=(0., 0., 1.), right=(1., 0., 0.)):
+        # Supply a known Z via the brain-normal fallback to isolate the handle
+        # fit, including the actual conversion from a rejected fit to 0°.
+        frame = None if right is None else SimpleNamespace(x=np.array(right))
+        head = SimpleNamespace(frame=frame, envelope=SimpleNamespace(full=False))
+        study = SimpleNamespace(head=head, hemispheres={h: mesh}, voxel=lambda _: (0, 0, 0))
+        if p is None:
+            p = mesh.mid[vertex]
+        site = {"hemisphere": h, "surface_vertex": vertex, "vertex": vertex}
+        return trajectory.optimize_trajectory(study, p, normal=z, angle_mode="gyrus", site=site)
+
+    def assert_fallback(self, pose, reason, status="low_coherence"):
+        self.assertEqual(pose["alignment_status"], status)
+        self.assertIsNone(pose["gyrus_angle"])
+        self.assertIsNone(pose["gyrus_sign_score"])
+        self.assertEqual(pose["coil_angle"], 0.)
+        np.testing.assert_allclose(pose["axes"], trajectory.axes_from_normal(pose["axes"][2]), atol=1e-12)
+        warnings = " ".join(pose["alignment_warnings"])
+        self.assertIn(reason, warnings)
+        self.assertIn("0° fallback", warnings)
+
+    def test_opposed_walls_reinforce_at_crown_and_wall_without_sulc(self):
+        profile = [(-1., s) for s in range(-5, 1)] + [(0., 0.)] + [(1., s) for s in range(0, -6, -1)]
+        points, faces = ribbon(profile)
+        # Deliberately rotate the pial fold 90°. Its normals and shading must
+        # not override the measured midthickness wall direction.
+        pial = points[:, [1, 0, 2]] * [-1., 1., 1.]
+        mesh = self.mesh(points, faces, pial=pial)
+        self.assertIsNone(mesh.sulc)
+        crown, wall, opposite = 6 * 11 + 5, 2 * 11 + 5, 10 * 11 + 5
+        for vertex in (crown, wall, opposite):
+            pose = self.fit(mesh, vertex)
+            self.assertEqual((pose["alignment_status"], pose["alignment_method"], pose["alignment_source"]),
+                             ("ok", "mid_normal_tensor_v1", "midthickness"))
+            self.assertAlmostEqual(pose["gyrus_coherence"], 1.)
+            self.assertGreater(pose["gyrus_trace"], .5)
+            self.assertAlmostEqual(pose["coil_angle"], 90.)
+            np.testing.assert_allclose(-np.asarray(pose["axes"][1]), [0., -1., 0.], atol=1e-12)
+            self.assertAlmostEqual(pose["gyrus_sign_score"], 1. / np.hypot(1., .25))
+        tree, normals, area, graph = cortex._alignment_geometry(mesh)
+        self.assertIs(tree, mesh.tree)
+        np.testing.assert_array_equal(normals[wall], -normals[opposite])
+        np.testing.assert_array_equal(normals[crown], [0., 0., 1.])
+        self.assertAlmostEqual(area.sum(), 120.)  # 10 mm across and 12 mm along the fold
+        self.assertAlmostEqual(graph[wall, wall + 12], np.sqrt(2.))
+        self.assertAlmostEqual(graph[wall + 12, wall], np.sqrt(2.))
+        mesh.sulc = np.linspace(0., 1., len(points))
+        self.assertEqual(self.fit(mesh, opposite), pose)
+
+    def test_isotropic_and_weakly_anisotropic_patches(self):
+        # Vertex 0 is a fivefold symmetry axis. Stretching one tangent
+        # gradually separates the eigenvalues through the 0.30 threshold.
+        unit, faces = cortex._icosphere(2)
+        x, _, z = trajectory.axes_from_normal(unit[0])
+        for stretch in (1., 1.4, 1.5):
+            with self.subTest(stretch=stretch):
+                points = 2. * (unit + (stretch - 1.) * np.outer(unit @ x, x))
+                pose = self.fit(self.mesh(points, faces), z=z)
+                self.assertGreater(pose["gyrus_trace"], .5)
+                if stretch == 1.5:
+                    self.assertGreater(pose["gyrus_coherence"], .30)
+                    self.assertEqual(pose["alignment_status"], "ok")
+                else:
+                    self.assertLess(pose["gyrus_coherence"], .30)
+                    if stretch == 1.:
+                        self.assertAlmostEqual(pose["gyrus_coherence"], 0., places=7)
+                    else:
+                        self.assertGreater(pose["gyrus_coherence"], .25)
+                    self.assert_fallback(pose, "coherence")
+
+    def test_weak_projected_normals_and_too_few_samples(self):
+        for energy in (0., .049, .051):
+            slope = np.sqrt(energy / (1. - energy))
+            mesh = self.mesh(*ribbon([(y, slope * y) for y in range(7)]))
+            pose = self.fit(mesh)
+            # Normalizing tangent projections would turn this tiny signal
+            # into a spurious high-energy, perfectly coherent result.
+            self.assertAlmostEqual(pose["gyrus_trace"], energy)
+            self.assertAlmostEqual(pose["gyrus_coherence"], 1. if slope else 0.)
+            if energy < .05:
+                self.assert_fallback(pose, "energy")
+            else:
+                self.assertEqual(pose["alignment_status"], "ok")
+        # Twelve vertices, but the unequal incident areas reduce the effective
+        # count below ten. Merely counting the vertices would accept the fit.
+        tiny = self.mesh(*ribbon([(0., s) for s in range(3)], width=4))
+        pose = self.fit(tiny)
+        self.assertAlmostEqual(pose["gyrus_trace"], 1.)
+        self.assert_fallback(pose, "10 effective")
+
+    def test_disconnected_bank_and_geodesically_distant_fold_are_excluded(self):
+        # Turn back after 6 mm. The end of this strip comes within 3 mm
+        # of the anchor, but reaching it along the strip takes 13 mm.
+        profile = [(0, s) for s in range(7)] + [(1, 6)] + [(2, s) for s in range(6, 0, -1)]
+        points, faces = ribbon(profile)
+        reference = self.fit(self.mesh(points, faces), 5)
+        self.assertEqual(reference["alignment_status"], "ok")
+        extended, triangles = ribbon(profile + [(y, 1) for y in range(3, 9)])
+        self.assertEqual(self.fit(self.mesh(extended, triangles), 5), reference)
+        bank, other = ribbon([(0, s) for s in range(-5, 6)])
+        bank = bank[:, [1, 0, 2]] + [.25, .25, .25]
+        joined = self.mesh(np.vstack((points, bank)), np.vstack((faces, other + len(points))))
+        self.assertEqual(self.fit(joined, 5), reference)
+        # A medial-wall cut must also break an otherwise connected path.
+        joined.cortex_mask = np.ones(len(joined.mid), bool)
+        joined.cortex_mask[4 * 11:5 * 11] = False
+        restricted = self.fit(joined, 5)
+        self.assertAlmostEqual(restricted["gyrus_trace"], 1.)
+        self.assertLess(reference["gyrus_trace"], restricted["gyrus_trace"])
+
+    def test_tensor_uses_incident_area_and_gaussian_geodesic_weights(self):
+        # Unfold a right-angled 1 mm strip. From its first corner the exact
+        # shortest path uses as many diagonals as possible, then unit edges.
+        profile = [(0, s) for s in range(7)] + [(y, 6) for y in range(1, 9)]
+        width = 7
+        points, faces = ribbon(profile, width)
+        pose = self.fit(self.mesh(points, faces))
+        row, col = np.divmod(np.arange(len(points)), width)
+        distance = np.sqrt(2.) * np.minimum(row, col) + np.abs(row - col)
+        # All triangles have area 1/2. Count vertical and horizontal faces
+        # independently to obtain the exact normal at the 90° bend.
+        vertical = row[faces].max(axis=1) <= 6
+        wall = np.bincount(faces[vertical].ravel(), minlength=len(points)).astype(float)
+        roof = np.bincount(faces[~vertical].ravel(), minlength=len(points)).astype(float)
+        energy = wall**2 / (wall**2 + roof**2)
+        area = (wall + roof) / 6.
+        weights = area * np.exp(-.5 * (distance / 5.)**2) * (distance <= 10.)
+        self.assertAlmostEqual(pose["gyrus_trace"], np.average(energy, weights=weights), places=7)
+        self.assertAlmostEqual(pose["gyrus_coherence"], 1.)
+
+    def test_explicit_zero_beats_nearest_vertex_and_respects_mask_and_distance(self):
+        mesh = self.mesh(*ribbon([(0, s) for s in range(7)]))
+        # Vertex 1 is exactly at the snapped target but vertex 0 was clicked.
+        pose = self.fit(mesh, 0, p=mesh.mid[1])
+        self.assertEqual((pose["alignment_vertex"], pose["alignment_status"]), (0, "ok"))
+        self.assertEqual(self.fit(mesh, 0, p=mesh.mid[3])["alignment_status"], "ok")
+        self.assert_fallback(self.fit(mesh, 0, p=mesh.mid[4]), "3 mm", "unavailable")
+        mesh.cortex_mask = np.arange(len(mesh.mid)) != 0
+        self.assert_fallback(self.fit(mesh, 0), "cortical vertex", "unavailable")
+        with self.assertRaisesRegex(ValueError, "Invalid L surface vertex"):
+            self.fit(mesh, len(mesh.mid), p=mesh.mid[0])
+
+    def test_pial_only_never_uses_synthetic_mid(self):
+        pial, faces = ribbon([(0, s) for s in range(7)])
+        mesh = self.mesh(pial + [0., 0., 20.], faces, pial=pial, measured=False)
+        pose = self.fit(mesh, None, p=pial[0])
+        self.assertEqual((pose["alignment_source"], pose["alignment_method"], pose["alignment_vertex"]),
+                         ("pial", "pial_normal_tensor_v1", 0))
+        self.assertEqual(pose["alignment_status"], "ok")
+        self.assertAlmostEqual(pose["coil_angle"], 90.)
+        mesh.native = False
+        self.assert_fallback(self.fit(mesh, None, p=pial[0]), "No native L", "unavailable")
+
+    def test_handle_preference_sign_ambiguity_and_anterior_access(self):
+        points, faces = ribbon([(0, s) for s in range(7)])
+        for slope, status in ((0., "ok"), (.145, "ok"), (.147, "ambiguous_sign"), (.24, "ambiguous_sign")):
+            # Normal line H = ±(1, slope, 0). For a right-sided target,
+            # H·pref is proportional to .25 - slope even when H is anterior.
+            wall = np.column_stack((-slope * points[:, 0], points[:, 0], points[:, 2]))
+            mesh = self.mesh(wall, faces)
+            pose = self.fit(mesh, h="R")
+            handle = -np.asarray(pose["axes"][1])
+            expected = np.array([1., slope, 0.]) / np.hypot(1., slope)
+            np.testing.assert_allclose(handle, expected, atol=1e-7)
+            self.assertAlmostEqual(pose["gyrus_sign_score"], (.25 - slope) / np.hypot(1., .25)
+                                   / np.hypot(1., slope), places=6)
+            self.assertEqual(pose["alignment_status"], status)
+            self.assertEqual(pose["coil_angle"], pose["gyrus_angle"])
+            warnings = " ".join(pose["alignment_warnings"])
+            self.assertEqual("ambiguous" in warnings, status == "ambiguous_sign")
+            self.assertIn("anterior", warnings)
+            left = self.fit(mesh, h="L")
+            np.testing.assert_allclose(left["axes"][1], handle, atol=1e-7)
+        # A fitted, yawed symmetry frame changes the preferred sign for L.
+        rotated = self.fit(mesh, right=(.8, .6, 0.))
+        np.testing.assert_allclose(-np.asarray(rotated["axes"][1]), handle, atol=1e-7)
+        scanner = self.fit(mesh, right=None)
+        self.assertIn("scanner RAS", " ".join(scanner["alignment_warnings"]))
+        self.assertEqual(scanner["axes"], left["axes"])
+
+    def test_zero_projected_preference_breaks_polarity_ties_deterministically(self):
+        z = np.array([.25, -1., -.25])
+        z /= np.linalg.norm(z)
+        line = np.array([1., .25, 0.]) / np.hypot(1., .25)
+        study = SimpleNamespace(head=SimpleNamespace(frame=SimpleNamespace(x=np.array([1., 0., 0.]))))
+        for direction in (line, -line):
+            warnings = []
+            handle, score = cortex._handle_polarity(study, "R", z, direction, warnings)
+            np.testing.assert_array_equal(handle, line)
+            self.assertEqual(score, 0.)
+            self.assertIn("ambiguous", " ".join(warnings))
 
 
 class EngineRegressions(unittest.TestCase):
@@ -231,6 +445,56 @@ class EngineRegressions(unittest.TestCase):
             w.run("pick", dict(kw, hemisphere="L", vertex=peak["surface_vertex"]))
         with self.assertRaisesRegex(ValueError, "missing native R pial"):
             w.run("pick", dict(kw, map=FC, peak_in_region="L-precentral"))
+
+    def test_gyrus_clicked_vertex_zero_survives_fresh_export(self):
+        p = self.pick(hemisphere="R", vertex=0, trajectory=True, angle_mode="gyrus")
+        self.assertEqual(p["alignment_status"], "ok")
+        entry = target(p, trajectory=True, angle_mode="gyrus", surface_vertex=0,
+                       expected_coil_angle=p["coil_angle"], allow_below_threshold=True)
+        _, raw, _ = self.export([entry])
+        for record in (p, raw["selection"][0], raw["targets"][0]):
+            self.assertEqual((record["vertex"], record["surface_vertex"], record["alignment_vertex"]), (0, 0, 0))
+            self.assertEqual(record["alignment_hemisphere"], "R")
+            self.assertEqual(record["axes"], p["axes"])
+            self.assertEqual(record["ras"], p["ras"])
+        self.assertEqual(p["contact_status"], "fallback")
+        self.assertTrue(p["contact_warnings"])
+        for warning in p["contact_warnings"]:
+            self.assertIn(warning, p["warnings"])
+            self.assertEqual(sum(w.endswith(warning) for w in raw["warnings"]), 1)
+        for stale in (False, None, 1):
+            with self.subTest(stale=stale), self.assertRaisesRegex(ValueError, "Surface vertex changed"):
+                bridge._draft_target(self.worker.study, dict(entry, surface_vertex=stale))
+
+    def test_gyrus_task_pick_hash_changes_even_for_a_remote_surface_edit(self):
+        root = self.copy_data()
+        args = dict(self.common, root=str(root), map=TASK, size=1, peak_in_region="L-precentral",
+                    trajectory=True, angle_mode="gyrus")
+        worker = bridge.Worker()
+        pick = worker.run("pick", args)
+        self.assertIsNone(pick["vertex"])
+        self.assertEqual(pick["alignment_status"], "ok")
+        entry = target(pick, trajectory=True, angle_mode="gyrus", surface_vertex=pick["surface_vertex"],
+                       expected_coil_angle=pick["coil_angle"])
+        item = bridge._draft_target(worker.study, entry)
+        self.assertEqual(item["source_digest"], pick["map_hash"])
+        for kind in ("pial", "midthickness"):
+            path = sources.find_surface_file(root, "DEMO", "L", kind, "ses-01")
+            key = worker.study.source_key(path)
+            self.assertEqual(item["display_hash"][key], plan.sha(path))
+            self.assertNotIn(key, item["map_hash"])  # Task volume hash alone would miss the edit.
+        mid = sources.find_surface_file(root, "DEMO", "L", "midthickness", "ses-01")
+        gii = nib.load(mid)
+        self.assertGreater(np.linalg.norm(gii.darrays[0].data[0] - pick["ras"]), 30.)
+        gii.darrays[0].data[0, 0] += .125
+        nib.save(gii, mid)
+        fresh = bridge.Worker()
+        updated = fresh.run("pick", args)
+        self.assertEqual(updated["axes"], pick["axes"])
+        self.assertNotEqual(updated["map_hash"], pick["map_hash"])
+        for study in (worker.study, fresh.study):
+            with self.assertRaisesRegex(ValueError, "Source files changed"):
+                bridge._draft_target(study, entry)
 
     def test_cortex_mask_is_bound_to_cold_selection_meshes_and_final_rehash(self):
         root = self.copy_data()
@@ -447,8 +711,6 @@ class EngineRegressions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires --hemisphere"):
             self.pick(vertex=1)
         # A disconnected fold can be physically closer than the adjacent vertex on a bank.
-        from types import SimpleNamespace
-        from scipy.spatial import cKDTree
         pts = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, .5], [1, 0, .5], [0, 1, .5]])
         mesh = SimpleNamespace(mid=pts, tree=cKDTree(pts), faces=np.array([[0, 1, 2], [3, 4, 5]]))
         np.testing.assert_array_equal(cortex._same_bank(mesh, 0, pts[[0, 3, 4, 1]]),

@@ -113,6 +113,7 @@ class SurfaceBridgeTests(unittest.TestCase):
         )
         self.assertEqual(out["subject"], "DEMO")
         self.check_capabilities(out)
+        self.assertIs(out["supports_gyrus_alignment"], True)
         self.assertEqual(out["default_map"], "production/sprod_gt_evsem")
         self.assertEqual(len(out["t1_shape"]), 3)
         self.assertEqual(len(out["center_ras"]), 3)
@@ -247,6 +248,7 @@ class SurfaceBridgeTests(unittest.TestCase):
             "0",
         )
         self.assertEqual(p0["region"], "L-precentral")
+        self.assertEqual((p0["angle_mode"], p0["coil_angle"]), ("manual", 0.))
         self.assertTrue(p0["in_roi"])
         self.assertGreater(p0["z"], 5.0)
         self.assertEqual(len(p0["run_z"]), 2)
@@ -331,6 +333,76 @@ class SurfaceBridgeTests(unittest.TestCase):
         self.assertEqual(p_rest["unit"], "r")
         self.assertEqual(p_rest["run_z"], {})
         self.assertIsNone(p_rest["volume_map"])
+
+    def test_cli_gyrus_pick_and_reviewed_angle_aliases(self):
+        p = _run_json(SURFACE_CLI, "pick", "--root", str(self.demo_root), "--subject", "DEMO",
+                      "--map", bp.DEFAULT_MAP, "--peak-in-region", "L-precentral", "--size", "1",
+                      "--trajectory", "--angle-mode", "gyrus")
+        self.assertEqual((p["angle_mode"], p["angle_sign"], p["input_coil_angle"]), ("gyrus", 1, 0.))
+        self.assertEqual((p["alignment_method"], p["alignment_status"]), ("mid_normal_tensor_v1", "ok"))
+        self.assertEqual((p["trajectory_version"], p["contact_status"]), ("skin_ray_v2", "ok"))
+        self.assertEqual(p["alignment_vertex"], p["surface_vertex"])
+        self.assertIsNone(p["vertex"])
+        angle = p["coil_angle"]
+        self.assertEqual(p["gyrus_angle"], angle)
+        self.assertGreater(angle, 0.)
+        self.assertLess(angle, 360.)
+        self.assertEqual(p["grid_points"][0]["local_coil_angle"], angle)
+        study = bp.Study("DEMO", self.deriv)
+        entry = {k: p[k] for k in ("ras", "key", "map_hash", "hemisphere", "surface_vertex", "region",
+                                     "angle_mode", "trajectory")}
+        entry["size"] = 1
+        for reviewed in ({"angle": 0., "coil_angle": angle}, {"angle": angle}, {"coil_angle": angle},
+                         {"expected_coil_angle": angle - 360.}, {"expected_coil_angle": angle + 360. + 1e-5}):
+            with self.subTest(reviewed=reviewed):
+                draft = bs._draft_target(study, {**entry, **reviewed})
+                self.assertEqual(draft["input_coil_angle"], 0.)
+                self.assertEqual(draft["coil_angle"], angle)
+                self.assertEqual(draft["axes"], p["axes"])
+        for bad, reason in (
+            ({"expected_coil_angle": angle - 360. + 1.1e-5}, "Stale expected_coil_angle"),
+            ({"expected_coil_angle": angle + 180.}, "Stale expected_coil_angle"),
+            ({"expected_coil_angle": True}, "Invalid expected_coil_angle"),
+            ({"expected_coil_angle": None}, "Invalid expected_coil_angle"),
+            ({"surface_vertex": p["surface_vertex"] + 1}, "Surface vertex changed"),
+            ({"angle": angle + 1.}, "angle_mode"),
+            ({"angle": 0., "coil_angle": angle + 1.}, "angle_mode"),
+            ({"angle_mode": "manual", "angle": 0., "coil_angle": angle}, "Conflicting angle"),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, reason):
+                bs._draft_target(study, {**entry, **bad})
+
+        # The right demo peak lacks a usable vertex, so its automatic
+        # fallback is exactly 0°. Compare across the actual 360° seam.
+        fallback = {"key": bp.DEFAULT_MAP, "region": "R-precentral", "trajectory": True, "angle_mode": "gyrus",
+                    "size": 1}
+        wrapped = bs._draft_target(study, dict(fallback, expected_coil_angle=359.999999))
+        self.assertEqual((wrapped["alignment_status"], wrapped["coil_angle"]), ("unavailable", 0.))
+        with self.assertRaisesRegex(ValueError, "Stale expected_coil_angle"):
+            bs._draft_target(study, dict(fallback, expected_coil_angle=359.99998))
+
+    def test_angle_mode_and_input_types_are_strict_on_pick_and_export(self):
+        worker = bs.Worker()
+        geometry = {"size": 1, "trajectory": True, "angle_mode": "gyrus"}
+        args = dict(geometry, root=str(self.demo_root), subject="DEMO", map=bp.DEFAULT_MAP,
+                    peak_in_region="L-precentral")
+        target = dict(geometry, key=bp.DEFAULT_MAP, region="L-precentral")
+        study = bp.Study("DEMO", self.deriv)
+        cases = [({"angle_mode": v}, "angle_mode") for v in (None, False, 1, {}, [], "", "Gyrus", "auto")]
+        cases.extend(({"angle": v}, "Invalid grid angle") for v in (None, False, "0", [], float("inf")))
+        cases.extend([({"trajectory": False}, "requires trajectory"), ({"angle": -1.}, "angle_mode")])
+        for change, message in cases:
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(ValueError, message):
+                    worker.run("pick", {**args, **change})
+                with self.assertRaisesRegex(ValueError, message):
+                    bs._draft_target(study, {**target, **change})
+        # Explicit zero remains a manual angle even with a usable advisory fit.
+        zero = worker.run("pick", dict(args, angle_mode="manual", angle=0.))
+        self.assertEqual((zero["angle_mode"], zero["coil_angle"]), ("manual", 0.))
+        self.assertEqual(zero["alignment_status"], "ok")
+        self.assertNotEqual(zero["gyrus_angle"], zero["coil_angle"])
+        np.testing.assert_allclose(zero["axes"], bp.trajectory_axes(zero["axes"][2]), atol=1e-12)
 
     def test_05_landmarks_proposal_and_fallback(self):
         lm = _run_json(SURFACE_CLI, "landmarks", "--root", str(self.demo_root), "--subject", "DEMO")

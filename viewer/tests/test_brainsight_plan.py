@@ -1,5 +1,6 @@
 """Run from project root with PYTHONPATH=engine .venv/bin/python -m unittest discover -s tests -p test_brainsight_plan.py."""
 
+import csv
 import errno
 import json
 import plistlib
@@ -74,10 +75,10 @@ class PlanningTests(unittest.TestCase):
         nib.save(nib.Nifti1Image(self.zdata * factor, self.zaff), path)
         return "production/" + contrast
 
-    def write_shell(self, kind, offset, scale=1.):
+    def write_shell(self, kind, offset, scale=1., *, radii=(.5, 2., 2.)):
         """Put a small closed shell at a known displacement from the left cortical block."""
         unit, faces = cortex._icosphere(1)
-        scanner = self.aff[:3, 3] + [12. + offset, 32., 32.] + unit * [.5, 2., 2.]
+        scanner = self.aff[:3, 3] + [12. + offset, 32., 32.] + unit * radii
         transform = np.diag([scale, scale, scale, 1.])
         if scale != 1.:
             transform[:3, 3] = [100., -30., 15.]
@@ -289,6 +290,107 @@ class PlanningTests(unittest.TestCase):
                 self.assertEqual([m["key"] for m in raw["maps"]], [bp.DEFAULT_MAP, *keys])
                 self.assertEqual([m["threshold"] for m in raw["maps"]], [5., *([3.1] * len(keys))])
                 self.assertTrue(out.with_suffix(".zip").is_file())
+
+    def test_batch_gyrus_flags_bind_task_volume_to_native_surfaces(self):
+        paths = [self.write_shell(kind, offset, radii=(.5, 1., 2.))
+                 for kind, offset in (("pial", .2), ("midthickness", 0.))]
+        hashes = {p.relative_to(self.root).as_posix(): bp.sha(p) for p in paths}
+        command = [sys.executable, bp.__file__, "X", "--derivatives", str(self.root),
+                   "--region", "L-precentral", "--spacing", "6", "--size", "3", "--images-only"]
+        plans = []
+        for name, options in (("mode", ["--angle-mode", "gyrus"]), ("alias", ["--align-gyrus"])):
+            out = self.root / name
+            run = subprocess.run([*command, *options, "--out", str(out)],
+                                 capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            raw = json.loads((out / "plan.json").read_text())
+            item, grid = raw["selection"][0], raw["grids"][0]
+            self.assertNotIn("vertex", item)  # Batch volume peak, no clicked site.
+            self.assertEqual(item["display_hash"], hashes)
+            self.assertTrue(hashes.items() <= raw["sources"].items())
+            self.assertTrue(item["trajectory"])
+            for center in (item, raw["targets"][0], grid, grid["nodes"][4]):
+                self.assertEqual(center["angle_mode"], "gyrus")
+                self.assertEqual(center["input_coil_angle"], 0.)
+                self.assertAlmostEqual(center["coil_angle"], 90., places=5)
+                self.assertEqual(center["alignment_method"], "mid_normal_tensor_v1")
+                self.assertEqual(center["alignment_status"], "ok")
+                self.assertEqual(center["alignment_hemisphere"], "L")
+                self.assertEqual(center["alignment_vertex"], item["alignment_vertex"])
+                self.assertEqual(center["contact_status"], "fallback")
+            with (out / "grid.tsv").open() as stream:
+                rows = list(csv.DictReader(stream, delimiter="\t"))
+            self.assertEqual(len(rows), 9)
+            for row in rows:
+                self.assertEqual(row["angle_mode"], "gyrus")
+                self.assertEqual(row["contact_status"], "fallback")
+                for column in ("scalp_R_mm", "scalp_A_mm", "scalp_S_mm", "depth_mm", "tilt_deg",
+                               "min_skin_distance_mm", "disk_rise_mm"):
+                    self.assertEqual(row[column], "")
+            plans.append(raw)
+        self.assertEqual(plans[0]["grids"], plans[1]["grids"])
+        rejected = self.root / "conflict"
+        run = subprocess.run([*command, "--align-gyrus", "--angle", "1", "--out", str(rejected)],
+                             capture_output=True, text=True, timeout=30, check=False)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("angle_mode", run.stderr)
+        self.assertFalse(rejected.exists())
+
+    def test_native_geometry_fallback_order_without_a_surface_click(self):
+        for k, offset in (("pial", .2), ("white", -.2), ("midthickness", 0.)):
+            self.write_shell(k, offset, radii=(.5, 1., 2.))
+        for source, remove in (("midthickness", None), ("pial_white_mid", "midthickness"),
+                               ("pial", "white"), (None, "pial")):
+            with self.subTest(source=source):
+                if remove:
+                    next(self.meta.parent.glob(f"*_{remove}.surf.gii")).unlink()
+                study = self.study()
+                pose = study.draft("L-precentral", 3.1, size=1, trajectory=True, angle_mode="gyrus")
+                self.assertEqual(pose["alignment_source"], source)
+                self.assertEqual(pose["ras"], study.ras((12, 32, 32)))
+                if source is None:
+                    self.assertEqual(pose["alignment_status"], "unavailable")
+                    self.assertIsNone(pose["alignment_vertex"])
+                    self.assertIsNone(pose["gyrus_coherence"])
+                    self.assertEqual(pose["coil_angle"], 0.)
+                    self.assertIn("0° fallback", " ".join(pose["warnings"]))
+                else:
+                    self.assertEqual(pose["alignment_status"], "ok")
+                    method = "pial_normal_tensor_v1" if source == "pial" else "mid_normal_tensor_v1"
+                    self.assertEqual(pose["alignment_method"], method)
+                    self.assertAlmostEqual(pose["coil_angle"], 90., places=5)
+
+    def test_batch_recomputes_pose_and_rehashes_after_geometry(self):
+        self.write_shell("pial", .2, radii=(.5, 1., 2.))
+        mid = self.write_shell("midthickness", 0., radii=(.5, 1., 2.))
+        study = self.study()
+        item = study.draft("L-precentral", 3.1, spacing=6., trajectory=True, angle_mode="gyrus")
+        wrapped = dict(item, coil_angle=item["coil_angle"] - 360.)
+        reference = bp.export(study, [wrapped], [], self.root / "wrapped", native=False)
+        saved = json.loads((reference / "plan.json").read_text())
+        self.assertEqual(saved["selection"][0]["coil_angle"], item["coil_angle"])
+        self.assertEqual(saved["targets"][0]["coil_angle"], item["coil_angle"])
+        out = self.root / "stale"
+        for change, reason in (({"coil_angle": item["coil_angle"] + 1.}, "Stale coil_angle"),
+                               ({"axes": np.eye(3).tolist()}, "Stale grid axes"),
+                               ({"alignment_vertex": item["alignment_vertex"] + 1}, "Stale trajectory"),
+                               ({"nodes": item["nodes"][::-1]}, "Stale grid nodes"),
+                               ({"display_hash": {}}, "Stale surface inputs")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                bp.export(study, [{**item, **change}], [], out, native=False)
+        # Change the surface after recomputation, when all in-memory stamps
+        # and geometry have passed. Only the final independent rehash can fail.
+        def change_mid(*args):
+            gii = nib.load(mid)
+            gii.darrays[0].data[0, 0] += .125
+            nib.save(gii, mid)
+
+        with patch("brainsight_picker.grid_png", side_effect=change_mid) as draw, \
+                self.assertRaisesRegex(ValueError, "Source files changed"):
+            bp.export(study, [item], [], out, native=False)
+        draw.assert_called_once()
+        self.assertFalse(out.exists())
+        self.assertFalse(out.with_suffix(".zip").exists())
 
     def test_shifted_or_template_map(self):
         affine = self.zaff.copy()

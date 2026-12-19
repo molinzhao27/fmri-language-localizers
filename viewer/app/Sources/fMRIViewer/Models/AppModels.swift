@@ -86,6 +86,218 @@ struct SurfaceHit: Sendable, Equatable {
     var value: Double?
 }
 
+// How a coil angle was chosen. `gyrus` means the engine resolved it, so that the coil handle crosses
+// the local gyrus at 90°. `manual` means the user set it, with the slider or with Flip 180°.
+// The raw values are the engine's angle_mode words.
+enum CoilAngleMode: String, Equatable, Sendable {
+    case manual, gyrus
+}
+
+// Arithmetic on coil angles in degrees. The handle lies along −Y and forward along +Y.
+enum CoilAngle {
+    // A coil within this many degrees of 90° to the gyrus counts as perpendicular.
+    static let perpendicularTolerance = 0.05
+    // Limit in mm for disk_rise_mm, the largest height of the scalp above the tangent plane at the
+    // contact within 28 mm of the coil axis. Above it the readout asks for a check of coil access.
+    // The value screens access only. It is not a model of the coil housing.
+    static let diskRiseLimit = 2.0
+
+    static func normalized(_ angle: Double) -> Double {
+        let remainder = angle.truncatingRemainder(dividingBy: 360)
+        return remainder < 0 ? remainder + 360 : remainder
+    }
+
+    // Half a turn, wrapped into 0..<360. The handle then points the opposite way along the same
+    // line, so a coil that crossed the gyrus at 90° still does.
+    static func flipped(_ angle: Double) -> Double {
+        let start = normalized(angle)
+        return start >= 180 ? start - 180 : start + 180
+    }
+
+    // Degrees in 0...90 between a coil angle and the nearer of the two gyrus-perpendicular angles.
+    static func deviation(_ angle: Double, fromGyrus gyrus: Double) -> Double {
+        abs((angle - gyrus).remainder(dividingBy: 180))
+    }
+
+    // True when the handle points to the side opposite the one the engine chose.
+    static func isReversed(_ angle: Double, gyrus: Double) -> Bool {
+        abs((angle - gyrus).remainder(dividingBy: 360)) > 90
+    }
+
+    // The range and step of the coil angle slider.
+    static let sliderBounds = 0.0...360.0
+    static let sliderStep = 5.0
+    // Two angles closer than this, compared around the full turn, are the same coil angle.
+    // The engine uses the same limit when it checks an exported angle.
+    static let sameAngleTolerance = 1e-5
+
+    // The slider position for a value: the nearest step inside the bounds.
+    static func tick(_ value: Double, in bounds: ClosedRange<Double> = sliderBounds, step: Double = sliderStep) -> Double {
+        let snapped = bounds.lowerBound + ((value - bounds.lowerBound) / step).rounded() * step
+        return min(bounds.upperBound, max(bounds.lowerBound, snapped))
+    }
+
+    static func isSame(_ angle: Double, _ other: Double) -> Bool {
+        abs((angle - other).remainder(dividingBy: 360)) <= sameAngleTolerance
+    }
+
+    static func label(_ angle: Double) -> String { "\(Int(angle.rounded()))°" }
+}
+
+// Where the local gyrus runs in the drawn coil frame, for the 3D guide.
+struct GyrusGuide: Equatable, Sendable {
+    // Degrees from the drawn wing axis (+X) to the long axis of the gyrus, turning toward forward +Y.
+    let angle: Double
+    // True when the handle crosses the gyrus at 90°, with the handle on either side.
+    let isPerpendicular: Bool
+
+    // Nil when the engine found no clear gyrus direction at this pick.
+    init?(pick: PickResponse?, coilAngle: Double) {
+        guard let pick, let gyrus = pick.validGyrusAngle else { return nil }
+        angle = (gyrus - coilAngle) * (pick.angleSign ?? 1)
+        isPerpendicular = CoilAngle.deviation(coilAngle, fromGyrus: gyrus) <= CoilAngle.perpendicularTolerance
+    }
+}
+
+// The sidebar and preview text for one coil pose: how its angle was chosen, how the coil lies against
+// the local gyrus, and how it rests on the scalp. The lines are built from the engine's structured
+// pick fields. The engine's own sentences are added word for word where no field states the same thing.
+struct CoilReadout: Equatable, Sendable {
+    enum Tone: Equatable, Sendable {
+        case good, note, caution
+    }
+
+    struct Line: Identifiable, Equatable, Sendable {
+        let tone: Tone
+        let text: String
+        var id: String { text }
+    }
+
+    // "Auto · Gyrus (31° · coherence 0.67)", "Manual (211°)", "Low coherence — using 0°"
+    // or "No gyrus direction — using 0°".
+    let alignment: Line
+    // For a manual angle: how far it is from perpendicular to the gyrus, or why no gyrus direction exists.
+    let relation: Line?
+    // "Flush (0.0° tilt)", or a caution when the coil has no measured scalp contact.
+    // Nil when the engine does not report the contact.
+    let contact: Line?
+    // "Ambiguous handle side — check direction", the warning that the scalp rises above the tangent disk,
+    // and the engine's remaining sentences about the automatic angle and the contact.
+    let notices: [Line]
+    // Every reported number and every engine sentence in one line, for a tooltip.
+    let detail: String
+
+    var badge: String { alignment.text }
+    var lines: [Line] { [alignment] + [relation, contact].compactMap { $0 } + notices }
+    // True when any line asks for a closer look before the pose is used.
+    var needsReview: Bool { lines.contains { $0.tone == .caution } }
+
+    // Nil for an unoriented marker, which has no coil angle.
+    init?(pick: PickResponse, angle: Double, mode: CoilAngleMode) {
+        guard pick.isOriented else { return nil }
+        let degrees = CoilAngle.label(angle)
+        let gyrus = pick.validGyrusAngle
+        let coherence = pick.validGyrusCoherence.map { String(format: "coherence %.2f", $0) }
+        let suffix = coherence.map { " (\($0))" } ?? ""
+        let ambiguous = pick.hasAmbiguousHandleSide
+        // True when the engine asks for a look at its suggested handle direction. A coil that
+        // follows the suggestion is then not shown as settled.
+        let flagged = ambiguous || !(pick.alignmentWarnings ?? []).isEmpty
+        var cautions = [String]()
+        // True when the handle points the way the engine suggested. Only then do the engine's
+        // sentences about its suggested angle describe this coil.
+        var followsGyrus = false
+
+        switch mode {
+        case .gyrus:
+            if gyrus != nil {
+                alignment = Line(tone: flagged ? .note : .good,
+                                 text: "Auto · Gyrus (" + ([degrees] + [coherence].compactMap { $0 }).joined(separator: " · ") + ")")
+                followsGyrus = true
+            } else {
+                let reason = pick.hasLowGyrusCoherence ? "Low coherence" : "No gyrus direction"
+                alignment = Line(tone: .caution, text: "\(reason) — using \(degrees)")
+                // The headline already says that the fallback angle is in use.
+                cautions += (pick.alignmentWarnings ?? []).filter { !$0.lowercased().contains("fallback") }
+            }
+            relation = nil
+        case .manual:
+            alignment = Line(tone: .note, text: "Manual (\(degrees))")
+            if let gyrus {
+                let off = CoilAngle.deviation(angle, fromGyrus: gyrus)
+                if off <= CoilAngle.perpendicularTolerance {
+                    let reversed = CoilAngle.isReversed(angle, gyrus: gyrus)
+                    followsGyrus = !reversed
+                    relation = Line(tone: followsGyrus && flagged ? .note : .good,
+                                    text: "Perpendicular to the gyrus\(reversed ? ", handle reversed" : "")\(suffix)")
+                } else {
+                    let amount = off < 0.5 ? "Under 1°" : CoilAngle.label(off)
+                    relation = Line(tone: .note, text: "\(amount) from perpendicular to the gyrus\(suffix)")
+                }
+            } else if pick.hasLowGyrusCoherence {
+                relation = Line(tone: .note, text: "Gyrus direction unclear here\(suffix)")
+            } else if pick.alignmentStatus != nil {
+                relation = Line(tone: .note, text: "No gyrus direction at this point")
+            } else {
+                relation = nil
+            }
+        }
+        if followsGyrus {
+            if ambiguous { cautions.append("Ambiguous handle side — check direction") }
+            // The sentence above replaces the engine's own sentence about the ambiguous side.
+            cautions += (pick.alignmentWarnings ?? []).filter { !(ambiguous && $0.lowercased().contains("ambiguous")) }
+        }
+
+        let rise = pick.validDiskRiseMm.flatMap { $0 > CoilAngle.diskRiseLimit ? $0 : nil }
+        if let status = pick.contactStatus {
+            if status != "ok" {
+                // The engine's sentence names the reason, so it is used whole when there is one.
+                let reason = (pick.contactWarnings ?? []).joined(separator: " ")
+                contact = Line(tone: .caution,
+                               text: reason.isEmpty ? "No scalp contact — coil axis follows the brain normal" : reason)
+            } else if let tilt = pick.validTiltDeg, tilt > 0.5 {
+                contact = Line(tone: .caution, text: String(format: "Tilted %.1f° off the scalp — check contact", tilt))
+            } else {
+                contact = Line(tone: .good, text: pick.validTiltDeg.map { String(format: "Flush (%.1f° tilt)", $0) } ?? "Flush")
+            }
+        } else {
+            contact = nil
+        }
+        if let rise {
+            cautions.append(String(format: "Scalp rises %.1f mm above the 28 mm tangent disk — check coil access", rise))
+        }
+        if pick.contactStatus == "ok" {
+            // The sentence above replaces the engine's own sentence about the rising scalp.
+            cautions += (pick.contactWarnings ?? []).filter { !(rise != nil && $0.lowercased().contains("rises")) }
+        }
+        if pick.gridPoints.count > 1, let allWarnings = pick.warnings, !allWarnings.isEmpty {
+            // Surface off-centre node fallbacks, step limits and disk-rise summaries in the grid
+            // editor before export, while keeping centre warnings owned by the lines above.
+            let centerHandled = Set((pick.alignmentWarnings ?? []) + (pick.contactWarnings ?? []))
+            cautions += allWarnings.filter { !centerHandled.contains($0) }
+        }
+        var seen = Set([alignment.text, relation?.text, contact?.text].compactMap { $0 })
+        notices = cautions.filter { seen.insert($0).inserted }.map { Line(tone: .caution, text: $0) }
+
+        var parts = [String(format: "Coil angle %.2f°", angle)]
+        if let gyrus { parts.append(String(format: "gyrus-perpendicular angle %.2f°", gyrus)) }
+        if let coherence { parts.append(coherence) }
+        if let score = pick.gyrusSignScore, score.isFinite { parts.append(String(format: "handle side score %.2f", score)) }
+        if let status = pick.alignmentStatus { parts.append("alignment \(status)") }
+        if let method = pick.alignmentMethod { parts.append("method \(method)") }
+        if let tilt = pick.validTiltDeg { parts.append(String(format: "scalp tilt %.2f°", tilt)) }
+        if let distance = pick.minSkinDistanceMm, distance.isFinite {
+            parts.append(String(format: "nearest scalp %.1f mm", distance))
+        }
+        if let rise = pick.validDiskRiseMm { parts.append(String(format: "scalp rise %.1f mm", rise)) }
+        if let version = pick.trajectoryVersion { parts.append("trajectory \(version)") }
+        var sentences = Set<String>()
+        let extraGrid = pick.gridPoints.count > 1 ? (pick.warnings ?? []) : []
+        parts += ((pick.alignmentWarnings ?? []) + (pick.contactWarnings ?? []) + extraGrid).filter { sentences.insert($0).inserted }
+        detail = parts.joined(separator: " · ")
+    }
+}
+
 // Uncommitted target click while waiting for or displaying engine pick details.
 struct PickPreview: Sendable, Equatable {
     let hit: SurfaceHit
@@ -94,7 +306,27 @@ struct PickPreview: Sendable, Equatable {
     var pick: PickResponse?
     var addingSize: Int?
     var surfaceAnchor: [Double]?
+    // The coil angle and mode that produced pick.axes. Point, 3×3 and 5×5 start from them.
+    var coilAngle: Double = 0
+    var angleMode: CoilAngleMode = .manual
     var markerRAS: [Double] { surfaceAnchor ?? hit.ras }
+    var coilReadout: CoilReadout? { pick.flatMap { CoilReadout(pick: $0, angle: coilAngle, mode: angleMode) } }
+    var gyrusGuide: GyrusGuide? { GyrusGuide(pick: pick, coilAngle: coilAngle) }
+
+    // The engine's warnings about the site itself. The sentences about the gyrus fit and the scalp
+    // contact of the centre pose are left out, because the coil readout presents those.
+    var siteWarnings: [String] {
+        guard let pick, let warnings = pick.warnings else { return [] }
+        guard pick.isOriented else { return warnings }
+        let shown = Set((pick.alignmentWarnings ?? []) + (pick.contactWarnings ?? []))
+        return warnings.filter { !shown.contains($0) }
+    }
+    // siteWarnings followed by the surface and volume comparison notes of the pick.
+    var siteNotices: [String] {
+        guard let pick else { return [] }
+        let extra = pick.notices(at: threshold, clickedValue: hit.value).dropFirst(pick.warnings?.count ?? 0)
+        return siteWarnings + extra
+    }
 }
 
 // Target grid dimensions, spacing (mm), in-plane angle (deg), and cortical curvature toggle.
@@ -103,9 +335,33 @@ struct GridSettings: Equatable, Sendable {
     var spacing: Double = 10
     var angle: Double = 0
     var curved: Bool = true
+    // How `angle` was chosen. In gyrus mode `angle` is the exact coil_angle the engine resolved,
+    // which need not be a multiple of the slider's 5° step.
+    var angleMode: CoilAngleMode = .manual
     var usesCurvature: Bool { size > 1 && curved }
 
     static func label(_ size: Int) -> String { size == 1 ? "Point" : "\(size)×\(size)" }
+
+    // The settings the engine actually evaluated for a pick made from these settings.
+    // The result's angle is always the angle that produced pick.axes.
+    func confirmed(by pick: PickResponse) -> Self {
+        var result = self
+        // Legacy engines return only flat nodes. Keep the checkbox and export in
+        // sync with what was actually evaluated, including after Snap to Peak.
+        if size > 1 { result.curved = pick.curved == true }
+        if !pick.isOriented {
+            result.angle = 0
+            result.angleMode = .manual
+        } else if pick.isGyrusMode {
+            // The engine chose the angle. Keep it exact, because export sends it back for comparison.
+            result.angle = pick.resolvedCoilAngle ?? 0
+            result.angleMode = .gyrus
+        } else {
+            // The engine reports a manual angle modulo 360. Keep the requested one, so 360 stays 360.
+            result.angleMode = .manual
+        }
+        return result
+    }
 
     // Always rotate from the last validated frame, never from the previous slider tick.
     func rotation(around normal: [Double], from baseAngle: Double, angleSign: Double) -> simd_quatd {
@@ -169,13 +425,27 @@ struct TargetPlan: Identifiable, Equatable, Sendable {
             return GridPoint(i: point.i, j: point.j, ras: position.array, region: nil, z: nil, inROI: nil, axes: frame)
         }
     }
+    // A gyrus-aligned target sends the exact angle the engine resolved, as both angle and
+    // expected_coil_angle, together with angle_mode "gyrus" and the surface vertex of the reviewed
+    // pick. A manual target sends only its angle, as before.
     var payload: ExportTargetPayload {
-        ExportTargetPayload(name: name, key: key, region: pick.region, ras: pick.ras, threshold: threshold,
-                            size: grid.size, spacing: grid.spacing, angle: grid.angle,
-                            curved: grid.usesCurvature, trajectory: pick.isOriented,
-                            allow_below_threshold: allowBelowThreshold, map_hash: pick.mapHash,
-                            hemisphere: pick.hemisphere, vertex: pick.vertex)
+        let gyrus = pick.isOriented && grid.angleMode == .gyrus
+        return ExportTargetPayload(name: name, key: key, region: pick.region, ras: pick.ras, threshold: threshold,
+                                   size: grid.size, spacing: grid.spacing, angle: grid.angle,
+                                   curved: grid.usesCurvature, trajectory: pick.isOriented,
+                                   allow_below_threshold: allowBelowThreshold, map_hash: pick.mapHash,
+                                   hemisphere: pick.hemisphere, vertex: pick.vertex,
+                                   angle_mode: gyrus ? CoilAngleMode.gyrus.rawValue : nil,
+                                   expected_coil_angle: gyrus ? grid.angle : nil,
+                                   surface_vertex: gyrus ? pick.surfaceVertex : nil)
     }
+
+    // How the live coil angle was chosen and how the coil sits. Nil for an unoriented marker.
+    var coilReadout: CoilReadout? { CoilReadout(pick: pick, angle: grid.angle, mode: grid.angleMode) }
+    // The gyrus direction in the drawn coil frame, which follows the live angle during an edit.
+    var gyrusGuide: GyrusGuide? { GyrusGuide(pick: pick, coilAngle: grid.angle) }
+    // True when the engine found a gyrus direction at the validated point, so Align has an angle to use.
+    var canAlignToGyrus: Bool { pick.validGyrusAngle != nil }
 
     // Sanitizes a target name to ASCII tokens and appends _2, _3, ... if already taken.
     static func uniqueName(_ raw: String, region: String, existing: [String]) -> String {

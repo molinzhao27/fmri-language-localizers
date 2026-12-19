@@ -552,13 +552,19 @@ def _check_contact(entry, name, ras, axes, annotation):
                  f'Unexpected trajectory on marker {name}')
         return
     _require(method in (None, 'scalp_normal', 'brain_normal'), f'Invalid trajectory method for {name}')
-    if depth is not None:
+    exact = entry.get('trajectory_version') == 'skin_ray_v2'
+    if depth is not None or (exact and scalp is not None):
         depth = _number(depth, f'depth for {name}')
         _require(depth > 0., f'Invalid depth for {name}')
     if scalp is not None:
         delta = _array(scalp, (3,), f'scalp RAS for {name}') - ras
-        _require(method != 'brain_normal' and delta @ axes[2] > 0. and
-                 (depth is None or np.isclose(np.linalg.norm(delta), depth, rtol=0., atol=ATOL)),
+        if exact:
+            # Only exact ray contacts close along the exported outward axis.
+            consistent = np.linalg.norm(delta - depth * axes[2]) <= ATOL
+        else:
+            # Legacy trajectories blended the ray and the smoothed skin normal.
+            consistent = depth is None or np.isclose(np.linalg.norm(delta), depth, rtol=0., atol=ATOL)
+        _require(method != 'brain_normal' and delta @ axes[2] > 0. and consistent,
                  f'Inconsistent scalp contact for {name}')
     else:
         _require(method != 'scalp_normal', f'Missing scalp contact for {name}')
@@ -775,6 +781,7 @@ def _load_plan(folder):
         axes = _axes(entry, name)
         _require(type(size) is int and 1 <= size <= 50 and spacing > 0, f'Invalid grid size or spacing: {name}')
         annotation = _annotation(entry)
+        _check_contact(entry, name, centres[name], axes, annotation)
         nodes, curved = _grid_nodes(entry, centres[name], axes, annotation, spacing)
         grid = Grid(name, centres[name], spacing, size, axes, annotation, curved, nodes)
         grids.append(grid)

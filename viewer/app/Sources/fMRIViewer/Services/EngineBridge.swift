@@ -277,8 +277,19 @@ struct EngineBridge: Sendable {
         return result
     }
 
-    func pick(_ study: StudyContext, key: String, hit: SurfaceHit? = nil, peakInRegion: String? = nil,
-              threshold: Double, grid: GridSettings = .init()) async throws -> PickResponse {
+    // True when a pick with this angle mode asks the engine to resolve the coil angle itself.
+    // Only an engine that reports supports_gyrus_alignment knows --angle-mode. An older engine
+    // rejects the whole pick on an unknown flag, so it must never receive one.
+    static func requestsGyrusAngle(_ study: StudyContext, angleMode: String) -> Bool {
+        angleMode == CoilAngleMode.gyrus.rawValue && study.supportsGyrusAlignment
+    }
+
+    // The arguments of one pick, for the worker and for the CLI fallback alike. A gyrus request
+    // carries angle_mode "gyrus" with angle 0, because the engine chooses the angle. Every other
+    // request omits angle_mode, whose default is "manual", and carries the grid's own angle.
+    static func pickArguments(_ study: StudyContext, key: String, hit: SurfaceHit? = nil, peakInRegion: String? = nil,
+                              threshold: Double, grid: GridSettings = .init(),
+                              angleMode: String = "manual") throws -> EngineArguments {
         var args = study.arguments
         args["map"] = .text(key)
         if let peakInRegion {
@@ -290,17 +301,29 @@ struct EngineBridge: Sendable {
         } else {
             throw PlanningError("No point selected.")
         }
+        let gyrus = requestsGyrusAngle(study, angleMode: angleMode)
         args["threshold"] = .number(threshold)
         args["size"] = .integer(grid.size)
         args["spacing"] = .number(grid.spacing)
-        args["angle"] = .number(grid.angle)
+        args["angle"] = .number(gyrus ? 0 : grid.angle)
+        if gyrus { args["angle_mode"] = .text(CoilAngleMode.gyrus.rawValue) }
         args["curved"] = .flag(grid.usesCurvature)
         args["trajectory"] = .flag(true)
+        return args
+    }
+
+    // angleMode is "manual" or "gyrus". In gyrus mode the engine turns the coil handle across the
+    // local gyrus in this same call and reports the angle it used as coil_angle.
+    func pick(_ study: StudyContext, key: String, hit: SurfaceHit? = nil, peakInRegion: String? = nil,
+              threshold: Double, grid: GridSettings = .init(), angleMode: String = "manual") async throws -> PickResponse {
+        let args = try Self.pickArguments(study, key: key, hit: hit, peakInRegion: peakInRegion,
+                                          threshold: threshold, grid: grid, angleMode: angleMode)
         let result = try await worker.run(PickResponse.self, "pick", args)
         if let expected = study.t1Sha256, let actual = result.t1Sha256, expected != actual {
             throw PlanningError("The source T1 changed. Reload the subject.")
         }
         try result.validate(key: key, size: grid.size, threshold: threshold)
+        if Self.requestsGyrusAngle(study, angleMode: angleMode) { try result.validateGyrusReply() }
         return result
     }
 

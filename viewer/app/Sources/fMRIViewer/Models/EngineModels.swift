@@ -51,6 +51,9 @@ struct StudyContext: Sendable {
     let id: StudyID
     let cache: URL
     var t1Sha256: String?
+    // True once the loaded engine reports supports_gyrus_alignment. Only such an engine accepts
+    // --angle-mode, so EngineBridge.pick sends that flag for no other study.
+    var supportsGyrusAlignment = false
 }
 
 struct MeshDescriptor: Decodable, Sendable {
@@ -122,6 +125,8 @@ struct LoadResponse: Decodable, Sendable {
     let defaultMap: String?
     let hasV21Template: Bool
     let canBuildNative: Bool?
+    // True from an engine that accepts angle_mode "gyrus" on pick and export. Older engines omit it.
+    let supportsGyrusAlignment: Bool?
     let warnings: [String]?
 
     var nativeExport: Bool { hasV21Template && canBuildNative == true }
@@ -137,6 +142,7 @@ struct LoadResponse: Decodable, Sendable {
         case defaultMap = "default_map"
         case hasV21Template = "has_v21_template"
         case canBuildNative = "can_build_native"
+        case supportsGyrusAlignment = "supports_gyrus_alignment"
     }
 }
 
@@ -230,6 +236,26 @@ struct PickResponse: Decodable, Equatable, Sendable {
     let angleSign: Double?
     let t1Sha256: String?
     let axesMethod: String?
+    // Coil alignment and scalp contact of the centre pose. Older engines omit every one of these.
+    // angleMode is "manual" or "gyrus", and coilAngle is the angle the engine used for `axes`.
+    // gyrusAngle is the coil angle that turns the handle across the local gyrus at 90°. The engine
+    // reports it in both modes, and leaves it null where it finds no clear gyrus direction.
+    let angleMode: String?
+    let coilAngle: Double?
+    let gyrusAngle: Double?
+    let gyrusCoherence: Double?
+    let gyrusSignScore: Double?
+    let alignmentMethod: String?
+    let alignmentStatus: String?
+    let trajectoryVersion: String?
+    let tiltDeg: Double?
+    let minSkinDistanceMm: Double?
+    let diskRiseMm: Double?
+    let contactStatus: String?
+    // The engine's own sentences about the gyrus fit and about the scalp contact of the centre pose.
+    // The alignment sentences describe the automatic angle, whether or not that angle is in use.
+    let alignmentWarnings: [String]?
+    let contactWarnings: [String]?
 
     enum CodingKeys: String, CodingKey {
         case ras, ijk, region, z, unit, value, axes, warnings, error, mismatch
@@ -257,6 +283,20 @@ struct PickResponse: Decodable, Equatable, Sendable {
         case angleSign = "angle_sign"
         case axesMethod = "axes_method"
         case t1Sha256 = "t1_sha256"
+        case angleMode = "angle_mode"
+        case coilAngle = "coil_angle"
+        case gyrusAngle = "gyrus_angle"
+        case gyrusCoherence = "gyrus_coherence"
+        case gyrusSignScore = "gyrus_sign_score"
+        case alignmentMethod = "alignment_method"
+        case alignmentStatus = "alignment_status"
+        case trajectoryVersion = "trajectory_version"
+        case tiltDeg = "tilt_deg"
+        case minSkinDistanceMm = "min_skin_distance_mm"
+        case diskRiseMm = "disk_rise_mm"
+        case contactStatus = "contact_status"
+        case alignmentWarnings = "alignment_warnings"
+        case contactWarnings = "contact_warnings"
     }
 
     var statistic: Double? {
@@ -267,6 +307,45 @@ struct PickResponse: Decodable, Equatable, Sendable {
     var validDepthMM: Double? {
         guard isOriented, let depthMM, depthMM.isFinite, depthMM > 0 else { return nil }
         return depthMM
+    }
+
+    // True when the engine chose the coil angle itself, so the handle crosses the local gyrus.
+    var isGyrusMode: Bool { isOriented && angleMode == CoilAngleMode.gyrus.rawValue }
+    // The angle the engine used for `axes`. Nil from older engines and for an unoriented marker.
+    var resolvedCoilAngle: Double? {
+        guard isOriented, let coilAngle, coilAngle.isFinite else { return nil }
+        return coilAngle
+    }
+    // The gyrus-perpendicular coil angle, when the engine found a clear gyrus direction here.
+    var validGyrusAngle: Double? {
+        guard isOriented, let gyrusAngle, gyrusAngle.isFinite else { return nil }
+        return gyrusAngle
+    }
+    var validGyrusCoherence: Double? {
+        guard let gyrusCoherence, gyrusCoherence.isFinite else { return nil }
+        return min(1, max(0, gyrusCoherence))
+    }
+    // Angle in degrees between the coil axis and the smoothed scalp normal at the contact. 0 is flush.
+    var validTiltDeg: Double? {
+        guard isOriented, let tiltDeg, tiltDeg.isFinite, tiltDeg >= 0 else { return nil }
+        return tiltDeg
+    }
+    // Largest height in mm of the scalp above the tangent plane at the contact, within 28 mm of the coil axis.
+    var validDiskRiseMm: Double? {
+        guard isOriented, let diskRiseMm, diskRiseMm.isFinite, diskRiseMm >= 0 else { return nil }
+        return diskRiseMm
+    }
+    // The engine's status words are open sets, so these read them by their meaning. Seen so far:
+    // alignment_status "ok", "ambiguous_sign", "low_coherence" and "unavailable".
+    var hasAmbiguousHandleSide: Bool { alignmentStatus?.lowercased().contains("ambiguous") == true }
+    var hasLowGyrusCoherence: Bool { alignmentStatus?.lowercased().contains("coherence") == true }
+
+    // A gyrus-mode request must come back with the angle the engine resolved. Without it the app
+    // could not tell which angle produced `axes`.
+    func validateGyrusReply() throws {
+        guard !isOriented || (isGyrusMode && resolvedCoilAngle != nil) else {
+            throw PlanningError("The engine did not report the gyrus-aligned coil angle. Reload with an updated engine.")
+        }
     }
 
     // True when the point is outside the ROI or below threshold and needs explicit control confirmation.
@@ -476,6 +555,15 @@ struct ExportTargetPayload: Encodable, Sendable {
     let map_hash: String?
     let hemisphere: String?
     let vertex: Int?
+    // "gyrus" when the engine resolved `angle` in gyrus mode. `angle` is then that exact coil_angle,
+    // which the engine checks against its own result at export. Omitted for manual angles, so a
+    // request for a manual target is the same as before.
+    var angle_mode: String? = nil
+    // Sent only with angle_mode "gyrus": the reviewed coil_angle and the surface vertex of the
+    // reviewed pick. The engine fits the handle again on fresh anatomy and refuses the export when
+    // either differs, so it never applies an automatic angle that nobody reviewed.
+    var expected_coil_angle: Double? = nil
+    var surface_vertex: Int? = nil
 }
 
 // extra_overlays lists the map keys to export beyond those the targets use. With

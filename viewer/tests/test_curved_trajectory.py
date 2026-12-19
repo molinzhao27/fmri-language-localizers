@@ -15,7 +15,10 @@ from unittest.mock import patch
 import nibabel as nib
 import numpy as np
 
+import brainsight_cortex as cortex
+import brainsight_head as head
 import brainsight_plan as bp
+from brainsight_skin import Skin
 import brainsight_surface as bridge
 import brainsight_trajectory as geom
 import brainsight_v21 as bs
@@ -49,6 +52,16 @@ def sphere(root):
                 values, nib.Nifti1Image(values, affine))
 
 
+def skin_strip(*profile):
+    """Extrude an (R, S) cross section along A. A fold can cross a ray three times."""
+    verts = np.array([[r, a, s] for r, s in profile for a in (-1., 1.)])
+    faces = np.array([tri for i in range(0, len(verts) - 2, 2)
+                      for tri in ((i, i + 2, i + 3), (i, i + 3, i + 1))])
+    dr, ds = np.gradient(np.asarray(profile, float), axis=0).T
+    normals = np.column_stack((-ds, np.zeros(len(dr)), dr)) / np.hypot(dr, ds)[:, None]
+    return Skin(verts, np.repeat(normals, 2, axis=0), faces)
+
+
 class CurvedTrajectories(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -68,6 +81,52 @@ class CurvedTrajectories(unittest.TestCase):
         cls.worker.run("export", dict(cls.common, out=str(cls.folder), images_only=True,
                                       request={"targets": [cls.target]}))
         cls.raw = json.loads((cls.folder / "plan.json").read_text())
+
+    def with_skin(self, mesh):
+        study = copy(self.study)
+        study._head = head.Head(study)
+        study.head.envelope = copy(self.study.head.envelope)
+        study.head.mesh = mesh
+        return study
+
+    def assert_contact(self, mesh, p, pose, n0):
+        self.assertEqual((pose["trajectory_version"], pose["trajectory_method"], pose["contact_status"]),
+                         ("skin_ray_v2", "scalp_normal", "ok"))
+        frame = np.asarray(pose["axes"])
+        x, y, z = frame
+        contact = np.asarray(pose["scalp_ras"])
+        depth = pose["depth_mm"]
+        self.assertGreater(depth, 0.)
+        self.assertLessEqual(np.linalg.norm(contact - p - depth * z), 1e-4)
+        self.assertAlmostEqual(depth, np.linalg.norm(contact - p), places=12)
+        self.assertGreater(pose["min_skin_distance_mm"], 0.)
+        self.assertLessEqual(pose["min_skin_distance_mm"], depth + 1e-9)
+        self.assertLessEqual(depth - pose["min_skin_distance_mm"], 1.)
+        self.assertAlmostEqual(np.linalg.det(frame), 1., places=12)
+        np.testing.assert_allclose(frame @ frame.T, np.eye(3), atol=1e-12, rtol=0)
+        np.testing.assert_allclose(np.cross(y, z), x, atol=1e-12, rtol=0)
+
+        # Independent barycentric reconstruction on the exported triangles. A
+        # point on the infinite supporting plane alone is insufficient.
+        ids = mesh.tri_tree.query_ball_point(contact, mesh.max_tri_radius + 1e-7)
+        for a, b, c in mesh.verts[mesh.faces[ids]].astype(float):
+            basis = np.column_stack((b - a, c - a))
+            uv = np.linalg.lstsq(basis, contact - a, rcond=None)[0]
+            if min(uv) >= -1e-8 and uv.sum() <= 1. + 1e-8 and np.linalg.norm(a + basis @ uv - contact) < 1e-7:
+                face = np.cross(b - a, c - a)
+                self.assertGreaterEqual(face @ z / np.linalg.norm(face), .5)
+                break
+        else:
+            self.fail(f"Contact {contact} is off the Skin triangles")
+
+        # Recompute the coil-scale normal from the actual contact, independently
+        # of the solver's stopping criterion and recorded residual.
+        distances = np.linalg.norm(mesh.verts - contact, axis=1)
+        keep = (distances <= 28.) & (mesh.normals @ n0 > .25)
+        normal = np.average(mesh.normals[keep], axis=0, weights=np.exp(-.5 * (distances[keep] / 18.)**2))
+        tilt = np.degrees(np.arctan2(np.linalg.norm(np.cross(normal, z)), normal @ z))
+        self.assertAlmostEqual(pose["tilt_deg"], tilt, delta=2e-6)
+        self.assertLessEqual(pose["tilt_deg"], .05)
 
     def test_cortex_spacing_depth_and_sulcus(self):
         p = self.pick
@@ -99,19 +158,20 @@ class CurvedTrajectories(unittest.TestCase):
 
     def test_contact_twist_and_parallel_transport(self):
         axes = np.array(self.pick["axes"])
+        mesh = self.study.head.mesh
         for node in self.pick["grid_points"]:
             self.assertTrue(node["in_volume"])
-            self.assertEqual(node["trajectory_method"], "scalp_normal")
             p, contact = np.array(node["ras"]), np.array(node["scalp_ras"])
             frame = np.array(node["axes"])
-            self.assertAlmostEqual(self.study.head.mesh.tree.query(contact)[0], 0.)
-            self.assertAlmostEqual(node["depth_mm"], np.linalg.norm(contact - p), places=12)
+            if node["i"] == node["j"] == 0:
+                n0 = geom.brain_normal(self.study.brain, np.array(self.pick["ijk"]))
+            else:
+                n0 = self.study.cortical_envelope.normals(p[None])[0]
+                n0 /= np.linalg.norm(n0)
+            self.assert_contact(mesh, p, node, n0)
             self.assertAlmostEqual(np.linalg.norm(contact), 50., delta=.6)
             self.assertGreater(frame[2] @ (contact / np.linalg.norm(contact)), .95)
-            self.assertAlmostEqual(np.linalg.det(frame), 1., places=12)
-            np.testing.assert_allclose(frame @ frame.T, np.eye(3), atol=1e-12)
             np.testing.assert_allclose(frame, bp.transport_frame(axes, frame[2]), atol=1e-12)
-            np.testing.assert_allclose(np.cross(frame[1], frame[2]), frame[0], atol=1e-12)
         frames = np.array([node["axes"] for node in self.pick["grid_points"]]).reshape(5, 5, 3, 3)
         for axis in (0, 1):
             self.assertLess(np.linalg.norm(np.diff(frames, axis=axis), axis=-1).max(), .3)
@@ -140,25 +200,236 @@ class CurvedTrajectories(unittest.TestCase):
                 s.t1[~s.brain] = 0
             pose = bp.optimize_trajectory(s, self.pick["ras"])
             self.assertEqual(pose["trajectory_method"], "brain_normal")
+            self.assertEqual(pose["contact_status"], "fallback")
+            self.assertTrue(pose["contact_warnings"])
             self.assertIsNone(pose["scalp_ras"])
             self.assertGreater(pose["axes"][2][2], .99)
             self.assertIsNone(pose["depth_mm"])
 
-    def test_blend_and_near_pole_transport(self):
-        p = np.array(self.pick["ras"])
-        ray, normal = np.array([0., 0., 1.]), np.array([.6, 0., .8])
-        for d in (10., 20., 30.):
-            with patch.object(geom, "_contact", return_value=(p + d * ray, normal)):
-                result = bp.optimize_trajectory(self.study, p)
-            expected = .0025 * d**2 * ray + normal
-            np.testing.assert_allclose(result["axes"][2], expected / np.linalg.norm(expected), atol=1e-12)
+    def test_oblique_ellipsoid_converges_off_axis(self):
+        unit, faces = cortex._icosphere(4)
+        rotation = np.array([[.8, 0., .6], [0., 1., 0.], [-.6, 0., .8]])
+        radii = np.array([43., 54., 49.])
+        verts = (unit * radii) @ rotation.T + [-3., 4., 0.]
+        normals = (unit / radii) @ rotation.T
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        mesh = Skin(verts.astype(np.float32), normals.astype(np.float32), faces)
+        study = self.with_skin(mesh)
+        p = np.array([15., -7., 30.])
+        n0 = geom.brain_normal(study.brain, np.array(study.voxel(p)))
+        with patch.object(geom, "_ray_hits", wraps=geom._ray_hits) as rays:
+            pose = bp.optimize_trajectory(study, p)
+        self.assertGreaterEqual(rays.call_count, 3)
+        self.assertLessEqual(rays.call_count, 24)
+        self.assertGreater(np.linalg.norm(rays.call_args_list[0].args[2] - pose["axes"][2]), .01)
+        self.assertGreater(mesh.tree.query(pose["scalp_ras"])[0], .01)
+        self.assert_contact(mesh, p, pose, n0)
+        self.assertEqual(bp.optimize_trajectory(study, p), pose)
+
+    def test_near_pole_and_antipodal_transport(self):
         for pole in (-1., 1.):
             a = geom.axes_from_normal([1e-8, pole, 0.], 55.)
             b = geom.axes_from_normal([-1e-8, pole, 0.], 55.)
             np.testing.assert_allclose(a, b, atol=1e-7)
-        base = geom.axes_from_normal([0., 0., 1.])
+            np.testing.assert_allclose(geom.transport_frame(a, b[2]), b, atol=1e-7)
+        base = geom.axes_from_normal([.3, -.4, .7], 53.)
         opposite = geom.transport_frame(base, -base[2])
         np.testing.assert_allclose(opposite, [base[0], -base[1], -base[2]], atol=1e-12)
+        np.testing.assert_allclose(geom.transport_frame(opposite, base[2]), base, atol=1e-12)
+
+    def test_shared_edges_and_pinna_reentry(self):
+        p, z = np.array(self.pick["ras"]), np.array([0., 0., 1.])
+        # The ray crosses the diagonals of two quads. Count each shared edge
+        # once, keeping the inward crossing of the overhanging pinna.
+        mesh = skin_strip((-8, 45), (8, 45), (8, 47), (-6, 47), (-6, 49), (6, 49))
+        hits = geom._ray_hits(mesh, p, z)
+        self.assertEqual([(t, cosine) for t, cosine, _ in hits], [(9., 1.), (11., -1.), (13., 1.)])
+        pose = bp.optimize_trajectory(self.with_skin(mesh), p, normal=z)
+        self.assertEqual((pose["trajectory_method"], pose["contact_status"]), ("brain_normal", "fallback"))
+        self.assertIn("multiple Skin crossings", " ".join(pose["contact_warnings"]))
+        np.testing.assert_array_equal(pose["axes"][2], z)
+        self.assertIsNone(pose["scalp_ras"])
+        self.assertNotIn(pose["depth_mm"], (9., 11., 13.))
+
+    def test_nearest_triangle_uses_interior_finite_edges_and_corners(self):
+        mesh = skin_strip((-8, 45), (8, 45))
+        for ras, expected in (([2., 0., 42.], 3.), ([2., 5., 42.], 5.), ([12., 5., 42.], np.sqrt(41.))):
+            with self.subTest(ras=ras):
+                self.assertAlmostEqual(geom._distance_to_skin(mesh, np.array(ras)), expected, places=12)
+
+    def test_missing_skin_and_oblique_source_cut_preserve_only_valid_estimates(self):
+        p, z = np.array(self.pick["ras"]), np.array([0., 0., 1.])
+        estimate = geom._compute_depth_mm(self.study, self.study.voxel(p), z)
+        self.assertGreater(estimate, 0.)
+        for offset, reason, depth in ((None, "No usable Skin", estimate), (.5, "scan edge", None),
+                                      (9., "5% of the scalp patch", estimate)):
+            with self.subTest(offset=offset):
+                study = self.with_skin(None if offset is None else self.study.head.mesh)
+                if offset is not None:
+                    # Only the original, oblique acquisition is clipped. The
+                    # enclosing working grid and the Skin triangles are intact.
+                    study.resampled = True
+                    study.source_inverse = study.source_inverse.copy()
+                    study.source_inverse[:3, :3] = [[.8, 0, -.6], [0, 1, 0], [.6, 0, .8]]
+                    contact = self.pick["scalp_ras"]
+                    plane = nib.affines.apply_affine(study.source_inverse, contact)[2] + offset
+                    study.source_cuts = ((2, 1, plane),)
+                    self.assertGreater(study.source_margin_mm(contact), 1.)
+                    self.assertAlmostEqual(study.source_margin_mm(contact, padding=True), offset)
+                pose = bp.optimize_trajectory(study, p, normal=z)
+                self.assertEqual((pose["trajectory_method"], pose["contact_status"]), ("brain_normal", "fallback"))
+                self.assertEqual(pose["depth_mm"], depth)
+                for key in ("scalp_ras", "tilt_deg", "min_skin_distance_mm", "disk_rise_mm"):
+                    self.assertIsNone(pose[key])
+                warning = " ".join(pose["contact_warnings"])
+                self.assertIn(reason, warning)
+                self.assertEqual("estimated" in warning, depth is not None)
+
+    def test_tangent_disk_includes_high_rim_outside_normal_ball(self):
+        for rise in (2., 2.01, 3.):
+            with self.subTest(rise=rise):
+                # The lip at (27.95, ±1) is inside the 28 mm cylinder but
+                # outside the spherical patch. The taller ridge lies beyond both.
+                mesh = skin_strip((-8, 45), (8, 45), (28, 45), (27.95, 45 + rise), (28.2, 51))
+                study = self.with_skin(mesh)
+                pose = bp.optimize_trajectory(study, self.pick["ras"], normal=[0., 0., 1.])
+                self.assertEqual(pose["contact_status"], "ok")
+                self.assertEqual(pose["scalp_ras"], [0., 0., 45.])
+                self.assertAlmostEqual(pose["disk_rise_mm"], rise)
+                warnings = bp.geometry_warnings(dict(pose, trajectory=True))
+                self.assertEqual(any("28 mm tangent disk" in message for message in warnings), rise > 2.)
+        # Off-centre disk-rise warnings condense into one exact summary sentence while
+        # keeping each node's own contact_warnings list intact.
+        one = bp.geometry_warnings({
+            "trajectory": True, "angle_mode": "manual",
+            "nodes": [
+                {"i": 0, "j": 0, "scalp_ras": [0., 0., 45.], "disk_rise_mm": 1.0, "contact_warnings": []},
+                {"i": 1, "j": -1, "scalp_ras": [6., -6., 45.], "disk_rise_mm": 3.45,
+                 "contact_warnings": [geom.DISK_WARNING.format(3.45)]},
+            ],
+        })
+        self.assertEqual(one, ["Grid node (1, -1). Skin rises 3.45 mm above the 28 mm tangent disk. Review coil access."])
+        many = bp.geometry_warnings({
+            "trajectory": True, "angle_mode": "manual",
+            "nodes": [
+                {"i": 0, "j": 0, "scalp_ras": [0., 0., 45.], "disk_rise_mm": 1.0, "contact_warnings": []},
+                {"i": -1, "j": 0, "scalp_ras": [-6., 0., 45.], "disk_rise_mm": 2.4,
+                 "contact_warnings": [geom.DISK_WARNING.format(2.4)]},
+                {"i": 1, "j": 1, "scalp_ras": [6., 6., 45.], "disk_rise_mm": 4.25,
+                 "contact_warnings": [geom.DISK_WARNING.format(4.25)]},
+            ],
+        })
+        self.assertEqual(
+            many,
+            ["Skin rises more than 2 mm above the 28 mm tangent disk at 2 off-centre grid nodes. "
+             "Maximum rise 4.25 mm at node (1, 1). Review coil access."],
+        )
+        # Suggested-handle alignment warnings only enter top-level warnings in gyrus mode.
+        manual_pose = {"trajectory": True, "angle_mode": "manual", "scalp_ras": [0., 0., 45.],
+                       "alignment_warnings": ["The suggested handle points anteriorly. Review face and coil access."]}
+        self.assertEqual(bp.geometry_warnings(manual_pose), [])
+        self.assertEqual(bp.geometry_warnings(dict(manual_pose, angle_mode="gyrus")),
+                         manual_pose["alignment_warnings"])
+
+    def test_unusable_ray_solutions_fall_back(self):
+        # Moving the lip inside the 28 mm ball changes which normals are
+        # selected after each update. This contact cycles beyond the tilt gate.
+        cycling = skin_strip((-8, 45), (8, 45), (27.96, 45), (27.97, 48), (28.2, 51))
+        inward = skin_strip((-8, 45), (8, 45))
+        inward.faces = inward.faces[:, ::-1]
+        grazing = skin_strip((-12, 45), (-1, 43), (1, 47), (12, 45))
+        ridge = skin_strip((-6, 40), (-3, 41), (-2, 45), (2, 45), (3, 41), (6, 40))
+        for mesh, reason in ((cycling, "did not converge"), (inward, "No outward Skin intersection"),
+                             (grazing, "grazes"), (ridge, "nearest Skin distance")):
+            with self.subTest(reason=reason):
+                pose = bp.optimize_trajectory(self.with_skin(mesh), self.pick["ras"], normal=[0., 0., 1.])
+                self.assertEqual(pose["contact_status"], "fallback")
+                self.assertIsNone(pose["scalp_ras"])
+                self.assertIsNone(pose["tilt_deg"])
+                self.assertIn(reason, " ".join(pose["contact_warnings"]))
+
+    def test_best_evaluated_ray_keeps_its_own_hit_when_iteration_cycles(self):
+        study = self.with_skin(skin_strip((-8, 45), (8, 45)))
+        p = np.array(self.pick["ras"])
+
+        def direction(angle):
+            theta = np.deg2rad(angle)
+            return np.array([np.sin(theta), 0., np.cos(theta)])
+
+        # Model a hard patch cutoff. The 0.03° ray has a 0.01° residual
+        # before updates alternate between 0.02° and 0.6° indefinitely.
+        def patch_normal(mesh, contact, n0):
+            if abs(contact[0]) > 1.:  # initial vertex
+                return direction(0.)
+            angle = np.degrees(np.arctan2(contact[0], contact[2] - p[2]))
+            if angle < .01:
+                return direction(.03)
+            return direction(.6 if angle < .025 else .02)
+
+        with patch.object(geom, "_skin_normal", side_effect=patch_normal):
+            pose = bp.optimize_trajectory(study, p, normal=direction(0.))
+        self.assertEqual(pose["contact_status"], "ok")
+        self.assertAlmostEqual(pose["tilt_deg"], .01, places=7)
+        z = direction(.03)
+        np.testing.assert_allclose(pose["axes"][2], z, atol=1e-12)
+        self.assertAlmostEqual(pose["depth_mm"], 9. / z[2])
+        np.testing.assert_allclose(pose["scalp_ras"], p + 9. * z / z[2], atol=1e-12)
+
+    def test_patch_cutoff_cycles_straddle_tilt_limit(self):
+        p, z = np.array(self.pick["ras"]), np.array([0., 0., 1.])
+        for tilt in (.049999, .050001):
+            with self.subTest(tilt=tilt):
+                # The two leftmost vertices are just inside the patch for
+                # the vertical ray and outside it after one tilted update.
+                mesh = skin_strip((-27.98, 45), (-2, 45), (2, 45))
+                weights = np.exp(-np.sum((mesh.verts - [0., 0., 45.])**2, axis=1) / (2 * 18.**2))
+                # Choose their normals so the weighted mean tilts by exactly
+                # the requested angle. The remaining four normals are vertical.
+                a = np.deg2rad(tilt)
+                phi = a + np.arcsin(weights[2:].sum() / weights[:2].sum() * np.sin(a))
+                mesh.normals[:2] = [np.sin(phi), 0., np.cos(phi)]
+                pose = bp.optimize_trajectory(self.with_skin(mesh), p, normal=z)
+                if tilt <= .05:
+                    self.assert_contact(mesh, p, pose, z)
+                    self.assertAlmostEqual(pose["tilt_deg"], tilt, places=8)
+                else:
+                    self.assertEqual(pose["contact_status"], "fallback")
+                    self.assertIn("did not converge", " ".join(pose["contact_warnings"]))
+                    self.assertIsNone(pose["scalp_ras"])
+
+    def test_steep_angle_warning_and_rejection(self):
+        study = self.with_skin(skin_strip((-8, 45), (8, 45)))
+        for degrees in (29.999, 30.001, 39.999, 40.001):
+            theta = np.deg2rad(degrees)
+            pose = bp.optimize_trajectory(study, self.pick["ras"], normal=[np.sin(theta), 0., np.cos(theta)])
+            self.assertEqual(pose["contact_status"], "fallback" if degrees > 40. else "ok")
+            warnings = " ".join(pose["contact_warnings"])
+            self.assertEqual("Steep scalp angle" in warnings, 30. < degrees <= 40.)
+            self.assertEqual("40°" in warnings, degrees > 40.)
+
+    def test_neighbor_warning_checks_both_signed_handle_and_z(self):
+        axes = geom.axes_from_normal([0., 0., 1.])
+        center = {"axes": axes.tolist(), "contact_warnings": [], "contact_status": "ok"}
+        # A pure handle reversal keeps Z fixed. A swing about the handle
+        # keeps -Y fixed. Each must trigger independently, even next to (0,0).
+        for spacing, twist, tilt, warn in ((6., 180., 0., True), (10., 0., 25.1, True),
+                                           (6., 25.1, 0., True), (10., 0., 24.9, False),
+                                           (6., 24.9, 0., False), (12., 180., 0., False)):
+            with self.subTest(spacing=spacing, twist=twist, tilt=tilt):
+                theta = np.deg2rad(tilt)
+                frame = geom.axes_from_normal([0., np.sin(theta), np.cos(theta)], twist)
+
+                neighbors = [{"axes": frame.tolist(), "contact_warnings": [], "contact_status": "ok"} for _ in range(8)]
+                with patch.object(geom, "optimize_trajectory", side_effect=neighbors):
+                    nodes = geom.curved_grid_nodes(self.study, self.pick["ras"], axes, 3, spacing,
+                                                   curved=False, center=center)
+                self.assertEqual(center["contact_warnings"], [])
+                warnings = [w for n in nodes for w in n["contact_warnings"]]
+                self.assertEqual(len(warnings), 4 if warn else 0)
+                for w in warnings:
+                    self.assertIn("25°", w)
+                    self.assertIn("(0, 0)", w)
+                    self.assertIn(f"Z {tilt:.1f}°, handle {twist:.1f}°", w)
 
     def test_modes_flags_and_single_trajectory(self):
         for curved in (True, False):
@@ -202,6 +473,9 @@ class CurvedTrajectories(unittest.TestCase):
             np.testing.assert_allclose([float(row[f"scalp_{k}_mm"]) for k in "RAS"], n["scalp_ras"])
             np.testing.assert_allclose([float(row[f"traj_Z{k}"]) for k in "xyz"], n["axes"][2])
             self.assertAlmostEqual(float(row["depth_mm"]), n["depth_mm"])
+            self.assertEqual((row["angle_mode"], row["alignment_status"]), ("manual", "unavailable"))
+            for key in ("gyrus_angle", "gyrus_coherence", "gyrus_trace", "gyrus_sign_score", "alignment_vertex"):
+                self.assertEqual(row[key], "")
         self.assertIn("twist and accessibility", (self.folder / "READ-ME.txt").read_text())
 
     def test_plan_rejects_bad_poses_and_metadata(self):

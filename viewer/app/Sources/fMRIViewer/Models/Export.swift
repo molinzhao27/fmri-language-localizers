@@ -140,6 +140,12 @@ extension AppState {
                       target.pick.isOriented || (target.grid.size == 1 && target.grid.angle == 0) else {
                     throw PlanningError("Target geometry changed. Revalidate the target before exporting.")
                 }
+                // The engine compares a gyrus-aligned angle with its own fresh fit, so the target
+                // must still carry the exact angle that the engine resolved for the reviewed pick.
+                guard target.grid.angleMode == .manual ||
+                        (target.pick.isGyrusMode && target.pick.resolvedCoilAngle == target.grid.angle) else {
+                    throw PlanningError("Coil angle changed. Revalidate the target before exporting.")
+                }
                 guard space.contains(target.pick.gridPoints) else { throw PlanningError("Grid extends outside the T1.") }
                 guard !target.pick.requiresOverride(at: target.threshold) || target.allowBelowThreshold else {
                     throw PlanningError("Outside the thresholded ROI. Add explicitly as a control.")

@@ -311,6 +311,7 @@ def cmd_load(args):
     return {"subject": study.subject, "anat_session": study.anat_session, "t1_sha256": study.refhash,
             "t1_shape": list(study.ref.shape), "affine": study.ref.affine.tolist(), "center_ras": center,
             "resampled": study.resampled, "meshes": meshes, "skin": skin, "has_atlas": study.has_atlas,
+            "supports_gyrus_alignment": True,
             "parcel_names": {str(k): v for k, v in NAMES.items()}, "landmark_names": list(LANDMARKS),
             "tasks": _task_list(study), "default_map": default, "warnings": warnings,
             "viewer": catalog.metadata(study, cortex.myelin(study)[1]), **_capabilities()}
@@ -417,20 +418,19 @@ def cmd_pick(args):
     key = args.map
     threshold = bp.planning_threshold(key, args.threshold)
     curved, trajectory = getattr(args, "curved", False), getattr(args, "trajectory", False)
-    bp.validate_grid(args.size, args.spacing, args.angle, curved, trajectory)
+    angle_mode, angle = getattr(args, "angle_mode", "manual"), getattr(args, "angle", 0.)
+    bp.validate_grid(args.size, args.spacing, angle, curved, trajectory, angle_mode=angle_mode)
     study = base.for_map(key)
     h, vertex = _vertex(getattr(args, "hemisphere", None), getattr(args, "vertex", None))
     site = cortex.locate(study, key, threshold, ras=args.ras, peak=args.peak_in_region, h=h, vertex=vertex)
-    geometry = bp.plan_geometry(study, site["ras"], args.size, args.spacing, args.angle,
-                                curved, trajectory, preview=True)
-    site["warnings"].extend(bp.geometry_warnings(geometry))
+    geometry = bp.plan_geometry(study, site["ras"], args.size, args.spacing, angle, curved, trajectory,
+                                angle_mode=angle_mode, site=site, region=site["region"], preview=True)
     spec = {**site, **geometry, "size": args.size, "spacing": args.spacing}
     points = list(bp.grid_samples(study, spec))
     outside = [[p["i"], p["j"]] for p in points if not p["in_volume"]]
     if outside:
-        site["warnings"].append(f"{len(outside)} grid nodes outside the T1. Reduce size or spacing.")
+        geometry["warnings"].append(f"{len(outside)} grid nodes outside the T1. Reduce size or spacing.")
     geometry.pop("nodes", None)
-    geometry.pop("coil_angle", None)
     # Flip UI angle sign when the flat default forward axis points inferiorly.
     sign = 1 if trajectory or bp.axes_from_normal(geometry["axes"][2])[1, 2] >= -1e-12 else -1
     return {**site, **geometry, "angle_sign": sign,
@@ -653,10 +653,19 @@ def _draft_target(study, entry):
     threshold = bp.planning_threshold(key, entry.get("threshold"))
     size = entry.get("size", 3)
     spacing = entry.get("spacing", 10.)
-    angle = entry.get("angle", entry.get("coil_angle", 0.))
-    require(entry.get("coil_angle", angle) == angle, "Conflicting angle and coil_angle")
+    angle_mode = entry.get("angle_mode", "manual")
+    bp.validate_angle_mode(angle_mode)
+    angles = [entry[k] for k in ("angle", "coil_angle") if k in entry]
+    require(all(bp.finite_number(a) for a in angles), "Invalid grid angle")
+    if angle_mode == "manual":
+        require(len(angles) < 2 or angles[0] == angles[1], "Conflicting angle and coil_angle")
+    if "expected_coil_angle" in entry:
+        require(bp.finite_number(entry["expected_coil_angle"]), "Invalid expected_coil_angle")
+    # An automatic request may carry both a zero input and the reviewed twist.
+    # Check each supplied value against the fresh result below.
+    input_angle = angles[0] if angles and angle_mode == "manual" else 0.
     curved, trajectory = entry.get("curved", False), entry.get("trajectory", False)
-    bp.validate_grid(size, spacing, angle, curved, trajectory)
+    bp.validate_grid(size, spacing, input_angle, curved, trajectory, angle_mode=angle_mode)
     allow = entry.get("allow_below_threshold", False)
     require(type(allow) is bool, "allow_below_threshold must be an explicit boolean")
     region = entry.get("region")
@@ -671,6 +680,11 @@ def _draft_target(study, entry):
     require(not auto or region, "Each target must specify ras, point, vertex or region")
     site = cortex.locate(view, key, threshold, ras=ras, peak=region if auto else None,
                          h=h, vertex=vertex, region=region)
+    if angle_mode == "gyrus" and "surface_vertex" in entry:
+        expected_vertex = entry["surface_vertex"]
+        require((expected_vertex is None or type(expected_vertex) is int)
+                and expected_vertex == site["surface_vertex"],
+                "Surface vertex changed during export. Re-pick the target.")
     if point is not None:
         require(site["ijk"] == list(point), "Target voxel shifted during export; re-pick the target.")
     elif entry.get("ras") is not None and vertex is None and entry.get("map_hash") is not None:
@@ -679,8 +693,15 @@ def _draft_target(study, entry):
     source_digest = _map_hash(view, key)
     if entry.get("map_hash") is not None:
         require(entry["map_hash"] == source_digest, "Source files changed. Reload.")
-    item = view.draft(site["region"], threshold, site["ijk"], spacing, size, angle,
-                      allow, entry.get("name"), site, curved=curved, trajectory=trajectory)
+    item = view.draft(site["region"], threshold, site["ijk"], spacing, size, input_angle,
+                      allow, entry.get("name"), site=site, curved=curved, trajectory=trajectory,
+                      angle_mode=angle_mode)
+    if angle_mode == "gyrus":
+        if "expected_coil_angle" in entry:
+            require(bp.same_coil_angle(entry["expected_coil_angle"], item["coil_angle"]),
+                    "Stale expected_coil_angle. Review the automatic angle again.")
+        require(all(a == 0. or bp.same_coil_angle(a, item["coil_angle"]) for a in angles),
+                "For angle_mode 'gyrus', angle must be zero or match the resolved coil_angle.")
     item["source_digest"] = source_digest
     if auto:
         item["selection"] = "region vertex peak" if key.startswith("rest/") else "largest component peak"
@@ -785,6 +806,7 @@ def build_parser():
     pick.add_argument("--size", type=int, default=3)
     pick.add_argument("--spacing", type=float, default=10.)
     pick.add_argument("--angle", type=float, default=0.)
+    pick.add_argument("--angle-mode", choices=bp.ANGLE_MODES, default="manual")
     for flag, opposite in (("curved", "flat"), ("trajectory", "marker-only")):
         group = pick.add_mutually_exclusive_group()
         group.add_argument("--" + flag, action="store_true")
@@ -815,6 +837,10 @@ def _arguments(cmd, args):
     argv = [cmd]
     for name, value in args.items():
         require(re.fullmatch("[a-z_]+", name) and name != "help", f"Invalid argument {name}")
+        if cmd == "pick" and name == "angle_mode":
+            bp.validate_angle_mode(value)
+        if cmd == "pick" and name == "angle" and args.get("angle_mode") == "gyrus":
+            require(bp.finite_number(value), "Invalid grid angle")
         if cmd == "pick" and name in ("curved", "trajectory"):
             require(type(value) is bool, f"{name} must be boolean")
             opposite = {"curved": "flat", "trajectory": "marker-only"}[name]

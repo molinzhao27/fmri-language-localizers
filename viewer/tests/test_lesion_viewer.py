@@ -278,6 +278,15 @@ class LesionTests(unittest.TestCase):
         self.assertNotIn("distance_to_lesion_mm", plan["targets"][0])
         self.assertTrue(audit.check_transfer(folder)["images_only"])
 
+    def test_lesion_export_with_review_only_override_passes_audit(self):
+        self.save(self.mask)
+        folder = self.root / "draft_review_only"
+        target = dict(key=bp.DEFAULT_MAP, ras=self.center, size=1, threshold=99.0, allow_below_threshold=True)
+        self.run_engine("export", request=dict(targets=[target]), images_only=True, out=str(folder))
+        plan = json.loads((folder / "plan.json").read_text())
+        self.assertTrue(any("review_file" in m for m in plan["maps"]))
+        self.assertTrue(audit.check_transfer(folder)["images_only"])
+
 
 if __name__ == "__main__":
     unittest.main()

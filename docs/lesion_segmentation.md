@@ -87,10 +87,12 @@ is regenerated.
   T1w-to-MNI registration. `rawdata/` is never modified. The view folder gets a `lesion.json` record.
   The plan JSON gains `lesion_mask` and `lesion_source`. Preprocessing stops if the mask was segmented
   from a different T1w or is on another grid.
-- **Resting state:** Lesioned cortical vertices are left out of the cortical global signal used for
-  GSR, so CSF and necrotic tissue cannot bias it. `rest_summary.tsv` gains `lesion_overlap_pct` and
-  `lesion_flagged` (overlap of at least 25%). `sub-<label>_rest_lesion.json` records the same values
-  and the excluded vertex counts.
+- **Resting state:** When a lesion projection exists, the cortical global signal used for GSR is
+  computed from unsmoothed normalized vertices outside the lesion so smoothed CSF/necrotic signal
+  cannot diffuse across the lesion boundary into GSR (lesion-free runs retain the original
+  smoothed-cortex GSR). `rest_summary.tsv` gains `lesion_overlap_pct` and `lesion_flagged` (overlap
+  of at least 25%). `sub-<label>_rest_lesion.json` records the same values and the excluded vertex
+  counts.
 - **Regional QC:** `spatial.tsv` gains `lesion_pct`, the percentage of parcel vertices in the lesion.
 - **Surface panels and 3D viewer:** Lesioned cortex gets purple cross-hatching, distinct from the gray
   hatching for no data or weak BOLD signal (below 40% of the median). The viewer has a **Lesion**

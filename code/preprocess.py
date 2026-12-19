@@ -308,6 +308,7 @@ def run(args, recipe):
     sub = args.subject
     root = ROOT / "work" / "passes" / f"sub-{sub}"
     primary = DERIV / "fmriprep"
+    ran_anatomy = False
     for i, batch in enumerate(recipe["passes"]):
         rest = batch["rest"]
         if args.fast and rest:
@@ -318,7 +319,7 @@ def run(args, recipe):
             DERIV / "fmriprep_hcprest"
             if rest
             else primary
-            if i == 0
+            if not ran_anatomy
             else DERIV / "fmriprep_passes" / batch["key"]
         )
         spaces = (
@@ -354,8 +355,8 @@ def run(args, recipe):
             cmd += ["--fs-no-reconall"]
         if batch["correction"] == "SyN":
             cmd += ["--ignore", "fieldmaps"]
-        # Later passes reuse T1w preprocessing and FreeSurfer surfaces from pass 0
-        if i:
+        # Later passes reuse T1w preprocessing and FreeSurfer surfaces from the first executed pass
+        if ran_anatomy:
             reference = anatomy_view(primary, sub, folder)
             cmd += ["--derivatives", f"fmriprep={reference}"]
             if not args.fast:
@@ -369,7 +370,7 @@ def run(args, recipe):
             subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, check=True)
         if "fMRIPrep finished successfully" not in log.read_text(errors="replace"):
             raise RuntimeError(f"Missing finish marker in {log}")
-        if i == 0:
+        if not ran_anatomy:
             pass_lesion = folder / "lesion.json"
             prov = (json.loads(pass_lesion.read_text()) if pass_lesion.is_file()
                     else {"lesion_mask": None, "lesion_source": None, "mask_sha256": None})
@@ -377,6 +378,7 @@ def run(args, recipe):
             prov_path = lesion_registration_path(sub)
             prov_path.parent.mkdir(parents=True, exist_ok=True)
             prov_path.write_text(json.dumps(prov, indent=2))
+            ran_anatomy = True
         # Hard-link outputs and figures from secondary passes back into derivatives/fmriprep
         if out != primary:
             src = out / f"sub-{sub}"

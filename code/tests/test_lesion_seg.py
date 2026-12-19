@@ -475,6 +475,18 @@ class AnalysisConsumers(LesionTestCase):
         self.assertEqual(ls.lesion_columns(parcel, lesion), {"lesion_overlap_pct": 25.0, "lesion_flagged": True})
         lesion[3] = False
         self.assertEqual(ls.lesion_columns(parcel, lesion), {"lesion_overlap_pct": 0.0, "lesion_flagged": False})
+        empty_cols = ls.lesion_columns(np.zeros(10, bool), lesion)
+        self.assertEqual(empty_cols, {"lesion_overlap_pct": None, "lesion_flagged": False})
+        json.dumps(empty_cols, allow_nan=False)
+
+    def test_metrics_fails_before_overwrite_when_source_t1w_missing(self):
+        self.nnunet_outputs()
+        m_path = ls.metrics_path(self.deriv, "X", "nnunet")
+        before = m_path.read_text()
+        ls.default_t1w("X", self.raw).unlink()
+        with self.assertRaises(FileNotFoundError):
+            ls.metrics("X", self.deriv)
+        self.assertEqual(m_path.read_text(), before)
 
     @unittest.skipUnless(ANALYSIS, "needs pandas, Nilearn and Matplotlib")
     def test_global_signal_leaves_out_lesioned_vertices(self):

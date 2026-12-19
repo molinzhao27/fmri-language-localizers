@@ -504,17 +504,22 @@ for s in "${SUBJECTS[@]}"; do
   fi
 
   # 4g. Stroke lesion masks, probability map, metrics, QC figure and fsnative projections. No --delete;
-  #     if a local desc-reviewed_mask.nii.gz already exists, explicitly exclude it from rsync so remote
-  #     timestamps can never overwrite local human edits, and warn on checksum conflict.
+  #     --update preserves newer local files, and when a local desc-reviewed_mask.nii.gz exists we also
+  #     exclude all local review companions (reviewed mask/metrics, QC figure, surface projections) so
+  #     remote timestamps can never overwrite local review work.
   if remote_dir_exists "lesion/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/lesion/${sub}"
     local_reviewed="${LOCAL_DERIV}/lesion/${sub}/anat/${sub}_space-T1w_desc-reviewed_mask.nii.gz"
     lesion_excludes=(--exclude='.DS_Store' --exclude='*.tmp*')
     if [[ -f "${local_reviewed}" ]]; then
-      lesion_excludes+=(--exclude="*_desc-reviewed_mask.nii.gz")
-      echo "  [preserve] keeping local reviewed lesion mask: ${local_reviewed}"
+      lesion_excludes+=(
+        --exclude='*_desc-reviewed_*'
+        --exclude='*_desc-lesion_qc.png'
+        --exclude='*_desc-lesion_mask.func.gii'
+      )
+      echo "  [preserve] keeping local reviewed lesion mask and review derivatives: ${local_reviewed}"
     fi
-    run_rsync "lesion/${sub}" \
+    run_rsync "lesion/${sub}" --update \
       "${lesion_excludes[@]}" \
       "${SSH_TARGET}:${REMOTE_DERIV}/lesion/${sub}/" \
       "${LOCAL_DERIV}/lesion/${sub}/"

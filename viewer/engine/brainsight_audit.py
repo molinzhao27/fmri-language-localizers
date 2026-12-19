@@ -147,7 +147,8 @@ def check_transfer(folder):
         files[name] = digest
     require("plan.json" in files, "Missing plan manifest entry")
     raw = json.loads((folder / "plan.json").read_text())
-    images = {raw["anatomy"], *(overlay["file"] for overlay in raw["overlays"])}
+    images = {raw["anatomy"], *(overlay["file"] for overlay in raw["overlays"]),
+              *(m["review_file"] for m in raw.get("maps", []) if "review_file" in m)}
     require(set(raw["images"]) == images and all(files.get(k) == raw["images"][k] for k in images),
             "Image manifest mismatch")
     lesion = raw.get("lesion")

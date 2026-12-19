@@ -62,8 +62,10 @@ private struct LesionControls: View {
                 Text(String(format: "%.2f cm³", lesion.volumeCm3))
             }
             if lesion.volumeCm3 < 20 || lesion.smallLesion == true {
+                let isEmpty = (lesion.cautionFlags?.contains("no_lesion_detected") == true)
+                    || (lesion.cautionFlags == nil && lesion.volumeCm3 == 0)
                 let verySmall = lesion.verySmallLesion == true || lesion.volumeCm3 < 10
-                Label(lesion.volumeCm3 == 0 ? "Empty mask · distance unavailable" :
+                Label(isEmpty ? "Empty mask · distance unavailable" :
                         (verySmall ? "Review very small lesion (<10 cm³)" : "Review small lesion (<20 cm³)"),
                       systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(ViewerStyle.warning)

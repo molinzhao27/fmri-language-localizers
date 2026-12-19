@@ -275,7 +275,11 @@ def lesion_overlap_pct(region, lesion):
 
 def lesion_columns(seed, lesion):
     """Resting-state QC columns of one seed: its lesion overlap and whether it reaches SEED_FLAG_PCT."""
+    import math
+
     pct = lesion_overlap_pct(seed, lesion)
+    if math.isnan(pct):
+        return {"lesion_overlap_pct": None, "lesion_flagged": False}
     return {"lesion_overlap_pct": round(pct, 1), "lesion_flagged": bool(pct >= SEED_FLAG_PCT)}
 
 
@@ -631,7 +635,9 @@ def metrics(sub, deriv=DERIV):
     auto_path = metrics_path(deriv, sub, "nnunet")
     auto = json.loads(auto_path.read_text()) if auto_path.is_file() else {}
     t1w = resolve(auto["input_t1w"]) if auto.get("input_t1w") else default_t1w(sub)
-    if auto.get("input_t1w_sha256") and t1w.is_file() and sha256(t1w) != auto["input_t1w_sha256"]:
+    if not t1w.is_file():
+        raise FileNotFoundError(f"Source T1w not found: {t1w}; cannot validate mask grid or render QC figure")
+    if auto.get("input_t1w_sha256") and sha256(t1w) != auto["input_t1w_sha256"]:
         raise ValueError(f"Source T1w {t1w} changed since nnU-Net inference (SHA-256 mismatch)")
     probseg = probseg_path(deriv, sub)
     if active.source == "reviewed":

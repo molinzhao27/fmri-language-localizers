@@ -395,6 +395,8 @@ def fit_subject(sub):
             gs = global_signal(y_raw, valid_run)
         else:
             denom = gs_unsmoothed["L"][1] + gs_unsmoothed["R"][1]
+            if denom == 0:
+                raise ValueError(f"No valid non-lesioned cortical vertices remain for GSR in {run_label}")
             gs = (gs_unsmoothed["L"][0] + gs_unsmoothed["R"][0]) / denom
         Q, bad, fd_mean, fd_thr, qc = confounds_matrix(pL, n_trs, tr, gs)
         n_good = int((~bad).sum())

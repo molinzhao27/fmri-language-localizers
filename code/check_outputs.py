@@ -1,6 +1,7 @@
 """Fail closed on missing runs, inconsistent models, stale maps and broken report links."""
 
 import argparse
+import csv
 import json
 import re
 from pathlib import Path
@@ -180,14 +181,147 @@ def record(sub, fast):
     (out / f"sub-{sub}_provenance.json").write_text(json.dumps(recipe, indent=2))
 
 
+def compare_packed(values, packed, cortical, factor, no_data=-32768):
+    """Compare float map values against int16 quantized viewer payload.
+
+    NO_DATA (-32768) is matched strictly on every cortical vertex; atol=1 applies
+    only to valid (non-NO_DATA) vertices.
+    """
+    values = np.asarray(values, dtype=float)
+    packed = np.asarray(packed, dtype=np.int64)
+    cortical = np.asarray(cortical, dtype=bool)
+    if values.shape != packed.shape or values.shape != cortical.shape:
+        raise ValueError("Viewer array length mismatch")
+    limit = 1000 if factor == 1000 else 32700
+    finite = np.isfinite(values)
+    expected = np.full(values.shape, no_data, dtype=np.int64)
+    if finite.any():
+        expected[finite] = np.rint(np.clip(values[finite] * factor, -limit, limit)).astype(np.int64)
+    exp_c = expected[cortical]
+    pak_c = packed[cortical]
+    exp_nd = exp_c == no_data
+    pak_nd = pak_c == no_data
+    if not np.array_equal(exp_nd, pak_nd):
+        raise ValueError("Viewer NO_DATA mask differs from saved data")
+    valid = ~exp_nd
+    if valid.any() and not np.allclose(exp_c[valid], pak_c[valid], atol=1, rtol=0):
+        raise ValueError("Viewer values differ from saved data")
+
+
+def compare_myelin(values, packed):
+    """Compare float myelin GIFTI values against uint16 packed viewer payload (0 = off-cortex/NaN)."""
+    values = np.asarray(values, dtype=float)
+    packed = np.asarray(packed, dtype=np.int64)
+    if values.shape != packed.shape:
+        raise ValueError("Viewer myelin array length mismatch")
+    finite = np.isfinite(values)
+    expected = np.zeros(values.shape, dtype=np.int64)
+    if finite.any():
+        expected[finite] = np.clip(1 + np.rint(values[finite] * 1000), 1, 65535).astype(np.int64)
+    if not np.array_equal(expected == 0, packed == 0):
+        raise ValueError("Viewer myelin off-cortex mask differs from saved data")
+    valid = expected > 0
+    if valid.any() and not np.allclose(expected[valid], packed[valid], atol=1, rtol=0):
+        raise ValueError("Viewer myelin values differ from saved data")
+
+
+def check_validation_table(path, allow_known_fail=False):
+    """Fail closed on unacknowledged FAIL rows in a validation TSV."""
+    with Path(path).open(newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        if not reader.fieldnames or "result" not in reader.fieldnames:
+            raise ValueError(f"Invalid validation table {path}: missing 'result' column")
+        failed = []
+        for row in reader:
+            res = (row.get("result") or "").strip()
+            if res.startswith("FAIL"):
+                if res.startswith("FAIL (known cause)") or allow_known_fail:
+                    continue
+                failed.append(f"{row.get('check', '?')}: {res} ({row.get('detail', '')})")
+        if failed:
+            raise ValueError(f"Validation failures in {path}: " + "; ".join(failed))
+
+
+def check_preprocessing_table(path, sub, recipe=None):
+    """Verify raw_sha256 and confounds_sha256 against local files whenever they exist on disk."""
+    lookup = {}
+    if recipe is not None:
+        for batch in recipe.get("passes", []):
+            group = "fmriprep_hcprest" if batch.get("rest") else "fmriprep"
+            for rel in batch.get("bold", []):
+                src = prep.RAW / rel
+                stem = src.name.split("_bold.")[0]
+                conf = D / group / Path(rel).parent / f"{stem}_desc-confounds_timeseries.tsv"
+                lookup[stem] = (src, conf)
+
+    with Path(path).open(newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        fields = reader.fieldnames or []
+        for col in ("run", "raw_sha256", "confounds_sha256"):
+            if col not in fields:
+                raise ValueError(f"Invalid preprocessing table {path}: missing '{col}' column")
+        for row in reader:
+            run = (row.get("run") or "").strip()
+            raw_sha = (row.get("raw_sha256") or "").strip()
+            conf_sha = (row.get("confounds_sha256") or "").strip()
+            if not run:
+                raise ValueError(f"Empty run name in {path}")
+            src, conf = lookup.get(run, (None, None))
+            if src is None:
+                raw_hits = sorted((prep.RAW / f"sub-{sub}").glob(f"**/func/{run}_bold.nii.gz"))
+                if not raw_hits:
+                    raw_hits = sorted((prep.RAW / f"sub-{sub}").glob(f"**/func/{run}_bold.nii"))
+                src = raw_hits[0] if raw_hits else None
+            if conf is None:
+                groups = ("fmriprep_hcprest", "fmriprep") if "_task-hcprest" in run else ("fmriprep", "fmriprep_hcprest")
+                for group in groups:
+                    conf_hits = sorted((D / group / f"sub-{sub}").glob(f"**/func/{run}_desc-confounds_timeseries.tsv"))
+                    if conf_hits:
+                        conf = conf_hits[0]
+                        break
+            if src is not None and src.is_file():
+                if not raw_sha or prep.digest(src) != raw_sha:
+                    raise ValueError(f"Raw BOLD SHA-256 mismatch for {run}: {src}")
+            if conf is not None and conf.is_file():
+                if not conf_sha or prep.digest(conf) != conf_sha:
+                    raise ValueError(f"Confounds SHA-256 mismatch for {run}: {conf}")
+
+
+def check_rest_lesion(sub, rest_dir, seed_keys, summary_df=None):
+    """When an active lesion exists alongside resting outputs, verify sub-<sub>_rest_lesion.json."""
+    active = lesion_seg.active_lesion_mask(D, sub)
+    if active is None:
+        return
+    path = require(Path(rest_dir) / f"sub-{sub}_rest_lesion.json")
+    record = json.loads(path.read_text())
+    if record.get("lesion_source") != active.source:
+        raise ValueError(f"Resting lesion metadata source mismatch in {path}")
+    if record.get("mask_sha256") != lesion_seg.sha256(active.path):
+        raise ValueError(f"Resting lesion metadata mask_sha256 stale in {path}")
+    seeds = record.get("seeds")
+    if not isinstance(seeds, dict) or set(seeds) != set(seed_keys):
+        raise ValueError(f"Resting lesion metadata seed inventory mismatch in {path}")
+    gsr_excl = record.get("gsr_excluded_vertices")
+    if (
+        not isinstance(gsr_excl, dict)
+        or set(gsr_excl) != {"L", "R"}
+        or not all(isinstance(gsr_excl[h], int) and not isinstance(gsr_excl[h], bool) and gsr_excl[h] >= 0 for h in "LR")
+    ):
+        raise ValueError(f"Invalid gsr_excluded_vertices in {path}")
+    if summary_df is not None:
+        for col in ("lesion_overlap_pct", "lesion_flagged"):
+            if col not in summary_df.columns:
+                raise ValueError(f"Missing {col} column in resting summary for lesioned subject sub-{sub}")
+
+
 def verify_viewer(sub, tasks):
     """Decode the offline payload and compare cortical values to the saved GIFTIs."""
     import base64
     import gzip
 
     prefix = f"sub-{sub}"
-    folder = D / "surface" / prefix
-    page = require(folder / f"{prefix}_desc-3d_viewer.html").read_text()
+    surf_dir = D / "surface" / prefix
+    page = require(surf_dir / f"{prefix}_desc-3d_viewer.html").read_text()
     meta = json.loads(page.split("const META = ", 1)[1].split(";\n", 1)[0])
     raw = gzip.decompress(
         base64.b64decode(
@@ -198,23 +332,67 @@ def verify_viewer(sub, tasks):
     def data(c):
         return np.frombuffer(raw, dtype=c["dtype"], count=c["length"], offset=c["offset"])
 
+    no_data = meta.get("noData")
+    if no_data != -32768:
+        raise ValueError(f"Unexpected viewer noData sentinel: {no_data}")
+
     # Compare float maps against int16 quantized values stored in the compressed viewer payload.
     def compare(values, packed, cortical, factor):
-        expected = np.where(
-            np.isfinite(values),
-            np.rint(np.clip(values.astype(float) * factor, -32700, 32700)),
-            meta["noData"],
-        )
-        if not np.allclose(expected[cortical], packed[cortical], atol=1, rtol=0):
-            raise ValueError("Viewer values differ from saved data")
+        compare_packed(values, packed, cortical, factor, no_data=no_data)
 
     if meta["subject"] != sub or {t["title"] for t in meta["tasks"]} != {fl.TASKS[t]["title"] for t in tasks}:
         raise ValueError("Wrong participant or task set in viewer")
+
+    cortex_by_hemi = {
+        h: nib.load(fl.anat_file(sub, f"hemi-{h}_desc-cortex_mask.label.gii")).darrays[0].data > 0
+        for h in "LR"
+    }
+    weak_thr = meta.get("weakSignal", 0.4)
+    fallback_ratios = None
+
+    active_lesion = lesion_seg.active_lesion_mask(D, sub)
+    lesion_masks = None
+    if active_lesion is not None:
+        if meta.get("lesion") != {"source": active_lesion.source}:
+            raise ValueError("Viewer lesion metadata differs from active lesion mask")
+        lesion_masks = lesion_seg.surface_lesion(D, sub, {h: len(cortex_by_hemi[h]) for h in "LR"})
+    elif "lesion" in meta:
+        raise ValueError("Viewer includes lesion metadata without an active lesion mask")
+
     for h in "LR":
         flags = data(meta["hemis"][h]["weak"])
-        cortex = nib.load(fl.anat_file(sub, f"hemi-{h}_desc-cortex_mask.label.gii")).darrays[0].data > 0
+        cortex = cortex_by_hemi[h]
         if not np.array_equal((flags & 2) == 0, cortex):
             raise ValueError("Viewer medial wall differs from surface")
+
+        # Bit 0: task weak BOLD signal
+        bold_sig_path = surf_dir / f"{prefix}_hemi-{h}_desc-boldSignal.shape.gii"
+        if bold_sig_path.exists():
+            bold_sig = nib.load(bold_sig_path).darrays[0].data
+            if not np.array_equal((flags & 1) > 0, (bold_sig < weak_thr) & cortex):
+                raise ValueError("Task weak BOLD signal flags differ from saved signal ratios")
+        else:
+            refs = sorted(
+                p for p in fl.FMRIPREP.glob(f"sub-{sub}/**/func/sub-{sub}_*space-T1w_boldref.nii.gz")
+                if "_task-hcprest_" not in p.name
+            )
+            if refs:
+                if fallback_ratios is None:
+                    import surface_report as sr
+
+                    fallback_ratios = sr.signal_ratios(
+                        sub, {side: {"cortex": cortex_by_hemi[side]} for side in "LR"}
+                    )
+                if not np.array_equal((flags & 1) > 0, (fallback_ratios[h] < weak_thr) & cortex):
+                    raise ValueError("Task weak BOLD signal flags differ from BOLD reference ratios")
+            elif ((flags & 1) > 0).any():
+                raise ValueError("Viewer has task weak BOLD signal flags without BOLD signal data")
+
+        # Bit 3: segmented stroke lesion mask
+        expected_lesion = (lesion_masks[h] & cortex) if lesion_masks is not None else np.zeros(len(cortex), bool)
+        if not np.array_equal((flags & 8) > 0, expected_lesion):
+            raise ValueError("Viewer lesion flags differ from surface lesion mask")
+
         for task in tasks:
             spec = fl.TASKS[task]
             item = next(t for t in meta["tasks"] if t["title"] == spec["title"])
@@ -226,30 +404,58 @@ def verify_viewer(sub, tasks):
             pairs = fl.pairs(spec)
             if len(item["pairs"]) != len(pairs):
                 raise ValueError("Viewer missing pair")
-            versions={"smoothed","unsmoothed","surface","block","blockVolume"}
-            if item["runs"]>1:
+            versions = {"smoothed", "unsmoothed", "surface", "block", "blockVolume"}
+            if item["runs"] > 1:
                 versions.add("runT")
-            folder=first/"temporal"/"volume"/task
-            with np.load(folder/"runs.npz") as archive:
-                img=nib.Nifti1Image(archive["mask"].astype("f4"),archive["affine"])
-                fraction=np.asarray(sf.sample(sub,img,h),float)
+            vol_folder = first / "temporal" / "volume" / task
+            with np.load(vol_folder / "runs.npz") as archive:
+                aff = archive["affine"] if "affine" in archive else nib.load(vol_folder / f"{pairs[0][2]}_stat-z.nii.gz").affine
+                img = nib.Nifti1Image(archive["mask"].astype("f4"), aff)
+                fraction = np.asarray(sf.sample(sub, img, h), float)
+            cov_path = surf_dir / f"{stem}_desc-coverage.npz"
+            vol_cov = {}
+            for v, suffix in (("smoothed", ""), ("unsmoothed", "_desc-unsmoothed")):
+                inside = None
+                if cov_path.is_file():
+                    with np.load(cov_path) as cov_arc:
+                        if v in cov_arc and f"{v}_affine" in cov_arc:
+                            inside = nib.Nifti1Image(cov_arc[v].astype(np.float32), cov_arc[f"{v}_affine"])
+                if inside is None:
+                    first_vol = nib.load(first / f"{stem}_contrast-{pairs[0][2]}{suffix}_stat-z.nii.gz")
+                    inside = nib.Nifti1Image((np.asarray(first_vol.dataobj) != 0).astype(np.float32), first_vol.affine)
+                vol_cov[v] = np.asarray(sf.sample(sub, inside, h), dtype=np.float64)
             for (a, b, name, _), pair in zip(pairs, item["pairs"]):
                 if (pair["a"], pair["b"]) != (a, b) or set(pair["versions"]) != versions:
                     raise ValueError("Invalid viewer pair or version")
                 path = first / f"{stem}_contrast-{name}_hemi-{h}_{sg.SUFFIX}"
                 compare(nib.load(path).darrays[0].data, data(pair["versions"]["surface"][h]), cortex, 100)
-                for key,suffix in [("block",""),("runT","_run-t")]:
+                for key, suffix in [("block", ""), ("runT", "_run-t")]:
                     if key in versions:
-                        path=first/"temporal"/"surface"/task/f"{name}{suffix}_stat-z_hemi-{h}.shape.gii"
-                        compare(nib.load(path).darrays[0].data,data(pair["versions"][key][h]),cortex,100)
-                zz=sf.sample(sub,folder/f"{name}_stat-z.nii.gz",h)
-                projected=np.where(fraction>=.5,zz/np.maximum(fraction,.5),np.nan)
-                compare(projected,data(pair["versions"]["blockVolume"][h]),cortex,100)
+                        path = first / "temporal" / "surface" / task / f"{name}{suffix}_stat-z_hemi-{h}.shape.gii"
+                        compare(nib.load(path).darrays[0].data, data(pair["versions"][key][h]), cortex, 100)
+                for v, suffix in (("smoothed", ""), ("unsmoothed", "_desc-unsmoothed")):
+                    vol_path = first / f"{stem}_contrast-{name}{suffix}_stat-z.nii.gz"
+                    zz = np.asarray(sf.sample(sub, vol_path, h), dtype=np.float64)
+                    projected = np.where(vol_cov[v] >= 0.5, zz / np.maximum(vol_cov[v], 0.5), np.nan)
+                    compare(projected, data(pair["versions"][v][h]), cortex, 100)
+                zz = np.asarray(sf.sample(sub, vol_folder / f"{name}_stat-z.nii.gz", h), dtype=np.float64)
+                projected = np.where(fraction >= 0.5, zz / np.maximum(fraction, 0.5), np.nan)
+                compare(projected, data(pair["versions"]["blockVolume"][h]), cortex, 100)
+
+        myelin_path = surf_dir / f"{prefix}_hemi-{h}_desc-myelin.shape.gii"
+        if "myelin" in meta or myelin_path.exists():
+            if "myelin" not in meta:
+                raise ValueError(f"Viewer missing myelin map for {myelin_path}")
+            require(myelin_path)
+            compare_myelin(nib.load(myelin_path).darrays[0].data, data(meta["myelin"]["hemis"][h]))
+
         if (rs.OUT / prefix / f"{prefix}_rest_runs.tsv").exists():
+            if "rest" not in meta:
+                raise ValueError("Viewer missing resting-state maps")
             signal = (
                 nib.load(rs.OUT / prefix / f"{prefix}_hemi-{h}_desc-restSignal.shape.gii").darrays[0].data
             )
-            if not np.array_equal((flags & 4) > 0, (signal < 0.4) & cortex):
+            if not np.array_equal((flags & 4) > 0, (signal < weak_thr) & cortex):
                 raise ValueError("Rest signal flags differ from resting data")
             if {seed["key"] for seed in meta["rest"]["seeds"]} != {row[0] for row in rs.seeds_for(sub)}:
                 raise ValueError("Viewer seed list mismatch")
@@ -260,7 +466,7 @@ def verify_viewer(sub, tasks):
 
 
 # End-to-end integrity check of inputs, maps, summaries, viewer payload, rest outputs, and report links.
-def verify(sub, fast, skip_qc=False):
+def verify(sub, fast, skip_qc=False, allow_known_fail=False):
     prefix = f"sub-{sub}"
     out = D / "firstlevel" / prefix
     checks = val.OUT / prefix
@@ -347,11 +553,13 @@ def verify(sub, fast, skip_qc=False):
     for p in out.glob("*_stat-z.nii.gz"):
         if p.name not in expected and not re.search(r"_run-[^_]+_stat-z", p.name):
             raise ValueError(f"Stale volume {p}")
-    require(checks / f"{prefix}_validation.tsv")
-    require(checks / f"{prefix}_preprocessing.tsv")
+    check_validation_table(require(checks / f"{prefix}_validation.tsv"), allow_known_fail=allow_known_fail)
+    check_preprocessing_table(require(checks / f"{prefix}_preprocessing.tsv"), sub, recipe=recipe)
     require(checks / f"{prefix}_provenance.json")
     if not fast:
-        require(checks / f"{prefix}_surface_calibration.tsv")
+        check_validation_table(
+            require(checks / f"{prefix}_surface_calibration.tsv"), allow_known_fail=allow_known_fail
+        )
         verify_viewer(sub, tasks)
         if "production" in tasks:
             require(checks / f"{prefix}_block_visits.tsv")
@@ -391,6 +599,7 @@ def verify(sub, fast, skip_qc=False):
                 for key, *_ in rs.seeds_for(sub):
                     require(rest / f"{prefix}_seed-{key}_hemi-{h}_{rs.SUFFIX}")
                     require(surf / f"{prefix}_seed-{key}_surface.png")
+            check_rest_lesion(sub, rest, keys, summary_seeds)
     report = require(D / "reports" / f"{prefix}.html")
     if 'id="temporal"' not in report.read_text():
         raise ValueError("Missing temporal diagnostic section")
@@ -410,10 +619,11 @@ if __name__ == "__main__":
     ap.add_argument("sub")
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--skip-qc", action="store_true")
+    ap.add_argument("--allow-known-fail", action="store_true")
     args = ap.parse_args()
     if args.action == "record":
         record(args.sub, args.fast)
     elif args.action == "behavior":
         behavior(args.sub)
     else:
-        verify(args.sub, args.fast, args.skip_qc)
+        verify(args.sub, args.fast, args.skip_qc, allow_known_fail=args.allow_known_fail)

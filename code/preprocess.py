@@ -128,17 +128,25 @@ def lesion_roi(batch):
     if lesion is None:
         return None
     t1w = sorted((RAW / batch["anatomy"]).glob("*_T1w.nii.gz"))[0]
-    for source in (lesion.source, "nnunet"):
-        metrics_file = lesion_seg.metrics_path(DERIV, sub, source)
-        if metrics_file.is_file():
-            meta = json.loads(metrics_file.read_text())
-            if meta.get("input_t1w"):
-                recorded = Path(meta["input_t1w"]).name
-                if recorded != t1w.name:
-                    raise ValueError(f"Lesion mask was segmented from {recorded}, not the reference {t1w.name}")
-            if meta.get("input_t1w_sha256") and lesion_seg.sha256(t1w) != meta["input_t1w_sha256"]:
-                raise ValueError(f"Reference T1w {t1w.name} changed since lesion segmentation (SHA-256 mismatch)")
-            break
+    metrics_file = lesion_seg.metrics_path(DERIV, sub, lesion.source)
+    if not metrics_file.is_file():
+        raise ValueError(
+            f"Missing validated metrics for active {lesion.source} lesion mask ({metrics_file.name}); "
+            f"run `lesion_seg.py metrics {sub}` first."
+        )
+    meta = json.loads(metrics_file.read_text())
+    actual_sha = lesion_seg.sha256(lesion.path)
+    if meta.get("mask_sha256") != actual_sha:
+        raise ValueError(
+            f"Stale metrics for active {lesion.source} lesion mask ({metrics_file.name} records "
+            f"{meta.get('mask_sha256')}, on disk {actual_sha}); run `lesion_seg.py metrics {sub}` first."
+        )
+    if meta.get("input_t1w"):
+        recorded = Path(meta["input_t1w"]).name
+        if recorded != t1w.name:
+            raise ValueError(f"Lesion mask was segmented from {recorded}, not the reference {t1w.name}")
+    if meta.get("input_t1w_sha256") and lesion_seg.sha256(t1w) != meta["input_t1w_sha256"]:
+        raise ValueError(f"Reference T1w {t1w.name} changed since lesion segmentation (SHA-256 mismatch)")
     if not lesion_seg.grids_match_header(lesion.path, t1w):
         raise ValueError(f"Lesion mask {lesion.path.name} grid/affine differs from {t1w.name}")
     return lesion, t1w, t1w.name.removesuffix("_T1w.nii.gz") + "_label-lesion_roi.nii.gz"
@@ -269,8 +277,8 @@ def verify(sub, recipe, fast=False):
     if actual != expected:
         raise ValueError(f"Task run set differs from raw BIDS: {actual ^ expected}")
     active = lesion_seg.active_lesion_mask(DERIV, sub)
+    prov_file = lesion_registration_path(sub)
     if active is not None:
-        prov_file = lesion_registration_path(sub)
         if not prov_file.is_file():
             raise ValueError(
                 f"Active lesion mask exists for sub-{sub}, but fMRIPrep outputs lack lesion registration "
@@ -281,6 +289,13 @@ def verify(sub, recipe, fast=False):
             raise ValueError(
                 f"fMRIPrep registration for sub-{sub} used a different lesion mask "
                 f"({prov.get('mask_sha256')}) than the active {active.source} mask; rerun without --reuse-preproc."
+            )
+    elif prov_file.is_file():
+        prov = json.loads(prov_file.read_text())
+        if prov.get("mask_sha256") is not None:
+            raise ValueError(
+                f"fMRIPrep registration for sub-{sub} used a lesion mask ({prov.get('mask_sha256')}), "
+                "but no active lesion mask exists now; rerun without --reuse-preproc."
             )
 
 

@@ -511,3 +511,32 @@ class AnatomicalTests(unittest.TestCase):
         # Missing landmark name in slices arg raises ValueError, not KeyError.
         with self.assertRaisesRegex(ValueError, "name"):
             bridge._parse_landmarks_arg([{"ras": [0., 0., 0.]}])
+
+    def test_swapped_manual_nasion_and_tip_rejected_in_soft_distance_bands(self):
+        rows = [dict(r, source="manual", verified=True) for r in self.proposals["landmarks"]]
+        mesh, frame = self.study.head.mesh, self.study.head.frame
+        tip = np.asarray(rows[1]["ras"], dtype=float)
+        rel = mesh.verts - frame.origin
+        mid_ant = (np.abs(rel @ frame.x) < 1.5) & ((rel @ frame.y) > 40.) & (((mesh.verts - tip) @ frame.z) > 10.)
+        candidates = mesh.verts[mid_ant]
+        for target_mm, bounds in ((25., (15., 30.)), (70., (65., 90.))):
+            with self.subTest(distance_mm=target_mm):
+                dists = np.linalg.norm(candidates - tip, axis=1)
+                upper = candidates[int(np.argmin(np.abs(dists - target_mm)))]
+                actual = float(np.linalg.norm(upper - tip))
+                self.assertGreater(actual, bounds[0])
+                self.assertLess(actual, bounds[1])
+                # Swapped: Nasion placed inferiorly at Nose tip, Nose tip placed superiorly.
+                swapped = list(rows)
+                swapped[0] = dict(rows[0], ras=tip.tolist())
+                swapped[1] = dict(rows[1], ras=upper.tolist())
+                report = head.validate_landmarks(self.study, swapped)
+                self.assertFalse(report["valid"], report)
+                self.assertFalse(report["can_export"], report)
+                self.assertIn("Nasion: nose_orientation", report["errors"])
+                self.assertIn("Nose tip: nose_orientation", report["errors"])
+                self.assertIn("Nasion: nasion_tip_distance", report["warnings"])
+                out = self.tmp / f"swapped_{int(target_mm)}"
+                with self.assertRaisesRegex(ValueError, "nose_orientation"):
+                    plan.export(self.study, [{"not": "read"}], swapped, out, False)
+                self.assertFalse(out.exists())

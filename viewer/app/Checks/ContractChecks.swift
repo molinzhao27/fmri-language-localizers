@@ -53,6 +53,7 @@ func checkContracts(_ root: URL, mesh: BinaryMesh, descriptor: MeshDescriptor) t
     try Data([1,0,2]).write(to: short)
     try expectFailure({ try BinaryMesh.load(invalidMask, center: .zero) }, "nonbinary lesion mask")
     try checkTrajectoryContracts(legacy: task)
+    try checkLesionPreviewContracts(root, mesh: mesh)
     try expect(task.runZ?["a"] == .some(nil), "Nullable run value")
     try expectFailure({ try task.validate(key: "rest/legacy", size: 1, threshold: 0.3) }, "task value under a rest key")
     try expect(TargetPlan.uniqueName("  IFG (op) ", region: "custom", existing: ["IFG_op"]) == "IFG_op_2", "Unique safe name")
@@ -176,6 +177,121 @@ private func checkTrajectoryContracts(legacy: PickResponse) throws {
     try expect(try flat.cli() == ["pick", "--trajectory"] && flags == ["curved": false, "trajectory": true],
                "CLI omits a false flag while worker JSON preserves it")
     try expect(try EngineArgument.flag(true).cli(key: "curved") == ["--curved"], "Curved CLI flag")
+}
+
+@MainActor
+private func checkLesionPreviewContracts(_ root: URL, mesh: BinaryMesh) throws {
+    let key = "production/test"
+    let ovPath = root.appendingPathComponent("lesion-preview-overlay.bin")
+    try bytes([Float(5), 5, 5]).write(to: ovPath)
+    let ovInfo = try JSONDecoder().decode(OverlayResponse.self, from: Data("""
+    {"key":"\(key)","kind":"task","unit":"z","default_threshold":3.1,"max":10,"overlay_L":"\(ovPath.path)"}
+    """.utf8))
+    let meshes = MeshBundle(cortex: ["L": mesh], skin: nil, center: [0, 0, 0], skinError: nil)
+    let overlay = OverlayBuffers(info: ovInfo, texcoords: ["L": try mesh.texcoords(overlayPath: ovPath.path)])
+
+    func makePick(z: Double = 4.2, inROI: Bool = true, inLesion: Bool? = false, distance: Any? = 12.0,
+                  decoder: JSONDecoder = JSONDecoder()) throws -> PickResponse {
+        var node: [String: Any] = ["i": 0, "j": 0, "ras": [-1, 2, 3], "in_roi": inROI]
+        var obj: [String: Any] = [
+            "ras": [-1, 2, 3], "ijk": [95, 116, 115], "region": "L-IFG", "z": z, "in_roi": inROI,
+            "axes": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "curved": false, "trajectory": true,
+        ]
+        if let inLesion {
+            obj["in_lesion"] = inLesion
+            node["in_lesion"] = inLesion
+        }
+        if let distance {
+            obj["distance_to_lesion_mm"] = distance
+            node["distance_to_lesion_mm"] = distance
+        }
+        obj["grid_points"] = [node]
+        return try decoder.decode(PickResponse.self, from: JSONSerialization.data(withJSONObject: obj))
+    }
+
+    // Distance boundary and NaN checks on PickResponse helpers.
+    let lenient = JSONDecoder()
+    lenient.nonConformingFloatDecodingStrategy = .convertFromString(positiveInfinity: "Infinity",
+                                                                    negativeInfinity: "-Infinity", nan: "NaN")
+    let legacy = try makePick(inLesion: nil, distance: nil)
+    let safe = try makePick(inLesion: false, distance: 5.01)
+    let boundary = try makePick(inLesion: false, distance: 5.0)
+    let inside = try makePick(inLesion: true, distance: 0.0)
+    let insideNilDist = try makePick(inLesion: true, distance: nil)
+    let zeroDist = try makePick(inLesion: false, distance: 0.0)
+    let nanDist = try makePick(inLesion: false, distance: "NaN", decoder: lenient)
+    try expect(!legacy.hasLesionProximity && !safe.hasLesionProximity && !nanDist.hasLesionProximity &&
+               nanDist.minLesionDistanceMm == nil && legacy.lesionWarning == nil && safe.lesionWarning == nil,
+               "Legacy, >5 mm and NaN distances must not trigger lesion confirmation")
+    try expect(boundary.hasLesionProximity && boundary.needsLesionConfirmation && !boundary.intersectsLesion &&
+               boundary.lesionWarning == "Target within 5 mm of lesion (5.0 mm)",
+               "Inclusive 5.0 mm boundary must require lesion confirmation")
+    try expect(inside.isCenterInsideLesion && inside.intersectsLesion && inside.needsLesionConfirmation &&
+               inside.lesionWarning == "Target inside lesion" &&
+               insideNilDist.isCenterInsideLesion && insideNilDist.needsLesionConfirmation &&
+               zeroDist.isCenterInsideLesion && zeroDist.needsLesionConfirmation,
+               "Targets inside lesion must require lesion confirmation")
+
+    // AppState.addPreviewTarget confirmation gates: safe, lesion-only, and combined control+lesion.
+    let state = AppState()
+    state.loaded = try JSONDecoder().decode(LoadResponse.self, from: Data("""
+    {"subject":"D","t1_sha256":"hash","t1_shape":[192,244,232],
+     "affine":[[1,0,0,-96],[0,1,0,-114],[0,0,1,-112],[0,0,0,1]],"center_ras":[0,0,0],"meshes":{},
+     "tasks":[],"has_v21_template":false}
+    """.utf8))
+    state.study = StudyContext(root: root, id: StudyID(subject: "D", session: nil), cache: root)
+    state.meshes = meshes
+    state.overlay = overlay
+    state.selectedContrastKey = key
+    state.threshold = 3.1
+    state.setTMSMode(true)
+
+    let hit = SurfaceHit(ras: [-1, 2, 3], hemisphere: "L", vertex: 0, value: 4.2)
+
+    // 1) Safe point adds directly without confirmation.
+    state.preview = PickPreview(hit: hit, key: key, threshold: 3.1, pick: safe)
+    state.addPreviewTarget(size: 1)
+    try expect(state.targets.count == 1 && state.overrideSize == nil &&
+               !state.targets[0].confirmedLesion && !state.targets[0].allowBelowThreshold &&
+               state.targets[0].payload.allow_lesion_proximity == nil,
+               "Safe target should add directly without lesion confirmation")
+
+    // 2) Lesion-only point requires explicit confirmedLesion.
+    state.preview = PickPreview(hit: hit, key: key, threshold: 3.1, pick: inside)
+    try expect(state.preview?.lesionWarning == "Target inside lesion" &&
+               state.preview?.needsLesionConfirmation == true && state.preview?.isInsideLesion == true,
+               "PreviewHUD metadata for lesion-overlapping pick")
+    state.addPreviewTarget(size: 1)
+    try expect(state.targets.count == 1 && state.overrideSize == 1,
+               "Lesion-overlapping target must not be added without confirmation")
+    state.addPreviewTarget(size: 1, confirmedControl: true)
+    try expect(state.targets.count == 1 && state.overrideSize == 1,
+               "confirmedControl alone must not bypass lesion confirmation")
+    state.addPreviewTarget(size: 1, confirmedLesion: true)
+    try expect(state.targets.count == 2 && state.overrideSize == nil &&
+               state.targets[1].confirmedLesion && !state.targets[1].allowBelowThreshold &&
+               state.targets[1].payload.allow_lesion_proximity == true,
+               "Confirming lesion proximity adds the target and sets allow_lesion_proximity")
+
+    // 3) Combined below-threshold control + perilesional target requires BOTH confirmations.
+    let both = try makePick(z: 1.5, inROI: false, inLesion: false, distance: 2.4)
+    state.preview = PickPreview(hit: hit, key: key, threshold: 3.1, pick: both)
+    state.addPreviewTarget(size: 1)
+    try expect(state.targets.count == 2 && state.overrideSize == 1,
+               "Combined control+lesion target must open confirmation")
+    state.addPreviewTarget(size: 1, confirmedControl: true)
+    try expect(state.targets.count == 2 && state.overrideSize == 1,
+               "Control confirmation alone must not add a combined control+lesion target")
+    state.addPreviewTarget(size: 1, confirmedLesion: true)
+    try expect(state.targets.count == 2 && state.overrideSize == 1,
+               "Lesion confirmation alone must not add a combined control+lesion target")
+    state.addPreviewTarget(size: 1, confirmedControl: true, confirmedLesion: true)
+    try expect(state.targets.count == 3 && state.overrideSize == nil &&
+               state.targets[2].allowBelowThreshold && state.targets[2].confirmedLesion &&
+               state.targets[2].payload.allow_below_threshold &&
+               state.targets[2].payload.allow_lesion_proximity == true,
+               "Confirming both control and lesion adds the target with both flags set")
+    print("Lesion preview confirmation, distance boundaries and combined control+lesion checks passed")
 }
 
 @MainActor

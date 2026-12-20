@@ -440,6 +440,7 @@ private struct TargetList: View {
                         .font(.caption.bold()).foregroundStyle(ViewerStyle.warning)
                         .padding(.horizontal, 6).padding(.vertical, 3)
                         .background(ViewerStyle.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                        .help(target.lesionStatusDetail ?? warning)
                 }
             }
             if let target = state.selectedTarget {

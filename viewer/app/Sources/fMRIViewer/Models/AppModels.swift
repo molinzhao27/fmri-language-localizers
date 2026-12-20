@@ -312,6 +312,9 @@ struct PickPreview: Sendable, Equatable {
     var markerRAS: [Double] { surfaceAnchor ?? hit.ras }
     var coilReadout: CoilReadout? { pick.flatMap { CoilReadout(pick: $0, angle: coilAngle, mode: angleMode) } }
     var gyrusGuide: GyrusGuide? { GyrusGuide(pick: pick, coilAngle: coilAngle) }
+    var lesionWarning: String? { pick?.lesionWarning }
+    var needsLesionConfirmation: Bool { pick?.needsLesionConfirmation ?? false }
+    var isInsideLesion: Bool { pick?.intersectsLesion ?? false }
 
     // The engine's warnings about the site itself. The sentences about the gyrus fit and the scalp
     // contact of the centre pose are left out, because the coil readout presents those.
@@ -397,6 +400,7 @@ struct TargetPlan: Identifiable, Equatable, Sendable {
     let threshold: Double
     var pick: PickResponse
     var allowBelowThreshold: Bool
+    var confirmedLesion: Bool = false
     var grid: GridSettings
     var validatedGrid: GridSettings
     var clickedValue: Double?
@@ -404,16 +408,35 @@ struct TargetPlan: Identifiable, Equatable, Sendable {
     var surfaceAnchor: [Double]?
     var markerRAS: [Double] { surfaceAnchor ?? pick.ras }
 
+    var hasLesionProximity: Bool { pick.hasLesionProximity }
+    var intersectsLesion: Bool { pick.intersectsLesion }
+    var needsLesionConfirmation: Bool { hasLesionProximity && !confirmedLesion }
+
     var lesionWarning: String? {
-        if pick.inLesion == true || pick.distanceToLesionMm == 0 { return "Target inside lesion" }
-        if let mm = pick.distanceToLesionMm, mm <= 5 { return "Target within 5 mm of lesion" }
+        if pick.isCenterInsideLesion { return "Target inside lesion" }
+        if pick.isCenterNearLesion { return "Target within 5 mm of lesion" }
         if isEditing {
             return (pick.inLesion != nil && pick.distanceToLesionMm != nil) ? "Rechecking grid against lesion" : nil
         }
-        if pick.gridPoints.contains(where: { $0.inLesion == true || $0.distanceToLesionMm == 0 }) {
-            return "Grid intersects lesion"
+        if pick.gridIntersectsLesion { return "Grid intersects lesion" }
+        if pick.gridNearLesion { return "Grid within 5 mm of lesion" }
+        return nil
+    }
+
+    // Detailed lesion status with millimeter distance for the export confirmation gate.
+    var lesionStatusDetail: String? {
+        if pick.isCenterInsideLesion { return "Inside lesion" }
+        if let mm = pick.distanceToLesionMm, mm.isFinite, mm <= PickResponse.lesionProximityLimitMm {
+            return String(format: "%.1f mm from lesion (≤5 mm)", mm)
         }
-        if pick.gridPoints.contains(where: { ($0.distanceToLesionMm ?? .infinity) <= 5 }) {
+        if pick.gridIntersectsLesion {
+            let count = pick.gridPoints.filter(\.isInsideLesion).count
+            return count > 1 ? "Grid intersects lesion (\(count) nodes)" : "Grid intersects lesion"
+        }
+        if pick.gridNearLesion {
+            if let mm = pick.minLesionDistanceMm {
+                return String(format: "Grid within 5 mm of lesion (min %.1f mm)", mm)
+            }
             return "Grid within 5 mm of lesion"
         }
         return nil
@@ -452,7 +475,8 @@ struct TargetPlan: Identifiable, Equatable, Sendable {
                                    hemisphere: pick.hemisphere, vertex: pick.vertex,
                                    angle_mode: gyrus ? CoilAngleMode.gyrus.rawValue : nil,
                                    expected_coil_angle: gyrus ? grid.angle : nil,
-                                   surface_vertex: gyrus ? pick.surfaceVertex : nil)
+                                   surface_vertex: gyrus ? pick.surfaceVertex : nil,
+                                   allow_lesion_proximity: (hasLesionProximity && confirmedLesion) ? true : nil)
     }
 
     // How the live coil angle was chosen and how the coil sits. Nil for an unoriented marker.

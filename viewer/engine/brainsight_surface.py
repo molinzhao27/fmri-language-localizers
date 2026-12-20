@@ -695,6 +695,8 @@ def _draft_target(study, entry):
     bp.validate_grid(size, spacing, input_angle, curved, trajectory, angle_mode=angle_mode)
     allow = entry.get("allow_below_threshold", False)
     require(type(allow) is bool, "allow_below_threshold must be an explicit boolean")
+    allow_lesion = entry.get("allow_lesion_proximity", False)
+    require(type(allow_lesion) is bool, "allow_lesion_proximity must be an explicit boolean")
     region = entry.get("region")
     ras = entry.get("ras")
     point = entry.get("point")
@@ -722,7 +724,7 @@ def _draft_target(study, entry):
         require(entry["map_hash"] == source_digest, "Source files changed. Reload.")
     item = view.draft(site["region"], threshold, site["ijk"], spacing, size, input_angle,
                       allow, entry.get("name"), site=site, curved=curved, trajectory=trajectory,
-                      angle_mode=angle_mode)
+                      angle_mode=angle_mode, allow_lesion_proximity=allow_lesion)
     if angle_mode == "gyrus":
         if "expected_coil_angle" in entry:
             require(bp.same_coil_angle(entry["expected_coil_angle"], item["coil_angle"]),
@@ -775,10 +777,15 @@ def cmd_export(args):
                        include_all_overlays=req.get("include_all_overlays", False))
     plan = json.loads((folder / "plan.json").read_text())
     overridden = [t["name"] for t, item in zip(plan["targets"], items) if item.get("allow_below_threshold")]
+    lesion_overridden = [
+        t["name"] for t, item in zip(plan["targets"], plan["selection"])
+        if study.lesion and bp.has_lesion_proximity(item) and item.get("allow_lesion_proximity")
+    ]
     return {"folder": str(folder), "zip": str(folder.with_name(folder.name + ".zip")),
             "has_bsproj": (folder / "DRAFT.bsproj").is_file(), "warnings": plan["warnings"],
             "reconstructions": [r["name"] for r in plan.get("reconstructions", [])],
             "summary": {"subject": study.subject, "overrides": overridden,
+                        "lesion_overrides": lesion_overridden,
                         "functional_overlays": sum(o["kind"] in ("z", "r") for o in plan["overlays"]),
                         **{name: len(plan[name]) for name in ("targets", "grids", "landmarks", "overlays")}}}
 

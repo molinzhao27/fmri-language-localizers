@@ -583,7 +583,7 @@ def _inspect(head, points, manual_names=(), *, check_image=False):
             reject(LANDMARKS[:2], "nasion_tip_distance")
         elif not 30. <= dist <= 65.:
             reject(LANDMARKS[:2], "nasion_tip_distance", allow_soft=True)
-        elif (tip - bridge) @ frame.y < 12. or (bridge - tip) @ frame.z <= 0.:
+        if (tip - bridge) @ frame.y < 12. or (bridge - tip) @ frame.z <= 0.:
             reject(LANDMARKS[:2], "nose_orientation")
     if left is not None and right is not None:
         reflected = left - 2. * ((left - frame.origin) @ frame.x) * frame.x

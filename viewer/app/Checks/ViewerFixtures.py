@@ -1,4 +1,6 @@
 """Add known surface values and menu choices to a private copy of the synthetic study."""
+import hashlib
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -40,6 +42,12 @@ def main():
     image.set_sform(t1.affine, 1)
     image.set_qform(t1.affine, 1)
     nib.save(image, lesion)
+    metrics = lesion.with_name("sub-DEMO_space-T1w_desc-reviewed_metrics.json")
+    metrics.write_text(json.dumps({
+        "subject": "DEMO",
+        "source": "reviewed",
+        "mask_sha256": hashlib.sha256(lesion.read_bytes()).hexdigest(),
+    }) + "\n")
     counts = {}
     for side in "LR":
         pial = destination / f"fmriprep/sub-DEMO/ses-01/anat/sub-DEMO_ses-01_hemi-{side}_pial.surf.gii"

@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import sys
+import urllib.parse
 from pathlib import Path
 
 import lesion_seg
@@ -31,14 +32,20 @@ IQMS = [("fd_mean", "mean FD (mm)", "{:.2f}"), ("fd_perc", "% vols FD>0.2", "{:.
         ("cnr", "CNR (anat)", "{:.2f}"), ("cjv", "CJV (anat)", "{:.2f}"), ("snr_total", "SNR (anat)", "{:.1f}")]
 
 
-# Return an HTML-escaped path relative to derivatives/reports/.
+# Return a URL-quoted, HTML-escaped path relative to derivatives/reports/.
 def rel(path):
-    return html.escape(os.path.relpath(path, DERIV / "reports"))
+    rel_path = Path(os.path.relpath(path, DERIV / "reports")).as_posix()
+    return html.escape(urllib.parse.quote(rel_path, safe="/"), quote=True)
+
+
+# Return a URL-quoted, HTML-escaped URL fragment value.
+def frag(value):
+    return html.escape(urllib.parse.quote(str(value), safe=""), quote=True)
 
 
 # Render a list of row dicts as an escaped HTML table.
 def table(rows, columns):
-    head = "".join(f"<th>{html.escape(c)}</th>" for c in columns)
+    head = "".join(f"<th>{html.escape(str(c))}</th>" for c in columns)
     body = "".join("<tr>" + "".join(f"<td>{html.escape(str(r.get(c, '')))}</td>" for c in columns) + "</tr>"
                    for r in rows)
     return f"<table><tr>{head}</tr>{body}</table>"
@@ -90,8 +97,8 @@ function choose(sub) {
   const before = frames[current];
   current = sub;
   who.value = sub;
-  history.replaceState(null, "", "#" + sub);
-  document.getElementById("report").setAttribute("href", "sub-" + sub + ".html");
+  history.replaceState(null, "", "#" + encodeURIComponent(sub));
+  document.getElementById("report").setAttribute("href", "sub-" + encodeURIComponent(sub) + ".html");
   document.getElementById("wait").textContent = "Loading sub-" + sub + "…";
   if (!frames[sub]) {
     const el = document.createElement("iframe");
@@ -122,8 +129,9 @@ const step = d => choose(items[(items.findIndex(it => it.sub === current) + d + 
 who.addEventListener("change", () => choose(who.value));
 document.getElementById("prev").addEventListener("click", () => step(-1));
 document.getElementById("next").addEventListener("click", () => step(1));
-window.addEventListener("hashchange", () => choose(location.hash.slice(1)));
-choose(items.some(it => it.sub === location.hash.slice(1)) ? location.hash.slice(1) : items[0].sub);
+const hashSub = () => { try { return decodeURIComponent(location.hash.slice(1)); } catch { return location.hash.slice(1); } };
+window.addEventListener("hashchange", () => choose(hashSub()));
+choose(items.some(it => it.sub === hashSub()) ? hashSub() : items[0].sub);
 </script>
 </body></html>
 """
@@ -160,7 +168,7 @@ def lesion_section(sub, deriv=None):
     reviewed = m["source"] == "reviewed"
     source = "Reviewed (human-edited mask)" if reviewed else "nnU-Net ATLASv2 (automated, unreviewed)"
     parts = ["<h2 id=\"lesion\">Lesion Segmentation &amp; QC</h2>",
-             f"<p>Source: <b>{source}</b>. Chronic T1w model of Truzman, Lambon Ralph &amp; Halai (2026): "
+             f"<p>Source: <b>{html.escape(source)}</b>. Chronic T1w model of Truzman, Lambon Ralph &amp; Halai (2026): "
              "nnU-Net v2.3.1 ensemble of 3d_fullres and 3d_fullres_resenc (ATLAS v2, folds 0–4), "
              "postprocessed and restricted to a SynthStrip brain mask. A reviewed mask "
              "(<code>desc-reviewed_mask.nii.gz</code>) always takes precedence. The mask is passed to fMRIPrep "
@@ -225,7 +233,7 @@ def rest_section(sub, rest_dir=None):
                      "FD &gt; 0.5 mm frame censoring, Fisher-z averaging). "
                      "<code>split_half_r</code> is the whole-cortex spatial correlation between the first two usable runs "
                      "excluding the seed. Also in the <a href='viewer.html#{sub}'>3D viewer</a> (under "
-                     "<i>Resting-state FC (hcprest)</i>).</p>".format(sub=sub))
+                     "<i>Resting-state FC (hcprest)</i>).</p>".format(sub=frag(sub)))
         if modern:
             parts.append("<p>Joint cosine bandpass and nuisance projection. FD above 0.5 mm or standardized DVARS above 1.5 censors that frame and normally one adjacent "
                          "frame on either side. Seed vertices and a 5 mm mesh margin are excluded from spatial "
@@ -291,10 +299,12 @@ def rest_section(sub, rest_dir=None):
 def main(sub):
     out = DERIV / "reports" / f"sub-{sub}.html"
     out.parent.mkdir(parents=True, exist_ok=True)
-    parts = [f"<h1>sub-{sub}</h1>"]
+    sub_html = html.escape(sub)
+    sub_frag = frag(sub)
+    parts = [f"<h1>sub-{sub_html}</h1>"]
     viewer = DERIV / "surface" / f"sub-{sub}" / f"sub-{sub}_desc-3d_viewer.html"
     if viewer_page() and viewer.exists():
-        parts.append(f"<p><a href='viewer.html#{sub}'>3D viewer</a>: this participant's maps on a model that "
+        parts.append(f"<p><a href='viewer.html#{sub_frag}'>3D viewer</a>: this participant's maps on a model that "
                      "turns and zooms, with a menu to switch to the other participants.</p>")
     guide = ROOT / "docs" / "report_guide.html"
     if guide.exists():  # how to read every table and figure, with images from this folder's reports
@@ -308,7 +318,7 @@ def main(sub):
     if fmriprep.exists():
         extra_fp = sorted((DERIV / "fmriprep").glob(f"sub-{sub}_*.html"))
         lbl = "fMRIPrep report (initial pass)" if extra_fp else "fMRIPrep report"
-        parts.append(f"<li><a href='{rel(fmriprep)}'>{lbl}</a> (registration, distortion correction, "
+        parts.append(f"<li><a href='{rel(fmriprep)}'>{html.escape(lbl)}</a> (registration, distortion correction, "
                      "motion, signal dropout)</li>")
         for fp in extra_fp:
             tag = fp.stem.split(f"sub-{sub}_", 1)[1]
@@ -331,8 +341,16 @@ def main(sub):
         qc_rows.append(row)
     if qc_rows:
         cols = ["scan"] + [label for _, label, _ in IQMS if any(label in r for r in qc_rows)]
-        head = "".join(f"<th>{c}</th>" for c in cols)
-        body = "".join("<tr>" + "".join(f"<td>{r.get(c, '')}</td>" for c in cols) + "</tr>" for r in qc_rows)
+        head = "".join(f"<th>{html.escape(str(c))}</th>" for c in cols)
+        body = "".join(
+            "<tr>"
+            + "".join(
+                f"<td>{r.get(c, '') if c == 'scan' else html.escape(str(r.get(c, '')))}</td>"
+                for c in cols
+            )
+            + "</tr>"
+            for r in qc_rows
+        )
         parts.append(f"<h2>Scan quality (MRIQC)</h2><table><tr>{head}</tr>{body}</table>")
     parts.extend(lesion_section(sub))
 
@@ -386,7 +404,7 @@ def main(sub):
                     cols = [k for k in data[0] if not k.endswith("_sha256")]
                     if suffix=="preprocessing":
                         note += " Session hand takes precedence over participant defaults. Check long readouts and extended phase FOV for residual distortion and dropout. The per-run summaries are the source for correction methods."
-                    parts.append(f"<h2>{title}</h2><p>{note}</p>"+table(data,cols))
+                    parts.append(f"<h2>{html.escape(title)}</h2><p>{html.escape(note)}</p>"+table(data,cols))
         spatial = checks/f"sub-{sub}_spatial.tsv"
         if spatial.exists():
             with spatial.open() as f:
@@ -442,7 +460,7 @@ def main(sub):
                          "<b>Hatching</b> marks incomplete run coverage on surface fits, missing data or weak BOLD signal (signal loss near the sinuses and "
                          "skull base, mostly ventral temporal and orbitofrontal): no color there does not mean "
                          "no activation. "
-                         f"The <a href='viewer.html#{sub}'>3D viewer</a> can be turned and zoomed, and shows any "
+                         f"The <a href='viewer.html#{sub_frag}'>3D viewer</a> can be turned and zoomed, and shows any "
                          "two conditions of a task against each other, not only the contrasts pictured here.</p>")
             for r in rows:
                 pngs = [png for q, png in panels if q is r]  # fixed columns: volume, surface, unsmoothed
@@ -479,7 +497,7 @@ def main(sub):
              "table{border-collapse:collapse;font-size:13px} td,th{border:1px solid #ccc;padding:3px 6px} "
              ".pair{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px} "
              ".restgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}")
-    out.write_text(f"<!doctype html><meta charset='utf-8'><title>sub-{sub}</title><style>{style}</style>"
+    out.write_text(f"<!doctype html><meta charset='utf-8'><title>sub-{sub_html}</title><style>{style}</style>"
                    + "\n".join(parts))
     print(out)
 

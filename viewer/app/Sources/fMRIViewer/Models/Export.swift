@@ -21,10 +21,20 @@ extension AppState {
     }
 
     var exportControlTargets: [String] { targets.filter(\.allowBelowThreshold).map(\.name) }
+    var exportLesionTargets: [TargetPlan] { targets.filter(\.hasLesionProximity) }
+    var canConfirmExportOptions: Bool { exportLesionTargets.isEmpty || exportLesionAcknowledged }
 
     var exportDetails: String {
+        var lines = [exportPlanLine]
         let controls = exportControlTargets
-        return exportPlanLine + (controls.isEmpty ? "" : "\nControl targets · " + controls.joined(separator: ", "))
+        if !controls.isEmpty {
+            lines.append("Control targets · " + controls.joined(separator: ", "))
+        }
+        let lesions = exportLesionTargets
+        if !lesions.isEmpty {
+            lines.append("Lesion proximity · " + lesions.map(\.name).joined(separator: ", "))
+        }
+        return lines.joined(separator: "\n")
     }
 
     var exportSummary: String { "\(exportMode)\n\(exportDetails)" }
@@ -115,6 +125,7 @@ extension AppState {
     func resetExportOptions() {
         selectedExtraOverlays = []
         pendingExportImagesOnly = false
+        exportLesionAcknowledged = false
         exportOptionsConfirmed = false
         showExportOptionsSheet = false
     }
@@ -122,7 +133,7 @@ extension AppState {
     // MARK: Export
 
     // Re-validates every target, grid bound, and landmark set before handing off to the engine.
-    func makePayload() throws -> ExportRequestPayload {
+    func makePayload(requireLesionConfirmation: Bool = true) throws -> ExportRequestPayload {
         guard let loaded, let space, !targets.isEmpty else { throw PlanningError("Choose a target before exporting.") }
         let marks = landmarks.compactMap(\.payload)
         guard marks.isEmpty || (marks.count == 4 && marks.allSatisfy({ $0.verified == true }) && landmarksChecked && checkError == nil)
@@ -149,6 +160,9 @@ extension AppState {
                 guard space.contains(target.pick.gridPoints) else { throw PlanningError("Grid extends outside the T1.") }
                 guard !target.pick.requiresOverride(at: target.threshold) || target.allowBelowThreshold else {
                     throw PlanningError("Outside the thresholded ROI. Add explicitly as a control.")
+                }
+                if requireLesionConfirmation && target.hasLesionProximity && !target.confirmedLesion {
+                    throw PlanningError("Inside or within 5 mm of lesion. Confirm lesion proximity before exporting.")
                 }
             } catch {
                 throw PlanningError("\(prefix) · \(error.localizedDescription)")
@@ -183,11 +197,14 @@ extension AppState {
     }
 
     // Validates the plan first, so a plan that cannot export fails before the options sheet opens.
+    // Unconfirmed lesion-proximate targets (e.g. a grid node that entered a lesion after editing)
+    // are allowed to open the sheet so the user can review and acknowledge them there.
     func exportProject() {
         guard tmsMode, let loaded, !isBusy, !showExportOptionsSheet else { return }
         do {
-            _ = try makePayload()
+            _ = try makePayload(requireLesionConfirmation: false)
             pendingExportImagesOnly = !loaded.nativeExport
+            exportLesionAcknowledged = false
             exportOptionsConfirmed = false
             showExportOptionsSheet = true
         } catch {
@@ -197,12 +214,17 @@ extension AppState {
 
     // "Choose Folder & Export…" closes the options sheet. The folder prompt follows once it is gone.
     func confirmExportOptions() {
+        guard canConfirmExportOptions else { return }
+        for i in targets.indices where targets[i].hasLesionProximity {
+            targets[i].confirmedLesion = true
+        }
         exportOptionsConfirmed = true
         showExportOptionsSheet = false
     }
 
     // The sheet's onDismiss runs after both Cancel and confirmation.
     func exportOptionsDismissed() {
+        exportLesionAcknowledged = false
         guard exportOptionsConfirmed else { return }
         exportOptionsConfirmed = false
         // Open the folder prompt from the main run loop after the sheet has closed. A modal panel started

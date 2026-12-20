@@ -106,11 +106,15 @@ func checkExportOptions() throws {
     state.exportOptionsDismissed()
     try expect(!state.exportOptionsConfirmed, "Dismissal consumes the confirmation")
 
-    let full = try response(summary: #""targets":3,"grids":2,"landmarks":4,"overlays":9,"functional_overlays":5,"overrides":[]"#)
+    let full = try response(summary: #""targets":3,"grids":2,"landmarks":4,"overlays":9,"functional_overlays":5,"overrides":[],"lesion_overrides":["IFG","Grid_1"]"#)
     let older = try response(summary: #""targets":3,"grids":2,"landmarks":4,"overlays":9,"overrides":[]"#)
-    let empty = try response(summary: #""targets":1,"grids":1,"landmarks":0,"overlays":4,"functional_overlays":null"#)
+    let empty = try response(summary: #""targets":1,"grids":1,"landmarks":0,"overlays":4,"functional_overlays":null,"lesion_overrides":null"#)
+    let emptyLesion = try response(summary: #""targets":1,"grids":1,"landmarks":0,"overlays":4,"lesion_overrides":[]"#)
     try expect(full.summary.functionalOverlays == 5 && older.summary.functionalOverlays == nil &&
                empty.summary.functionalOverlays == nil && full.summary.overlays == 9, "functional_overlays decoding")
+    try expect(full.summary.lesionOverrides == ["IFG", "Grid_1"] && older.summary.lesionOverrides == [] &&
+               empty.summary.lesionOverrides == [] && emptyLesion.summary.lesionOverrides == [],
+               "lesion_overrides must decode present arrays and default to [] when absent or null")
     try expect(AppState.resultSummaryText(full.summary) ==
                "3 targets · 2 grids · 4 landmarks\n5 functional maps · 9 overlays in total with the atlas and ROI masks",
                "Result summary with functional maps")
@@ -125,5 +129,121 @@ func checkExportOptions() throws {
                AppState.mapBytes(shape: [10, 10]) == nil && AppState.mapBytes(shape: [0, 4, 4]) == nil,
                "Float32 NIfTI footprint")
     try expect(AppState.footprintText(mapBytes: 43_000_000, extra: 1).contains("1 extra map adds about"), "Footprint wording")
-    print("Export request fields, overlay filtering, study reset and result summaries passed")
+    try checkLesionExportGate()
+    print("Export request fields, overlay filtering, study reset, lesion export gate and result summaries passed")
+}
+
+@MainActor
+private func checkLesionExportGate() throws {
+    let state = AppState()
+    state.loaded = try study("LESION", groups: """
+    {"id":"production","label":"Production","contrasts":[\(contrast("production/sprod_gt_evsem"))]}
+    """)
+    state.space = try VoxelSpace(shape: [192, 244, 232],
+                                 affine: [[1, 0, 0, -96], [0, 1, 0, -114], [0, 0, 1, -112], [0, 0, 0, 1]])
+    state.setTMSMode(true)
+
+    let safePick = try JSONDecoder().decode(PickResponse.self, from: Data("""
+    {"ras":[-1,2,3],"ijk":[95,116,115],"region":"L-IFG","z":4.2,"in_roi":true,"in_lesion":false,"distance_to_lesion_mm":12.0,
+     "axes":[[1,0,0],[0,1,0],[0,0,1]],"curved":false,"trajectory":true,
+     "grid_points":[{"i":0,"j":0,"ras":[-1,2,3],"in_roi":true,"in_lesion":false,"distance_to_lesion_mm":12.0}]}
+    """.utf8))
+    var gridNodes = [[String: Any]]()
+    for j in -1...1 {
+        for i in -1...1 {
+            let near = (i == 1 && j == 0)
+            gridNodes.append(["i": i, "j": j, "ras": [-1 + Double(i * 10), 2 + Double(j * 10), 3],
+                              "in_roi": true, "in_lesion": false, "distance_to_lesion_mm": near ? 3.5 : 12.0])
+        }
+    }
+    let gridObject: [String: Any] = [
+        "ras": [-1, 2, 3], "ijk": [95, 116, 115], "region": "L-STG", "z": 4.4, "in_roi": true,
+        "in_lesion": false, "distance_to_lesion_mm": 12.0, "axes": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+        "curved": true, "trajectory": true, "grid_points": gridNodes,
+    ]
+    let gridPick = try JSONDecoder().decode(PickResponse.self, from: JSONSerialization.data(withJSONObject: gridObject))
+    let gridSettings = GridSettings(size: 3, spacing: 10, angle: 0, curved: true)
+
+    let safeTarget = TargetPlan(name: "Safe", key: "production/sprod_gt_evsem", threshold: 3.1, pick: safePick,
+                                allowBelowThreshold: false, grid: GridSettings(), validatedGrid: GridSettings())
+    var safeConfirmed = safeTarget
+    safeConfirmed.confirmedLesion = true
+    let unconfirmedGrid = TargetPlan(name: "GridLesion", key: "production/sprod_gt_evsem", threshold: 3.1, pick: gridPick,
+                                     allowBelowThreshold: false, grid: gridSettings, validatedGrid: gridSettings)
+
+    // Payload encoding: allow_lesion_proximity is emitted as true ONLY when lesion-proximate AND confirmed.
+    func targetJSON(_ payload: ExportTargetPayload) throws -> [String: Any] {
+        guard let obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(payload)) as? [String: Any] else {
+            throw PlanningError("Target payload is not a JSON object")
+        }
+        return obj
+    }
+    try expect(targetJSON(safeTarget.payload)["allow_lesion_proximity"] == nil &&
+               targetJSON(safeConfirmed.payload)["allow_lesion_proximity"] == nil &&
+               targetJSON(unconfirmedGrid.payload)["allow_lesion_proximity"] == nil,
+               "allow_lesion_proximity must be omitted for non-lesion or unconfirmed targets")
+    var confirmedGrid = unconfirmedGrid
+    confirmedGrid.confirmedLesion = true
+    try expect(targetJSON(confirmedGrid.payload)["allow_lesion_proximity"] as? Bool == true,
+               "allow_lesion_proximity must encode true for a confirmed lesion-proximate target")
+
+    // AppState surfaces exportLesionTargets and refuses direct makePayload() until confirmed.
+    state.targets = [safeTarget, unconfirmedGrid]
+    try expect(state.exportLesionTargets.map(\.name) == ["GridLesion"] &&
+               state.exportDetails.contains("Lesion proximity · GridLesion") &&
+               unconfirmedGrid.needsLesionConfirmation &&
+               unconfirmedGrid.lesionStatusDetail == "Grid within 5 mm of lesion (min 3.5 mm)",
+               "AppState must surface lesion-proximate targets with distance detail")
+    var blockedMessage: String?
+    do { _ = try state.makePayload() } catch { blockedMessage = error.localizedDescription }
+    try expect(blockedMessage?.contains("Confirm lesion proximity before exporting") == true,
+               "makePayload must reject unconfirmed lesion-proximate targets · \(blockedMessage ?? "succeeded")")
+
+    // exportProject opens ExportOptionsSheet even for an unconfirmed grid target so the user can review & acknowledge.
+    state.exportProject()
+    try expect(state.showExportOptionsSheet && state.panelError == nil &&
+               !state.exportLesionAcknowledged && !state.canConfirmExportOptions,
+               "exportProject must open ExportOptionsSheet with lesion acknowledgment required")
+
+    // confirmExportOptions is blocked while exportLesionAcknowledged is false.
+    state.confirmExportOptions()
+    try expect(state.showExportOptionsSheet && !state.exportOptionsConfirmed && !state.targets[1].confirmedLesion,
+               "confirmExportOptions must not proceed without explicit lesion acknowledgment")
+
+    // Canceling after toggling resets acknowledgment without confirming targets.
+    state.exportLesionAcknowledged = true
+    state.showExportOptionsSheet = false
+    state.exportOptionsDismissed()
+    try expect(!state.exportLesionAcknowledged && !state.exportOptionsConfirmed && !state.targets[1].confirmedLesion,
+               "Canceling ExportOptionsSheet must reset acknowledgment without confirming lesion targets")
+
+    // Reopen, acknowledge, confirm: targets become confirmed and makePayload encodes allow_lesion_proximity: true.
+    state.exportProject()
+    try expect(state.showExportOptionsSheet && !state.exportLesionAcknowledged && !state.canConfirmExportOptions,
+               "Reopening ExportOptionsSheet resets acknowledgment")
+    state.exportLesionAcknowledged = true
+    try expect(state.canConfirmExportOptions, "Acknowledging lesion proximity enables export confirmation")
+    state.confirmExportOptions()
+    try expect(!state.showExportOptionsSheet && state.exportOptionsConfirmed &&
+               !state.targets[0].confirmedLesion && state.targets[1].confirmedLesion,
+               "confirmExportOptions marks lesion-proximate targets confirmed and closes the sheet")
+
+    let payload = try state.makePayload()
+    let wire = try encodedObject(payload)
+    guard let wireTargets = wire.object["targets"] as? [[String: Any]], wireTargets.count == 2 else {
+        throw PlanningError("Expected two encoded export targets")
+    }
+    try expect(wireTargets[0]["allow_lesion_proximity"] == nil &&
+               wireTargets[1]["allow_lesion_proximity"] as? Bool == true,
+               "makePayload must omit allow_lesion_proximity for safe targets and send true for confirmed lesion targets")
+
+    // Even for already-confirmed lesion targets, opening ExportOptionsSheet still requires re-acknowledgment.
+    state.exportOptionsConfirmed = false
+    state.exportProject()
+    try expect(state.showExportOptionsSheet && !state.exportLesionAcknowledged && !state.canConfirmExportOptions,
+               "ExportOptionsSheet must still require explicit acknowledgment when lesion targets are present")
+    state.exportLesionAcknowledged = true
+    state.resetExportOptions()
+    try expect(!state.exportLesionAcknowledged && !state.showExportOptionsSheet,
+               "resetExportOptions must clear lesion acknowledgment")
 }

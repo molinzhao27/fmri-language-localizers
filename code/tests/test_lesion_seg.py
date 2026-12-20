@@ -331,9 +331,13 @@ class BidsView(LesionTestCase):
         self.assertEqual(self.snapshot(), before)  # rawdata untouched
         self.assertFalse(list(self.raw.rglob("*_roi*")))
         reviewed = self.lesion_mask("reviewed")
+        with self.assertRaisesRegex(ValueError, "Missing validated metrics"):
+            prep.build_view(prep.plan("X")["passes"][0], folder)
+        with patch("sys.stdout"):
+            ls.metrics("X", self.deriv)
         prep.build_view(prep.plan("X")["passes"][0], folder)
         self.assertEqual(json.loads((folder / "lesion.json").read_text())["lesion_source"], "reviewed")
-        save(np.zeros((5, 5, 5), np.uint8), reviewed, dtype=np.uint8)  # wrong grid: fail closed
+        save(np.zeros((5, 5, 5), np.uint8), reviewed, dtype=np.uint8)  # wrong grid / stale metrics: fail closed
         with self.assertRaises(ValueError):
             prep.build_view(prep.plan("X")["passes"][0], folder)
 
@@ -401,6 +405,57 @@ class BidsView(LesionTestCase):
             prep.verify("X", recipe, fast=True)
         prep.lesion_registration_path("X").write_text(json.dumps({"completed": True, "mask_sha256": ls.sha256(mask)}))
         prep.verify("X", recipe, fast=True)
+
+    def test_lesion_roi_requires_fresh_validated_metrics(self):
+        folder = self.root / "work/passes/sub-X/00_tasks_ses-01"
+        # Active nnunet mask without metrics JSON must fail closed.
+        self.lesion_mask("nnunet")
+        with self.assertRaisesRegex(ValueError, "Missing validated metrics"):
+            prep.build_view(prep.plan("X")["passes"][0], folder)
+        # Valid nnunet outputs allow build_view.
+        self.nnunet_outputs()
+        prep.build_view(prep.plan("X")["passes"][0], folder)
+        # Adding an unvalidated (including 0/255) reviewed mask must fail closed even though nnunet metrics exist.
+        reviewed = ls.mask_path(self.deriv, "X", "reviewed")
+        bad = np.zeros(self.shape, np.uint8)
+        bad[3:8, 5:10, 5:10] = 255
+        save(bad, reviewed, self.affine, np.uint8)
+        with self.assertRaisesRegex(ValueError, "Missing validated metrics"):
+            prep.build_view(prep.plan("X")["passes"][0], folder)
+        with self.assertRaisesRegex(ValueError, "binary"):
+            ls.metrics("X", self.deriv)
+        # Validating a binary reviewed mask allows build_view; editing it afterwards invalidates metrics.
+        self.lesion_mask("reviewed", (slice(3, 8), slice(5, 10), slice(5, 10)))
+        with patch("sys.stdout"):
+            ls.metrics("X", self.deriv)
+        prep.build_view(prep.plan("X")["passes"][0], folder)
+        self.lesion_mask("reviewed", (slice(3, 10), slice(5, 10), slice(5, 10)))
+        with self.assertRaisesRegex(ValueError, "Stale metrics"):
+            prep.build_view(prep.plan("X")["passes"][0], folder)
+        with patch("sys.stdout"):
+            ls.metrics("X", self.deriv)
+        prep.build_view(prep.plan("X")["passes"][0], folder)
+
+    def test_verify_rejects_stale_lesion_registration_after_mask_removed(self):
+        recipe = prep.plan("X")
+        func = self.deriv / "fmriprep/sub-X/ses-01/func"
+        figs = self.deriv / "fmriprep/sub-X/figures"
+        func.mkdir(parents=True)
+        figs.mkdir(parents=True)
+        stem = "sub-X_ses-01_task-readinglocalizer_run-01"
+        for suffix in ("_desc-confounds_timeseries.tsv", "_desc-confounds_timeseries.json",
+                       "_space-T1w_desc-preproc_bold.nii.gz", "_space-T1w_desc-brain_mask.nii.gz",
+                       "_space-T1w_desc-preproc_bold.json", "_space-T1w_boldref.nii.gz"):
+            (func / (stem + suffix)).write_bytes(b"ok")
+        (figs / (stem + "_desc-summary_bold.html")).write_text("Susceptibility distortion correction: SyN")
+        # Healthy subject without provenance or with null mask_sha256 passes.
+        prep.verify("X", recipe, fast=True)
+        prep.lesion_registration_path("X").write_text(json.dumps({"completed": True, "mask_sha256": None}))
+        prep.verify("X", recipe, fast=True)
+        # Stale non-null mask_sha256 when no active lesion mask remains must fail closed.
+        prep.lesion_registration_path("X").write_text(json.dumps({"completed": True, "mask_sha256": "abc123"}))
+        with self.assertRaisesRegex(ValueError, "no active lesion mask"):
+            prep.verify("X", recipe, fast=True)
 
 
 class Surface(LesionTestCase):

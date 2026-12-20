@@ -23,21 +23,31 @@ fast=()
 reuse=()
 reuse_qc=()
 lesion=()
+want_lesion=0
+want_reuse_lesion=0
 while [[ "${1:-}" == --* ]]; do
     case $1 in
         --fast) fast=(--fast) ;;
         --reuse-preproc) reuse=(--reuse-preproc) ;;
         --reuse-qc) reuse_qc=(--reuse-qc) ;;
-        --lesion) lesion=(--lesion) ;;
-        --reuse-lesion) lesion=(--reuse-lesion) ;;
+        --lesion) want_lesion=1; lesion=(--lesion) ;;
+        --reuse-lesion) want_reuse_lesion=1; lesion=(--reuse-lesion) ;;
         --foreground) _PIPELINE_CHILD=1 ;;
         *) sed -n '2,17p' "$0" >&2; exit 1 ;;
     esac
     shift
 done
+if ((want_lesion && want_reuse_lesion)); then
+    echo "ERROR: --lesion and --reuse-lesion cannot be combined" >&2
+    exit 1
+fi
+if ((want_lesion && ${#reuse[@]})); then
+    echo "ERROR: --lesion and --reuse-preproc cannot be combined (a new lesion mask requires re-running fMRIPrep)" >&2
+    exit 1
+fi
 (($# == 1)) || { sed -n '2,17p' "$0" >&2; exit 1; }
 sub=${1#sub-}
-[[ $sub =~ ^[[:alnum:]]+$ ]] || exit 1
+[[ $sub =~ ^[[:alnum:]]+$ ]] || { echo "ERROR: invalid subject label '$1' (expected alphanumeric, e.g. SUB01)" >&2; exit 1; }
 [[ -d "$BIDS/sub-$sub" ]] || { echo "no $BIDS/sub-$sub" >&2; exit 1; }
 
 log="$LOGS/sub-${sub}_pipeline.log"
@@ -48,7 +58,8 @@ if [[ "${_PIPELINE_CHILD:-}" != 1 ]]; then
     if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
         echo "sub-$sub is already being processed (PID $(cat "$pidfile")); see $log" >&2; exit 1
     fi
-    _PIPELINE_CHILD=1 nohup "$0" "${fast[@]}" "${reuse[@]}" "${reuse_qc[@]}" "${lesion[@]}" "$sub" >>"$log" 2>&1 </dev/null &
+    _PIPELINE_CHILD=1 nohup "$0" ${fast[@]+"${fast[@]}"} ${reuse[@]+"${reuse[@]}"} \
+        ${reuse_qc[@]+"${reuse_qc[@]}"} ${lesion[@]+"${lesion[@]}"} "$sub" >>"$log" 2>&1 </dev/null &
     echo $! >"$pidfile"
     echo "started sub-$sub in the background"
     echo "  progress: tail -f $log"
@@ -84,36 +95,46 @@ backup_lesion() {
 restore_lesion() {
     local f
     while IFS= read -r f; do
-        mkdir -p "$backup/failed/$(dirname "$f")"
-        mv "$DERIV/$f" "$backup/failed/$f"
-    done < <(lesion_generated)
+        [[ -n "$f" ]] || continue
+        mkdir -p "$backup/failed/$(dirname "$f")" || echo "WARNING: failed to create $backup/failed/$(dirname "$f")" >&2
+        mv "$DERIV/$f" "$backup/failed/$f" || echo "WARNING: failed to move $DERIV/$f to $backup/failed/$f" >&2
+    done < <(lesion_generated || true)
     if [[ -d "$backup/$lesion_dir" ]]; then
-        (cd "$backup" && find "$lesion_dir" -type f) | while IFS= read -r f; do
-            mkdir -p "$DERIV/$(dirname "$f")"
-            cp -p "$backup/$f" "$DERIV/$f"
-        done
+        while IFS= read -r f; do
+            [[ -n "$f" ]] || continue
+            mkdir -p "$DERIV/$(dirname "$f")" || echo "WARNING: failed to create $DERIV/$(dirname "$f")" >&2
+            cp -p "$backup/$f" "$DERIV/$f" || echo "WARNING: failed to restore $backup/$f to $DERIV/$f" >&2
+        done < <( (cd "$backup" && find "$lesion_dir" -type f) || true )
     fi
 }
 # On failure, restore backed-up subject outputs and rebuild cohort tables
 finish() {
     local rc=$? item
+    set +e
     trap - EXIT
     if ((rc)); then
-        echo FAILED > "$LOGS/sub-${sub}_status"
+        echo FAILED > "$LOGS/sub-${sub}_status" || true
         step "FAILED (exit $rc). Restoring previous subject outputs."
-        if ((lesion_backed)); then restore_lesion; fi
-        for item in "${started[@]}"; do
+        if ((lesion_backed)); then
+            restore_lesion || echo "WARNING: restore_lesion encountered errors" >&2
+        fi
+        for item in ${started[@]+"${started[@]}"}; do
             if [[ -e "$DERIV/$item" ]]; then
-                mkdir -p "$backup/failed/$(dirname "$item")"
-                mv "$DERIV/$item" "$backup/failed/$item"
+                mkdir -p "$backup/failed/$(dirname "$item")" || echo "WARNING: failed to create $backup/failed/$(dirname "$item")" >&2
+                mv "$DERIV/$item" "$backup/failed/$item" || echo "WARNING: failed to move $DERIV/$item to $backup/failed/$item" >&2
             fi
-            if [[ -e "$backup/$item" ]]; then mv "$backup/$item" "$DERIV/$item"; fi
+            if [[ -e "$backup/$item" ]]; then
+                mkdir -p "$DERIV/$(dirname "$item")" || echo "WARNING: failed to create $DERIV/$(dirname "$item")" >&2
+                mv "$backup/$item" "$DERIV/$item" || echo "WARNING: failed to restore $backup/$item to $DERIV/$item" >&2
+            fi
         done
         if ((${#started[@]})); then
-            python3 "$here/group_tables.py"
-            python3 -c 'import sys;sys.path.insert(0,sys.argv[1]);import make_report;make_report.viewer_page()' "$here"
+            python3 "$here/group_tables.py" || echo "WARNING: group_tables.py failed during rollback" >&2
+            python3 -c 'import sys;sys.path.insert(0,sys.argv[1]);import make_report;make_report.viewer_page()' "$here" \
+                || echo "WARNING: make_report.viewer_page() failed during rollback" >&2
         fi
     fi
+    rm -f "$pidfile" || true
     exit "$rc"
 }
 trap finish EXIT
@@ -153,8 +174,8 @@ elif python3 "$here/lesion_seg.py" active "$sub" >/dev/null; then
 fi
 
 step "2/7 preprocessing and run inventory"
-if ((!${#reuse[@]})); then "$here/run_fmriprep.sh" "${fast[@]}" "$sub"; fi
-python3 "$here/preprocess.py" verify "$sub" "${fast[@]}"
+if ((!${#reuse[@]})); then "$here/run_fmriprep.sh" ${fast[@]+"${fast[@]}"} "$sub"; fi
+python3 "$here/preprocess.py" verify "$sub" ${fast[@]+"${fast[@]}"}
 if ((!${#fast[@]})) && python3 "$here/lesion_seg.py" active "$sub" >/dev/null; then
     backup_lesion
     image_python "$here/lesion_seg.py" project "$sub"
@@ -173,7 +194,7 @@ if [[ -d "$backup/validation/sub-$sub" ]]; then
         if [[ -d "$archive" ]]; then cp -a "$archive" "$DERIV/validation/sub-$sub/"; fi
     done
 fi
-image_python "$here/check_outputs.py" record "$sub" "${fast[@]}"
+image_python "$here/check_outputs.py" record "$sub" ${fast[@]+"${fast[@]}"}
 
 step "3/7 events"
 python3 "$here/shift_events.py" --subject "$sub"
@@ -209,7 +230,7 @@ if ((!${#fast[@]})); then "$here/run_surface_report.sh" "$sub"; fi
 
 step "7/7 report and output verification"
 python3 "$here/make_report.py" "$sub"
-image_python "$here/check_outputs.py" verify "$sub" "${fast[@]}" "${qc_flags[@]}"
+image_python "$here/check_outputs.py" verify "$sub" ${fast[@]+"${fast[@]}"} ${qc_flags[@]+"${qc_flags[@]}"}
 python3 "$here/group_tables.py"
 echo "$status" >"$LOGS/sub-${sub}_status"
 step "$status: $DERIV/reports/sub-$sub.html"

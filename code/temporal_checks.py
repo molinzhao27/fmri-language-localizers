@@ -7,8 +7,8 @@ import nibabel as nib
 import numpy as np
 import pandas as pd
 import temporal
+import temporal_model as tm
 import validate as val
-from scipy.stats import norm, t
 from temporal_simulation import N_TEST, SCENARIOS
 
 
@@ -111,7 +111,7 @@ def verify(sub, tasks, fast=False):
                             s = v[:, i].sum(0)
                             stat = e[:, i].sum(0) / np.sqrt(s)
                             df = s**2 / ((v[:, i] ** 2) / a["df"][:, None]).sum(0)
-                        predicted = norm.isf(t.sf(abs(stat), df)) * np.sign(stat)
+                        predicted = tm.t_to_z(stat, df)
                         stem = name + ("_run-t" if run_t else "") + "_stat-z"
                         actual = read_map(maps, stem, a, domain)
                         np.testing.assert_allclose(

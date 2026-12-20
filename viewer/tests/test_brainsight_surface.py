@@ -630,7 +630,8 @@ class SurfaceBridgeTests(unittest.TestCase):
         out = self.tmp / "selected"
         result = _run_json(SURFACE_CLI, "export", "--root", str(self.demo_root), "--subject", "DEMO",
                            "--request", json.dumps(request), "--out", str(out), "--images-only")
-        self.assertEqual(result["summary"], {"subject": "DEMO", "targets": 1, "overrides": [], "grids": 0,
+        self.assertEqual(result["summary"], {"subject": "DEMO", "targets": 1, "overrides": [],
+                                             "lesion_overrides": [], "grids": 0,
                                              "landmarks": 0, "overlays": 5, "functional_overlays": 3})
         raw = json.loads((out / "plan.json").read_text())
         self.assertEqual([(m["key"], m["threshold"]) for m in raw["maps"]],

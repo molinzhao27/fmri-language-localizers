@@ -50,12 +50,14 @@ extension AppState {
     }
 
     // Commits a previewed point or validates a 3x3/5x5 curved grid before adding it.
-    func addPreviewTarget(size: Int, confirmedControl: Bool = false) {
+    func addPreviewTarget(size: Int, confirmedControl: Bool = false, confirmedLesion: Bool = false) {
         guard tmsMode, let study, let preview, let pick = preview.pick, preview.addingSize == nil,
               preview.key == selectedContrastKey, preview.key == overlay?.info.key,
               preview.threshold == threshold, [1, 3, 5].contains(size), !isBusy else { return }
         let needsControl = pick.requiresOverride(at: threshold)
-        if needsControl && (!confirmedControl || overrideSize != size) {
+        let needsLesion = pick.needsLesionConfirmation
+        if (needsControl || needsLesion) &&
+            ((needsControl && !confirmedControl) || (needsLesion && !confirmedLesion) || overrideSize != size) {
             overrideSize = size
             return
         }
@@ -64,7 +66,7 @@ extension AppState {
         let grid = GridSettings(size: size, spacing: 10, angle: preview.coilAngle, curved: size > 1,
                                 angleMode: preview.angleMode)
         if size == 1 {
-            commitTarget(pick, preview: preview, grid: grid, control: needsControl)
+            commitTarget(pick, preview: preview, grid: grid, control: needsControl, lesionConfirmed: needsLesion)
             return
         }
 
@@ -95,17 +97,22 @@ extension AppState {
             self.preview?.addingSize = nil
             report(error, in: .preview)
         }) { [self] result in
-            commitTarget(result, preview: preview, grid: grid, control: needsControl)
+            // If off-center grid nodes newly enter/approach a lesion (or escalate from perilesional
+            // to intralesional), keep confirmedLesion false so ExportOptionsSheet enforces review.
+            let lesionConfirmed = needsLesion && !(result.gridIntersectsLesion && !pick.isCenterInsideLesion)
+            commitTarget(result, preview: preview, grid: grid, control: needsControl, lesionConfirmed: lesionConfirmed)
         }
     }
 
-    private func commitTarget(_ pick: PickResponse, preview: PickPreview, grid: GridSettings, control: Bool) {
+    private func commitTarget(_ pick: PickResponse, preview: PickPreview, grid: GridSettings,
+                              control: Bool, lesionConfirmed: Bool = false) {
         guard preview.key == selectedContrastKey, preview.threshold == threshold,
               control || !pick.requiresOverride(at: threshold) else { return }
         let grid = grid.confirmed(by: pick)
         let name = TargetPlan.uniqueName(pick.region, region: pick.region, existing: targets.map(\.name))
         let target = TargetPlan(name: name, key: preview.key, threshold: preview.threshold, pick: pick,
-                                allowBelowThreshold: control, grid: grid, validatedGrid: grid,
+                                allowBelowThreshold: control, confirmedLesion: lesionConfirmed,
+                                grid: grid, validatedGrid: grid,
                                 clickedValue: preview.hit.value, surfaceAnchor: preview.markerRAS)
         targets.append(target)
         dirty = true
@@ -296,6 +303,7 @@ extension AppState {
         }) { [self] result in
             guard let i = targets.firstIndex(where: { $0.id == id }),
                   targets[i].grid == target.grid, targets[i].pick.ijk == target.pick.ijk else { return }
+            let previousPick = targets[i].pick
             let grid = target.grid.confirmed(by: result)
             targets[i].grid = grid
             targets[i].validatedGrid = grid
@@ -304,10 +312,17 @@ extension AppState {
                 targets[i].surfaceAnchor = surfaceAnchor(for: result)
                 targets[i].clickedValue = nil
                 targets[i].allowBelowThreshold = false
+                targets[i].confirmedLesion = false
                 if selectedTargetID == id && preview == nil && placingLandmark == nil {
                     crosshair = result.ras
                     refreshSlices()
                 }
+            } else if !result.hasLesionProximity {
+                targets[i].confirmedLesion = false
+            } else if !previousPick.hasLesionProximity ||
+                        (result.intersectsLesion && !previousPick.intersectsLesion) ||
+                        (result.gridPoints.count > 1 && result.lesionProximityNodes != previousPick.lesionProximityNodes) {
+                targets[i].confirmedLesion = false
             }
             dirty = true
         }

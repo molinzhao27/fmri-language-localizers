@@ -1003,3 +1003,57 @@ class EngineRegressions(unittest.TestCase):
             "allow_below_threshold": True,
         }])
         self.assertEqual(raw["targets"][0]["ras"], ras_center)
+
+
+class VolumeSamplingRegressions(unittest.TestCase):
+    def _mesh(self, pial, white=None):
+        pial = np.asarray(pial, dtype=float)
+        white = None if white is None else np.asarray(white, dtype=float)
+        return SimpleNamespace(verts=pial, mid=pial, white=white)
+
+    def test_nans_outside_mask_do_not_inflate_z_scores(self):
+        shape = (8, 8, 12)
+        affine = np.eye(4)
+        mask = np.zeros(shape, dtype=bool)
+        mask[:, :, 2:5] = True  # z in {2, 3, 4}
+        # Constant Z=6.0 inside mask, NaN outside mask (previously inflated 2x to 12.0!).
+        data = np.where(mask, 6.0, np.nan).astype(np.float32)
+        image = nib.Nifti1Image(data, affine)
+        # Vertex 0: 6 integer depths z=2..7 -> 3 in mask (50% coverage), 3 NaN outside.
+        # Vertex 1: fractional depths z=1.5..6.5 straddling mask/NaN boundaries.
+        # Vertex 2: 2/6 depths inside mask (z=3..8) -> coverage 2/6 < 0.5 -> NaN.
+        mesh = self._mesh(
+            pial=[[3., 3., 7.], [3., 3., 6.5], [3., 3., 8.]],
+            white=[[3., 3., 2.], [3., 3., 1.5], [3., 3., 3.]],
+        )
+        sampled = cortex._sample_volume(mesh, image, data, mask)
+        self.assertEqual(sampled.dtype, np.float32)
+        self.assertFalse(sampled.flags.writeable)
+        self.assertAlmostEqual(float(sampled[0]), 6.0, places=5)
+        self.assertAlmostEqual(float(sampled[1]), 6.0, places=5)
+        self.assertTrue(np.isnan(sampled[2]))
+
+        # All-NaN data must return all-NaN cleanly without raising or inflating.
+        all_nan = np.full(shape, np.nan, dtype=np.float32)
+        empty = cortex._sample_volume(mesh, nib.Nifti1Image(all_nan, affine), all_nan, mask)
+        self.assertEqual(empty.dtype, np.float32)
+        self.assertFalse(empty.flags.writeable)
+        self.assertTrue(np.isnan(empty).all())
+
+    def test_points_beyond_last_voxel_index_are_not_extrapolated(self):
+        shape = (6, 6, 6)
+        affine = np.eye(4)
+        # Linear ramp along z so linear extrapolation at z=5.8 would yield 58.0.
+        _, _, z = np.indices(shape, dtype=np.float32)
+        data = (10.0 * z).astype(np.float32)
+        mask = np.ones(shape, dtype=bool)
+        image = nib.Nifti1Image(data, affine)
+        mesh = self._mesh(pial=[
+            [2., 2., 5.0],   # exact upper grid boundary (shape - 1): valid -> 50.0
+            [2., 2., 5.8],   # shape - 0.2 (outside [0, shape - 1]): must NOT extrapolate
+            [5.8, 2., 2.0],  # x at shape - 0.2: must NOT extrapolate
+        ])
+        sampled = cortex._sample_volume(mesh, image, data, mask)
+        self.assertAlmostEqual(float(sampled[0]), 50.0, places=5)
+        self.assertTrue(np.isnan(sampled[1]))
+        self.assertTrue(np.isnan(sampled[2]))

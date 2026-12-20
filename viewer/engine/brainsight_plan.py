@@ -401,6 +401,19 @@ def geometry_warnings(pose, *, site=None):
     return list(dict.fromkeys(warnings))
 
 
+def has_lesion_proximity(pose):
+    """True when the target or any grid node lies inside or within 5 mm of the lesion."""
+    for point in (pose, *pose.get("nodes", ())):
+        if point is not pose and point.get("i") == 0 and point.get("j") == 0:
+            continue
+        if point.get("in_lesion") is True:
+            return True
+        distance = point.get("distance_to_lesion_mm")
+        if distance is not None and distance <= 5.0:
+            return True
+    return False
+
+
 def grid_points(grid):
     if "nodes" in grid:
         for node in grid["nodes"]:
@@ -673,10 +686,11 @@ class Study:
     # Validate a candidate site and assemble its geometry, metadata, and run evidence.
     def draft(self, region, threshold, point=None, spacing=10.0, size=3, coil_angle=0.0,
               allow_below_threshold=False, name=None, site=None, *, curved=False, trajectory=False,
-              angle_mode="manual"):
+              angle_mode="manual", allow_lesion_proximity=False):
         validate_grid(size, spacing, coil_angle, curved, trajectory, angle_mode=angle_mode)
         validate_threshold(self.key, threshold)
         require(type(allow_below_threshold) is bool, "allow_below_threshold must be a boolean")
+        require(type(allow_lesion_proximity) is bool, "allow_lesion_proximity must be a boolean")
         auto = point is None
         rest = self.key.startswith("rest/")
         if auto:
@@ -728,6 +742,8 @@ class Study:
                 item[field] = site[field]
         if allow_below_threshold:
             item["allow_below_threshold"] = True
+        if allow_lesion_proximity:
+            item["allow_lesion_proximity"] = True
         item.update(plan_geometry(self, item["ras"], size, spacing, coil_angle, curved, trajectory,
                                   angle_mode=angle_mode, site=site, region=region))
         if size > 1:
@@ -737,6 +753,11 @@ class Study:
                 except ValueError as exc:
                     raise ValueError(f"{item['name']}: grid node ({i},{j}) RAS {pt.round(3).tolist()} "
                                      "is outside the T1") from exc
+        if self.lesion and has_lesion_proximity(item) and not allow_lesion_proximity:
+            raise ValueError(
+                f"Target '{item['name']}' is inside or within 5 mm of the lesion; "
+                "confirm lesion override before exporting."
+            )
         return item
 
     def peak(self, region, threshold, allow_below=True):
@@ -1070,6 +1091,9 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
         if trajectory:
             require(all(item.get(k) == expected_pose.get(k) for k in POSE_FIELDS if k != "coil_angle"),
                     "Stale trajectory")
+        if study.lesion:
+            for field in ("in_lesion", "distance_to_lesion_mm"):
+                require(item.get(field) == expected_pose[field], "Stale lesion evaluation")
         # Publish the fresh authoritative recomputation even when the reviewed angle was
         # equivalent modulo a full turn or the input axes agreed within tolerance.
         warnings = list(dict.fromkeys([*item.get("warnings", ()), *expected_pose["warnings"]]))
@@ -1078,6 +1102,16 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
         require(item.get("allow_below_threshold") is True or
                 (study.cortex[p] and float(view.z[p]) >= threshold and item["value"] >= threshold),
                 "Click within the highlighted functional ROI")
+        if study.lesion:
+            if "allow_lesion_proximity" in item:
+                require(type(item["allow_lesion_proximity"]) is bool,
+                        "allow_lesion_proximity must be a boolean")
+            if has_lesion_proximity(expected_pose) and item.get("allow_lesion_proximity") is not True:
+                target_name = item.get("name") or region
+                raise ValueError(
+                    f"Target '{target_name}' is inside or within 5 mm of the lesion; "
+                    "confirm lesion override before exporting."
+                )
         track_inputs(view, item)
         if rest:
             from brainsight_cortex import overlay as surface_values
@@ -1114,7 +1148,6 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
         if study.lesion:
             from brainsight_lesion import proximity_warnings
             for field in ("in_lesion", "distance_to_lesion_mm"):
-                require(item.get(field) == expected_pose[field], "Stale lesion evaluation")
                 target[field] = expected_pose[field]
             plan["lesion"]["warnings"].extend(f"{ident}: {w}" for w in
                                                proximity_warnings(item, item.get("nodes", [])))
@@ -1202,6 +1235,19 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
     plan["images"] = {p.name: sha(p) for p in sorted(out.iterdir()) if p.name.endswith((".nii", ".nii.gz"))}
     if study.lesion:
         plan["lesion"]["export_sha256"] = plan["images"]["lesion_mask.nii.gz"]
+    overridden = [t["name"] for t, item in zip(plan["targets"], plan["selection"])
+                  if item.get("allow_below_threshold")]
+    lesion_overridden = [
+        t["name"] for t, item in zip(plan["targets"], plan["selection"])
+        if study.lesion and has_lesion_proximity(item) and item.get("allow_lesion_proximity")
+    ]
+    plan["summary"] = {
+        "subject": study.subject,
+        "overrides": overridden,
+        "lesion_overrides": lesion_overridden,
+        "functional_overlays": sum(o["kind"] in ("z", "r") for o in plan["overlays"]),
+        **{name: len(plan[name]) for name in ("targets", "grids", "landmarks", "overlays")},
+    }
     (out / "plan.json").write_text(json.dumps(plan, indent=2, allow_nan=False) + "\n")
     warning_block = ""
     if plan["warnings"]:
@@ -1286,6 +1332,8 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--reuse-landmarks", type=Path, help="plan.json with exactly matching T1 hash")
     parser.add_argument("--images-only", action="store_true")
+    parser.add_argument("--allow-lesion-proximity", action="store_true",
+                        help="Confirm exporting batch targets inside or within 5 mm of the lesion")
     args = parser.parse_args()
     study = Study(args.subject, args.derivatives, args.anat_session)
     if args.list:
@@ -1293,6 +1341,8 @@ def main():
         return
     if (args.overlay or args.all_overlays) and not args.region:
         parser.error("--overlay and --all-overlays require a batch export with --region")
+    if args.allow_lesion_proximity and not args.region:
+        parser.error("--allow-lesion-proximity requires a batch export with --region")
     if (args.trajectory or args.curved or args.angle or args.angle_mode == "gyrus") and not args.region:
         parser.error("Batch geometry options require --region")
     marks = restore(study, args.reuse_landmarks) if args.reuse_landmarks else {}
@@ -1303,7 +1353,8 @@ def main():
         items = [
             study.draft(r, args.threshold, spacing=args.spacing, size=args.size, coil_angle=args.angle,
                         curved=args.curved, trajectory=args.trajectory or args.angle_mode == "gyrus",
-                        angle_mode=args.angle_mode) for r in args.region
+                        angle_mode=args.angle_mode, allow_lesion_proximity=args.allow_lesion_proximity)
+            for r in args.region
         ]
         confirmed = [{"name": k, "ras": v, "verified": True, "source": "manual"} for k, v in marks.items()]
         print(export(study, items, confirmed, args.out, native=not args.images_only,

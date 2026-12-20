@@ -313,6 +313,24 @@ private struct PreviewHUD: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let lesionWarning = preview.lesionWarning {
+                let tint = preview.isInsideLesion ? ViewerStyle.warning : ViewerStyle.caution
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(tint)
+                    Text(lesionWarning)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(tint)
+                    Text("·")
+                        .foregroundStyle(tint.opacity(0.7))
+                    Text("Confirmation required")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(tint)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 5))
+                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(tint.opacity(0.45), lineWidth: 1))
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
                     readout.fixedSize()
@@ -330,29 +348,32 @@ private struct PreviewHUD: View {
                     .help(coil.detail)
             }
             if let pick = preview.pick {
-                // The coil line above already carries the engine's sentences about alignment and contact.
-                let messages = preview.siteNotices
+                // The lesion banner above already highlights lesion proximity; the coil line carries alignment/contact.
+                let messages = preview.lesionWarning == nil
+                    ? preview.siteNotices
+                    : preview.siteNotices.filter { !$0.localizedCaseInsensitiveContains("lesion") }
+                let remainingWarnings = preview.lesionWarning == nil
+                    ? preview.siteWarnings
+                    : preview.siteWarnings.filter { !$0.localizedCaseInsensitiveContains("lesion") }
                 if control || !messages.isEmpty {
                     let reason = (pick.statistic ?? 0) < preview.threshold ? "Below threshold" : "Outside ROI"
                     Text(((control ? [reason] : []) + messages).joined(separator: " · "))
-                        .font(.caption).foregroundStyle(control || !preview.siteWarnings.isEmpty ? ViewerStyle.warning : Color.secondary)
+                        .font(.caption).foregroundStyle(control || !remainingWarnings.isEmpty ? ViewerStyle.warning : Color.secondary)
                 }
             }
         }
         .font(.system(size: 12, weight: .medium).monospacedDigit())
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(.white, in: RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ViewerStyle.divider))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(
+            preview.needsLesionConfirmation
+                ? (preview.isInsideLesion ? ViewerStyle.warning.opacity(0.6) : ViewerStyle.caution.opacity(0.6))
+                : ViewerStyle.divider
+        ))
         .popover(isPresented: Binding(get: { state.overrideSize != nil },
                                       set: { if !$0 { state.overrideSize = nil } })) {
             if let size = state.overrideSize {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Add \(GridSettings.label(size)) outside the thresholded ROI?").font(.headline)
-                    HStack {
-                        Button("Cancel") { state.overrideSize = nil }.keyboardShortcut(.cancelAction)
-                        Button("Add as Control") { state.addPreviewTarget(size: size, confirmedControl: true) }
-                    }
-                }.padding()
+                PreviewConfirmPopover(size: size, preview: preview, control: control)
             }
         }
     }
@@ -360,8 +381,11 @@ private struct PreviewHUD: View {
     @ViewBuilder private var readout: some View {
         if let pick = preview.pick {
             let depth = pick.depthMM.map { String(format: " · %.1f mm", $0) } ?? ""
+            let color: Color = (control || preview.isInsideLesion)
+                ? ViewerStyle.warning
+                : (preview.needsLesionConfirmation ? ViewerStyle.caution : Color.primary)
             Text("\(pick.region) · \(pick.formattedValue) · \(pick.ras.coordinates)\(depth)")
-                .foregroundStyle(control ? ViewerStyle.warning : Color.primary)
+                .foregroundStyle(color)
         } else {
             ProgressView().controlSize(.mini)
         }
@@ -384,6 +408,84 @@ private struct PreviewHUD: View {
             .buttonStyle(.plain).padding(.leading, 4)
         }
         .controlSize(.small)
+    }
+}
+
+// Explicit confirmation popover when adding a control target, a lesion-proximate target, or both.
+private struct PreviewConfirmPopover: View {
+    @Environment(AppState.self) private var state
+    let size: Int
+    let preview: PickPreview
+    let control: Bool
+
+    private var needsLesion: Bool { preview.needsLesionConfirmation }
+    private var lesionTint: Color { preview.isInsideLesion ? ViewerStyle.warning : ViewerStyle.caution }
+
+    private var title: String {
+        let label = GridSettings.label(size)
+        if control && needsLesion {
+            return preview.isInsideLesion
+                ? "Add \(label) inside lesion as control?"
+                : "Add \(label) near lesion as control?"
+        }
+        if needsLesion {
+            return preview.isInsideLesion
+                ? "Add \(label) inside lesion?"
+                : "Add \(label) within 5 mm of lesion?"
+        }
+        return "Add \(label) outside the thresholded ROI?"
+    }
+
+    private var confirmTitle: String {
+        if control && needsLesion { return "Confirm Control & Lesion" }
+        if needsLesion { return "Confirm & Add" }
+        return "Add as Control"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.headline)
+                .fixedSize(horizontal: false, vertical: true)
+            if needsLesion {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(lesionTint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(preview.lesionWarning ?? "Within 5 mm of lesion")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(lesionTint)
+                        Text("Review lesion margins on the T1 slices before placing a target here.")
+                            .font(.caption)
+                            .foregroundStyle(ViewerStyle.muted)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(lesionTint.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
+                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(lesionTint.opacity(0.4)))
+            }
+            if control && needsLesion {
+                let reason = (preview.pick?.statistic ?? 0) < preview.threshold ? "Below threshold" : "Outside thresholded ROI"
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("\(reason) — this target will also be marked as a control target.")
+                        .font(.callout)
+                        .foregroundStyle(ViewerStyle.ink)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Button("Cancel") { state.overrideSize = nil }.keyboardShortcut(.cancelAction)
+                Button(confirmTitle) {
+                    state.addPreviewTarget(size: size, confirmedControl: control, confirmedLesion: needsLesion)
+                }
+            }
+        }
+        .padding()
+        .frame(maxWidth: 340, alignment: .leading)
     }
 }
 
@@ -458,6 +560,12 @@ private struct ExportResultSheet: View {
             }
             if let controls = summary.overrides, !controls.isEmpty {
                 Text("Control targets · " + controls.joined(separator: ", ")).foregroundStyle(.orange)
+            }
+            if !summary.lesionOverrides.isEmpty {
+                Label("Lesion proximity confirmed · " + summary.lesionOverrides.joined(separator: ", "),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(ViewerStyle.warning)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let warnings = result.warnings, !warnings.isEmpty {
                 let messages = Text(warnings.map(LandmarkEntry.humanize).joined(separator: "\n"))

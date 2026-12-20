@@ -31,29 +31,45 @@ def _geometry_metrics(study, paths, source, metrics):
 
 
 def _find_orig_to_t1w_xfm(study, original_name):
-    """Match code/lesion_seg.py transform lookup: exact stem first, else unique subject match."""
-    stem = original_name.removesuffix("_T1w.nii.gz")
-    anat_root = study.deriv / "fmriprep"
-    exact = sorted(anat_root.glob(f"sub-{study.subject}/**/anat/{stem}_from-orig_to-T1w_mode-image_xfm.txt"))
-    if len(exact) == 1:
-        return exact[0]
-    require(len(exact) <= 1, f"Ambiguous lesion transforms matching {stem}")
-    candidates = sorted(anat_root.glob(f"sub-{study.subject}/**/anat/sub-{study.subject}*_from-orig_to-T1w_mode-image_xfm.txt"))
+    """Match code/lesion_seg.py transform lookup within the selected fMRIPrep anat directory."""
+    anat_dir = study.inputs[0].parent
+    stem = original_name.removesuffix("_T1w.nii.gz") if original_name else ""
+    if stem:
+        exact = anat_dir / f"{stem}_from-orig_to-T1w_mode-image_xfm.txt"
+        if exact.is_file():
+            return exact
+    candidates = sorted(
+        p for p in anat_dir.glob(f"sub-{study.subject}*_from-orig_to-T1w_mode-image_xfm.txt")
+        if p.is_file()
+    )
     if len(candidates) == 1:
         return candidates[0]
-    require(len(candidates) <= 1, f"Multiple orig->T1w transforms for sub-{study.subject}, none matching {stem}")
+    require(len(candidates) <= 1,
+            f"Multiple orig->T1w transforms for sub-{study.subject} in {anat_dir.name}"
+            + (f", none matching {stem}" if stem else ""))
     return None
 
 
 def _mask_affine(study, image, geo_metrics):
     """Express raw T1 lesion voxels in preprocessed scanner RAS when an ITK map is available."""
     original = Path(geo_metrics.get("input_t1w") or "").name
-    if not original.endswith("_T1w.nii.gz") or original == study.inputs[0].name:
+    if original == study.inputs[0].name:
         return image.affine, None
-    path = _find_orig_to_t1w_xfm(study, original)
-    if path is None:
-        return (image.affine,
-                f"No orig->T1w ITK transform found for {original}; assuming lesion mask shares preprocessed T1w RAS.")
+    grid_matches = (image.shape == study.source_shape
+                    and np.allclose(image.affine, study.source_affine, rtol=0, atol=1e-4))
+    if not original.endswith("_T1w.nii.gz"):
+        if grid_matches:
+            return image.affine, None
+        path = _find_orig_to_t1w_xfm(study, "")
+        if path is None:
+            return (image.affine,
+                    "Lesion mask grid differs from preprocessed T1w and no orig->T1w ITK transform was found; "
+                    "assuming lesion mask shares preprocessed T1w RAS.")
+    else:
+        path = _find_orig_to_t1w_xfm(study, original)
+        if path is None:
+            return (image.affine,
+                    f"No orig->T1w ITK transform found for {original}; assuming lesion mask shares preprocessed T1w RAS.")
     study.inputs.append(path)
     study.hashes([path])
     # The fMRIPrep ITK resampling transform maps fixed T1w to moving orig in LPS.
@@ -82,10 +98,15 @@ def load_lesion(study):
     path = paths["mask"]
     source = "reviewed" if "_desc-reviewed_" in path.name else "nnunet"
     digest = hashes[study.source_key(path)]
-    metrics = json.loads(paths["metrics"].read_text()) if "metrics" in paths else {}
-    require(isinstance(metrics, dict) and metrics.get("subject", study.subject) == study.subject
-            and metrics.get("source", source) == source
-            and metrics.get("mask_sha256", digest) == digest, "Stale lesion metrics. Recompute for this mask.")
+    require("metrics" in paths,
+            f"Missing lesion metrics for {path.name}. Recompute metrics before loading.")
+    metrics = json.loads(paths["metrics"].read_text())
+    require(isinstance(metrics, dict)
+            and "mask_sha256" in metrics
+            and metrics.get("subject") == study.subject
+            and metrics.get("source") == source
+            and metrics.get("mask_sha256") == digest,
+            "Stale lesion metrics. Recompute for this mask.")
     image, data = read_image(path)
     require(all(n > 1 for n in image.shape) and np.all((data == 0) | (data == 1)),
             f"{path.name}: expected a 3D binary lesion mask")

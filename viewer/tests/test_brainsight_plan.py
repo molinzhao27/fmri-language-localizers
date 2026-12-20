@@ -603,3 +603,45 @@ class PlanningTests(unittest.TestCase):
                 self.assertEqual(from_pixel(shape, point, view, box, u, v), point)
                 self.assertGreater(from_pixel(shape, point, view, box, u + 10, v)[x], point[x])
                 self.assertGreater(from_pixel(shape, point, view, box, u, v - 10)[y], point[y])
+
+    def test_batch_cli_allow_lesion_proximity_gate(self):
+        lesion_dir = self.root / "lesion/sub-X/anat"
+        lesion_dir.mkdir(parents=True)
+        lesion = np.zeros((64, 64, 64), dtype=np.uint8)
+        # Overlap the L-precentral peak at voxel (12, 32, 32).
+        lesion[11:14, 31:34, 31:34] = 1
+        mask_path = lesion_dir / "sub-X_space-T1w_desc-nnunet_mask.nii.gz"
+        ref = nib.load(self.root / "fmriprep/sub-X/ses-01/anat/sub-X_ses-01_desc-preproc_T1w.nii.gz")
+        bp.save_nii(mask_path, lesion, ref)
+        metrics_path = lesion_dir / "sub-X_space-T1w_desc-nnunet_metrics.json"
+        metrics_path.write_text(json.dumps({
+            "subject": "X", "source": "nnunet", "mask_sha256": bp.sha(mask_path),
+        }))
+        # --allow-lesion-proximity without --region is rejected by argparse.
+        bad = subprocess.run([sys.executable, bp.__file__, "X", "--derivatives", str(self.root),
+                              "--allow-lesion-proximity"],
+                             capture_output=True, text=True, timeout=30, check=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("--allow-lesion-proximity", bad.stderr)
+        # Without --allow-lesion-proximity, batch export is blocked cleanly.
+        blocked_out = self.root / "lesion_blocked"
+        blocked = subprocess.run([sys.executable, bp.__file__, "X", "--derivatives", str(self.root),
+                                  "--region", "L-precentral", "--size", "1", "--images-only",
+                                  "--out", str(blocked_out)],
+                                 capture_output=True, text=True, timeout=30, check=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("inside or within 5 mm of the lesion; confirm lesion override before exporting",
+                      blocked.stderr)
+        self.assertFalse(blocked_out.exists())
+        self.assertFalse(blocked_out.with_suffix(".zip").exists())
+        # With --allow-lesion-proximity, batch export succeeds and records lesion_overrides.
+        ok_out = self.root / "lesion_allowed"
+        allowed = subprocess.run([sys.executable, bp.__file__, "X", "--derivatives", str(self.root),
+                                  "--region", "L-precentral", "--size", "1", "--images-only",
+                                  "--allow-lesion-proximity", "--out", str(ok_out)],
+                                 capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        raw = json.loads((ok_out / "plan.json").read_text())
+        self.assertEqual(raw["summary"]["lesion_overrides"], ["DRAFT_01_L-precentral"])
+        self.assertEqual(raw["summary"]["overrides"], [])
+        self.assertTrue(raw["selection"][0]["allow_lesion_proximity"])

@@ -22,16 +22,79 @@ struct ExportOptionsSheet: View {
                     Text("Control targets · " + controls.joined(separator: ", ")).foregroundStyle(.orange)
                 }
             }
+            if !state.exportLesionTargets.isEmpty {
+                LesionExportWarningSection(targets: state.exportLesionTargets)
+            }
             OverlaySection()
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Choose Folder & Export…") { state.confirmExportOptions() }.keyboardShortcut(.defaultAction)
+                Button("Choose Folder & Export…") { state.confirmExportOptions() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!state.canConfirmExportOptions)
             }
         }
         .padding(20)
         .frame(width: 520)
         .foregroundStyle(ViewerStyle.ink)
+    }
+}
+
+// Prominent warning box requiring explicit clinical acknowledgment before exporting lesion-proximate targets.
+private struct LesionExportWarningSection: View {
+    @Environment(AppState.self) private var state
+    let targets: [TargetPlan]
+
+    var body: some View {
+        @Bindable var state = state
+        let hasOverlap = targets.contains(where: \.intersectsLesion)
+        let tint = hasOverlap ? ViewerStyle.warning : ViewerStyle.caution
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(tint)
+                Text(hasOverlap
+                     ? "Lesion overlap warning (\(targets.count) \(targets.count == 1 ? "target" : "targets"))"
+                     : "Lesion proximity warning (\(targets.count) \(targets.count == 1 ? "target" : "targets"))")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(tint)
+            }
+            ViewThatFits(in: .vertical) {
+                targetList
+                ScrollView { targetList }
+            }
+            .frame(maxHeight: 110, alignment: .top)
+            Text("Review lesion margins on the T1 slices before exporting. Targets inside or within 5 mm of the lesion require explicit confirmation.")
+                .font(.caption)
+                .foregroundStyle(ViewerStyle.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle("I have reviewed lesion proximity and confirm exporting these targets",
+                   isOn: $state.exportLesionAcknowledged)
+                .toggleStyle(.checkbox)
+                .fontWeight(.medium)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(tint.opacity(0.45), lineWidth: 1))
+    }
+
+    private var targetList: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(targets) { target in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(target.name)
+                        .fontWeight(.semibold)
+                    Text("·")
+                        .foregroundStyle(ViewerStyle.muted)
+                    Text(target.lesionStatusDetail ?? target.lesionWarning ?? "Within 5 mm of lesion")
+                        .foregroundStyle(target.intersectsLesion ? ViewerStyle.warning : ViewerStyle.caution)
+                }
+                .font(.callout)
+                .monospacedDigit()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

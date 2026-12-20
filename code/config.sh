@@ -7,7 +7,7 @@
 
 CODE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PROJECT=${PROJECT:-/mnt/bigd/fMRI}
-SOFTWARE=${SOFTWARE:-/mnt/bigd/fMRI}
+export SOFTWARE=${SOFTWARE:-/mnt/bigd/fMRI}
 BIDS="$PROJECT/rawdata"
 DERIV="$PROJECT/derivatives"
 WORK="$PROJECT/work"
@@ -32,19 +32,34 @@ SYNTHSTRIP_MODEL="${SYNTHSTRIP_MODEL:-$SOFTWARE/models/nnunet_lesion/synthstrip.
 # The root disk on this machine is nearly full, so every cache lives on /mnt/bigd.
 export APPTAINER_CACHEDIR="$SOFTWARE/cache/apptainer"
 export APPTAINER_TMPDIR="$SOFTWARE/cache/tmp"
+export APPTAINERENV_TMPDIR=/tmp
+export APPTAINERENV_PYTHONNOUSERSITE=1
 export APPTAINERENV_TEMPLATEFLOW_HOME="$SOFTWARE/cache/templateflow"
 export APPTAINERENV_MPLCONFIGDIR="$SOFTWARE/cache/matplotlib"
 export APPTAINERENV_PROJECT="$PROJECT"
-BINDS=(-B "$PROJECT" -B "$SOFTWARE/cache" -B "$CODE")
+export APPTAINERENV_SOFTWARE="$SOFTWARE"
 mkdir -p "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR" "$APPTAINERENV_TEMPLATEFLOW_HOME" \
     "$APPTAINERENV_MPLCONFIGDIR" "$DERIV" "$WORK" "$LOGS"
+APPTAINER_FLAGS=(--cleanenv --no-home)
+# Bind only the writable pipeline directories RW; bind raw BIDS, atlases, and code read-only.
+BINDS=(
+    -B "$DERIV"
+    -B "$WORK"
+    -B "$LOGS"
+    -B "$SOFTWARE/cache"
+    -B "$APPTAINER_TMPDIR":/tmp
+    -B "$CODE:$CODE:ro"
+)
+[[ -d "$BIDS" ]] && BINDS+=(-B "$BIDS:$BIDS:ro")
+[[ -d "$PROJECT/atlases" ]] && BINDS+=(-B "$PROJECT/atlases:$PROJECT/atlases:ro")
+[[ -d "$PROJECT/code" && "$PROJECT/code" != "$CODE" ]] && BINDS+=(-B "$PROJECT/code:$PROJECT/code:ro")
 
 # How the tools are started. Where Apptainer is installed (the PC), each step runs in an image.
 # Elsewhere the script is taken to be running inside the fMRIPrep or MRIQC Docker container already
 # and the tools are called directly.
 if command -v apptainer >/dev/null 2>&1; then
-    FMRIPREP=(apptainer run --cleanenv "${BINDS[@]}" -B "$FS_LICENSE":/opt/freesurfer/license.txt "$FMRIPREP_SIF")
-    MRIQC=(apptainer run --cleanenv "${BINDS[@]}" "$MRIQC_SIF")
+    FMRIPREP=(apptainer run "${APPTAINER_FLAGS[@]}" "${BINDS[@]}" -B "$FS_LICENSE":/opt/freesurfer/license.txt:ro "$FMRIPREP_SIF")
+    MRIQC=(apptainer run "${APPTAINER_FLAGS[@]}" "${BINDS[@]}" "$MRIQC_SIF")
     FS_LICENSE_IN_IMAGE=/opt/freesurfer/license.txt
 else
     FMRIPREP=(fmriprep)
@@ -57,9 +72,12 @@ fi
 image_python() {
     if command -v apptainer >/dev/null 2>&1; then
         APPTAINERENV_OMP_NUM_THREADS=4 APPTAINERENV_OPENBLAS_NUM_THREADS=4 APPTAINERENV_MKL_NUM_THREADS=4 \
-            APPTAINERENV_PYTHONPATH="$CODE" apptainer exec --cleanenv "${BINDS[@]}" "$ANALYSIS_SIF" python "$@"
+            APPTAINERENV_PYTHONPATH="$CODE" apptainer exec "${APPTAINER_FLAGS[@]}" "${BINDS[@]}" "$ANALYSIS_SIF" \
+            sh -c 'if command -v python >/dev/null 2>&1; then exec python "$@"; else exec python3 "$@"; fi' _ "$@"
     else
-        OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONPATH="$CODE" python "$@"
+        local py=python
+        command -v python >/dev/null 2>&1 || py=python3
+        OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONPATH="$CODE" "$py" "$@"
     fi
 }
 

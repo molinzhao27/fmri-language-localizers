@@ -102,6 +102,7 @@ final class AppState {
     var pendingExportImagesOnly = false
     var exportAllOverlays = false
     var selectedExtraOverlays = Set<String>()
+    var exportLesionAcknowledged = false
     @ObservationIgnored var exportOptionsConfirmed = false
 
     private(set) var running = Set<Channel>()

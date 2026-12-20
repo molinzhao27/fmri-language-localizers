@@ -228,6 +228,14 @@ struct GridPoint: Decodable, Equatable, Sendable {
         case scalpRAS = "scalp_ras"
         case depthMM = "depth_mm"
     }
+
+    var isInsideLesion: Bool {
+        inLesion == true || (distanceToLesionMm.map { $0.isFinite && $0 <= 0 } ?? false)
+    }
+
+    var isNearLesion: Bool {
+        isInsideLesion || (distanceToLesionMm.map { $0.isFinite && $0 <= PickResponse.lesionProximityLimitMm } ?? false)
+    }
 }
 
 // Engine evaluation of a target point and its surrounding TMS grid.
@@ -391,6 +399,75 @@ struct PickResponse: Decodable, Equatable, Sendable {
     func requiresOverride(at threshold: Double) -> Bool {
         requiresOverrideFlag == true || volumeInROI == false || !inROI || (statistic ?? -.infinity) < threshold
             || (volumeValue ?? zVolume ?? statistic ?? -.infinity) < threshold
+    }
+
+    // Inclusive distance limit (mm) within which a target or grid node requires lesion confirmation.
+    static let lesionProximityLimitMm = 5.0
+
+    var isCenterInsideLesion: Bool {
+        inLesion == true || (distanceToLesionMm.map { $0.isFinite && $0 <= 0 } ?? false)
+    }
+
+    var isCenterNearLesion: Bool {
+        isCenterInsideLesion || (distanceToLesionMm.map { $0.isFinite && $0 <= Self.lesionProximityLimitMm } ?? false)
+    }
+
+    var gridIntersectsLesion: Bool {
+        gridPoints.contains(where: \.isInsideLesion)
+    }
+
+    var gridNearLesion: Bool {
+        gridPoints.contains(where: \.isNearLesion)
+    }
+
+    var intersectsLesion: Bool {
+        isCenterInsideLesion || gridIntersectsLesion
+    }
+
+    // True when the target center or any evaluated grid node is inside or within 5 mm of the lesion.
+    var hasLesionProximity: Bool {
+        isCenterNearLesion || gridNearLesion
+    }
+
+    var needsLesionConfirmation: Bool {
+        hasLesionProximity
+    }
+
+    // Shortest finite distance (mm) from the target center or any evaluated grid node to the lesion.
+    var minLesionDistanceMm: Double? {
+        if intersectsLesion { return 0 }
+        var best: Double?
+        if let mm = distanceToLesionMm, mm.isFinite, mm >= 0 { best = mm }
+        for node in gridPoints {
+            if let mm = node.distanceToLesionMm, mm.isFinite, mm >= 0 {
+                best = best.map { min($0, mm) } ?? mm
+            }
+        }
+        return best
+    }
+
+    // Prominent warning text describing lesion overlap or proximity for a pick preview.
+    var lesionWarning: String? {
+        if isCenterInsideLesion { return "Target inside lesion" }
+        if let mm = distanceToLesionMm, mm.isFinite, mm <= Self.lesionProximityLimitMm {
+            return String(format: "Target within 5 mm of lesion (%.1f mm)", mm)
+        }
+        if gridIntersectsLesion { return "Grid intersects lesion" }
+        if gridNearLesion {
+            if let mm = minLesionDistanceMm {
+                return String(format: "Grid within 5 mm of lesion (%.1f mm)", mm)
+            }
+            return "Grid within 5 mm of lesion"
+        }
+        return nil
+    }
+
+    // Sorted (i, j, inside) tuples for nodes in/near the lesion, used to detect changed grid-lesion contact.
+    var lesionProximityNodes: [SIMD3<Int>] {
+        gridPoints.compactMap { node in
+            guard node.isNearLesion else { return nil }
+            return SIMD3(node.i, node.j, node.isInsideLesion ? 1 : 0)
+        }.sorted { ($0.x, $0.y, $0.z) < ($1.x, $1.y, $1.z) }
     }
 
     // Flags mismatches between surface-projected and native-volume stats or region labels.
@@ -603,6 +680,8 @@ struct ExportTargetPayload: Encodable, Sendable {
     // either differs, so it never applies an automatic angle that nobody reviewed.
     var expected_coil_angle: Double? = nil
     var surface_vertex: Int? = nil
+    // Sent as true only when the target has lesion overlap/proximity and the user explicitly confirmed it.
+    var allow_lesion_proximity: Bool? = nil
 }
 
 // extra_overlays lists the map keys to export beyond those the targets use. With
@@ -641,10 +720,34 @@ struct ExportResponse: Decodable, Sendable {
         let overlays: Int?
         let functionalOverlays: Int?
         let overrides: [String]?
+        let lesionOverrides: [String]
 
         enum CodingKeys: String, CodingKey {
             case targets, grids, landmarks, overlays, overrides
             case functionalOverlays = "functional_overlays"
+            case lesionOverrides = "lesion_overrides"
+        }
+
+        init(targets: Int, grids: Int, landmarks: Int, overlays: Int? = nil, functionalOverlays: Int? = nil,
+             overrides: [String]? = nil, lesionOverrides: [String] = []) {
+            self.targets = targets
+            self.grids = grids
+            self.landmarks = landmarks
+            self.overlays = overlays
+            self.functionalOverlays = functionalOverlays
+            self.overrides = overrides
+            self.lesionOverrides = lesionOverrides
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            targets = try c.decode(Int.self, forKey: .targets)
+            grids = try c.decode(Int.self, forKey: .grids)
+            landmarks = try c.decode(Int.self, forKey: .landmarks)
+            overlays = try c.decodeIfPresent(Int.self, forKey: .overlays)
+            functionalOverlays = try c.decodeIfPresent(Int.self, forKey: .functionalOverlays)
+            overrides = try c.decodeIfPresent([String].self, forKey: .overrides)
+            lesionOverrides = try c.decodeIfPresent([String].self, forKey: .lesionOverrides) ?? []
         }
     }
 

@@ -105,7 +105,11 @@ def stress(runs, draws, folds):
             fits = []
             for r, u in zip(runs, draw):
                 op = tm.operators(
-                    np.column_stack([r.x, u]), r.b, np.r_[np.zeros(r.x.shape[1]), 1, 0], r.W[fold]
+                    np.column_stack([r.x, u]),
+                    r.b,
+                    np.r_[np.zeros(r.x.shape[1]), 1, 0],
+                    r.W[fold],
+                    r.groups.values(),
                 )
                 fits.append(tm.fit(op, r.samples[fold]))
             _, _, df, z = tm.combine(fits)
@@ -222,7 +226,7 @@ def analyze(sub, task, domain, kernels):
             # Fit covariance weights on the opposite spatial fold to avoid overfitting.
             W, w = tm.whitening(r.x, r.samples[1 - j], r.groups.values())
             r.W.append(W)
-            op = tm.operators(r.x, r.b, r.c, W)
+            op = tm.operators(r.x, r.b, r.c, W, r.groups.values())
             for i in range(0, len(sites), 8192):
                 ids = sites[i : i + 8192]
                 e[:, ids], v[:, ids], df = tm.fit(op, r.y[:, ids])

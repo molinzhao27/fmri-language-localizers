@@ -627,12 +627,18 @@ def _sample_volume(mesh, image, data, mask):
         # Sample 6 evenly spaced depths from pial to white matter and average valid hits.
         steps = np.linspace(0., 1., 6)[None, :, None]
         points = mesh.verts[:, None, :] + steps * (mesh.white - mesh.verts)[:, None, :]
+    valid_vox = np.asarray(mask, dtype=bool) & np.isfinite(data)
+    if not valid_vox.any():
+        values = np.full(len(points), np.nan, np.float32)
+        values.flags.writeable = False
+        return values
+    clean_data = np.where(valid_vox, data, 0.0).astype(np.float32)
     vox = apply_affine(np.linalg.inv(image.affine), points)
-    valid = ((vox >= 0) & (vox < image.shape)).all(axis=-1)
+    valid = ((vox >= 0) & (vox <= np.asarray(image.shape) - 1)).all(axis=-1)
     grid = [np.arange(size) for size in image.shape]
 
     def sample(array):
-        interp = RegularGridInterpolator(grid, array, bounds_error=False, fill_value=None)
+        interp = RegularGridInterpolator(grid, array, bounds_error=False, fill_value=np.nan)
         values = interp(vox)
         keep = valid & np.isfinite(values)
         n = keep.sum(axis=1)
@@ -640,8 +646,8 @@ def _sample_volume(mesh, image, data, mask):
                          out=np.full(len(n), np.nan), where=n > 0)
 
     # Normalize by mask coverage and drop vertices with less than 50% in-mask support.
-    coverage = sample(mask.astype(np.float32))
-    raw = sample(data)
+    coverage = sample(valid_vox.astype(np.float32))
+    raw = sample(clean_data)
     values = np.divide(raw, coverage, out=np.full(len(raw), np.nan, np.float32), where=coverage >= .5)
     values.flags.writeable = False
     return values

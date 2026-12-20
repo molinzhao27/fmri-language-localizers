@@ -456,6 +456,16 @@ def rest_maps_for(sub, hemis):
     return out
 
 
+def safe_json(obj):
+    """Serialize JSON safe for inline <script> tags by escaping <, > and &."""
+    return (
+        json.dumps(obj, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
 # Pack meshes, z-maps, rest maps, and myelin into a standalone gzip+base64 HTML viewer.
 def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, rest=None):
     parts = []
@@ -519,13 +529,13 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, re
     if any(d.get("lesion") is not None for d in hemis.values()):
         meta["lesion"] = {"source": hemis["L"]["lesion_source"]}
         label = "Reviewed" if hemis["L"]["lesion_source"] == "reviewed" else "Automated nnU-Net (unreviewed)"
-        lesion = {k: v.replace("__SOURCE__", label) for k, v in LESION_JS.items()}
+        lesion = {k: v.replace("__SOURCE__", html.escape(label)) for k, v in LESION_JS.items()}
     payload = base64.b64encode(gzip.compress(b"".join(parts), compresslevel=6)).decode()
     page = TEMPLATE
     for key, text in lesion.items():
         page = page.replace(key, text)
     page = (page.replace("__SUBJECT__", html.escape(sub))
-            .replace("__META__", json.dumps(meta, separators=(",", ":")))
+            .replace("__META__", safe_json(meta))
             .replace("__DATA__", payload)
             .replace("__THREE__", (VENDOR / "three.min.js").read_text())
             .replace("__ORBIT__", (VENDOR / "OrbitControls.js").read_text()))
@@ -1050,10 +1060,12 @@ function start(buffer) {
     draw();
   }
 
+  const escHtml = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
+
   function showPick() {
     const {h, i} = picked;
     const p = hemis[h].verts;
-    const lines = [`<b>${h === "L" ? "Left" : "Right"} hemisphere</b>, vertex ${i}`,
+    const lines = [`<b>${h === "L" ? "Left" : "Right"} hemisphere</b>, vertex ${escHtml(i)}`,
       `T1w (mm): <b>${p[3*i].toFixed(1)}, ${p[3*i+1].toFixed(1)}, ${p[3*i+2].toFixed(1)}</b>`];
     const medial = (hemis[h].weak[i] & 2) !== 0, isWeak = !isMyelin() && (hemis[h].weak[i] & (isRest() ? 4 : 1)) !== 0;
     const names = {block:"Block GLS · surface", blockVolume:"Block GLS · volume", runT:"Run t · surface", smoothed:"AR(1) · volume", surface:"AR(1) · surface", unsmoothed:"AR(1) · unsmoothed"};
@@ -1062,16 +1074,16 @@ function start(buffer) {
     } else {
       if (isRest()) {
         const rv = arr(restSeed().hemis[h])[i];
-        lines.push(`Resting-state FC (${label(selA)}): ` +
+        lines.push(`Resting-state FC (${escHtml(label(selA))}): ` +
           (rv === META.noData ? "<b>no data</b>" : `r = <b>${(rv / 1000).toFixed(2)}</b>`));
       } else if (!isMyelin()) {
-        lines.push(`${label(selA)} &gt; ${label(selB)}:`);
-        if (task().counts) lines.push("Surface runs with data " + arr(task().counts[h])[i] + " / " + task().runs);
+        lines.push(`${escHtml(label(selA))} &gt; ${escHtml(label(selB))}:`);
+        if (task().counts) lines.push("Surface runs with data " + escHtml(arr(task().counts[h])[i]) + " / " + escHtml(task().runs));
         for (const v of Object.keys(names)) {
           const z = zvalues(v, h);
           const reason = ["block", "runT", "surface"].includes(v) ? "missing run coverage" : "outside the analysis mask";
-          if (z) lines.push(`${names[v]}: ` +
-            (z[i] === META.noData ? `<b>no data</b> (${reason})` : `z = <b>${(z[i] * pair().sign / 100).toFixed(2)}</b>`));
+          if (z) lines.push(`${escHtml(names[v])}: ` +
+            (z[i] === META.noData ? `<b>no data</b> (${escHtml(reason)})` : `z = <b>${(z[i] * pair().sign / 100).toFixed(2)}</b>`));
         }
       }
       if (META.myelin) {

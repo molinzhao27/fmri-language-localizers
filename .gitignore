@@ -4,9 +4,13 @@
 !/.gitignore
 !/code/
 !/docs/
+!/pipeline/
 !/viewer/
 
-# Viewer build artifacts, bundles, and exports
+# Viewer & pipeline app build artifacts, bundles, and exports
+/pipeline/.venv/
+/pipeline/app/.build/
+/pipeline/dist/
 /viewer/.venv/
 /viewer/app/.build/
 /viewer/dist/

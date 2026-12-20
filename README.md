@@ -7,6 +7,7 @@ Task and contrast definitions live in `TASKS` (`code/firstlevel.py`) and resting
 ## Repository layout
 
 - `code/`: BIDS-to-report fMRI pipeline (MRIQC, fMRIPrep, task GLMs, block GLS temporal uncertainty, resting-state connectivity, validation checks, static figures, and offline HTML/3D reports).
+- `pipeline/`: Native macOS participant ingestion, Mac mini→PC relay, job monitoring, and derivative sync companion app (`fMRIPipeline`, Swift 6 / macOS 14+ + Python engine). See [pipeline/README.md](pipeline/README.md).
 - `viewer/`: Native macOS 3D/slice viewer (`fMRIViewer`, Swift 6 / macOS 14+) and Python backend for Brainsight export (`viewer/engine/`, `viewer/app/`). See [viewer/README.md](viewer/README.md).
 - `docs/`: Pipeline methods overview ([docs/methods_note.md](docs/methods_note.md)), optional stroke lesion segmentation ([docs/lesion_segmentation.md](docs/lesion_segmentation.md)), temporal uncertainty model ([docs/temporal_model.md](docs/temporal_model.md)), resting-state acquisition checklist and seed definitions ([docs/hcp_rest.md](docs/hcp_rest.md)), and the HTML report reading guide ([docs/report_guide.html](docs/report_guide.html)).
 - `viewer/docs/`: Brainsight workflow and safety notes ([viewer/docs/brainsight.md](viewer/docs/brainsight.md)) and engine IPC/CLI contract ([viewer/docs/engine_contract.md](viewer/docs/engine_contract.md)).

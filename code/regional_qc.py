@@ -1,14 +1,15 @@
-"""Measure production stimulus balance, signal coverage and sensitivity to registration shifts.
+"""Measure stimulus balance, signal coverage and sensitivity to registration shifts.
 
 This one-dimensional grey-white contrast probe cannot estimate true localization error.
 Never apply the maximizing shift to the maps. Masks come only from anatomical labels.
-With a stroke lesion projection (lesion_seg.py), lesion_pct is the percentage of parcel vertices in the lesion.
+With a stroke lesion projection (lesion_seg.py), lesion_pct is the area-weighted percentage of parcel cortex in the lesion.
 """
 
+import argparse
 from collections import Counter, defaultdict
 import json
 import re
-import sys
+import warnings
 
 import nibabel as nib
 import numpy as np
@@ -60,14 +61,94 @@ def balance(runs):
 
 # Find the peak gray-white contrast shift with parabolic sub-step refinement.
 def profile(scores, shifts):
-    i = np.argmax(scores)
-    peak = shifts[i]
+    i = int(np.argmax(scores))
+    peak = float(shifts[i])
     edge = i == 0 or i == len(scores) - 1
     if not edge:
         a, b, c = scores[i - 1 : i + 2]
-        if a - 2 * b + c != 0:
-            peak += 0.5 * (shifts[1] - shifts[0]) * (a - c) / (a - 2 * b + c)
+        denom = a - 2 * b + c
+        if denom != 0 and np.isfinite(denom):
+            peak += 0.5 * (shifts[1] - shifts[0]) * (a - c) / denom
     return peak, edge
+
+
+# Rotate the signed phase-encoding axis vector from raw BOLD scanner RAS into T1w RAS space.
+def pe_axis_in_t1w(bold, raw_dir, stem, pe, boldref_img):
+    if not pe or pe[0] not in "ijk" or pe[1:] not in ("", "-"):
+        raise ValueError(f"Invalid or missing phase encoding direction for {stem}: {pe!r}")
+    sign = -1.0 if pe.endswith("-") else 1.0
+    pe_idx = "ijk".index(pe[0])
+    raw_bold_path = raw_dir / f"{stem}_bold.nii.gz"
+    if not raw_bold_path.is_file():
+        raw_bold_path = raw_dir / f"{stem}_bold.nii"
+    if not raw_bold_path.is_file():
+        warnings.warn(
+            f"{stem}: raw BOLD file missing; falling back to T1w boldref affine for PE axis",
+            UserWarning,
+            stacklevel=2,
+        )
+        axis = sign * np.asarray(boldref_img.affine[:3, pe_idx], dtype=float)
+        norm = float(np.linalg.norm(axis))
+        if norm <= 0 or not np.isfinite(norm):
+            raise ValueError(f"Degenerate boldref affine for {stem}")
+        return axis / norm
+
+    raw_img = nib.load(raw_bold_path)
+    raw_aff = np.asarray(raw_img.affine, dtype=float)
+    raw_axis = sign * raw_aff[:3, pe_idx]
+    raw_norm = float(np.linalg.norm(raw_axis))
+    if raw_norm <= 0 or not np.isfinite(raw_norm):
+        raise ValueError(f"Degenerate raw BOLD affine for {stem}")
+    raw_axis = raw_axis / raw_norm
+
+    # Prefer fMRIPrep's ITK BOLD-to-T1w rigid/affine transform (inverted: moving BOLD -> fixed T1w).
+    for xfm_name in (
+        f"{stem}_from-boldref_to-T1w_mode-image_xfm.txt",
+        f"{stem}_from-scanner_to-T1w_mode-image_xfm.txt",
+    ):
+        xfm_path = bold.parent / xfm_name
+        if xfm_path.is_file():
+            try:
+                t1w_to_bold = lesion_seg.itk_affine_ras(xfm_path)
+                bold_to_t1w = np.linalg.inv(t1w_to_bold)
+                axis = bold_to_t1w[:3, :3] @ raw_axis
+                norm = float(np.linalg.norm(axis))
+                if norm <= 0 or not np.isfinite(norm):
+                    raise ValueError("Degenerate transformed PE axis")
+                return axis / norm
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                warnings.warn(
+                    f"{stem}: failed to parse {xfm_name} ({exc}); falling back to affine estimate",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+    # Secondary estimate: rigid rotation from boldref vs raw BOLD affine when sharing the same voxel grid.
+    ref_aff = np.asarray(boldref_img.affine, dtype=float)
+    raw_zooms = np.linalg.norm(raw_aff[:3, :3], axis=0)
+    ref_zooms = np.linalg.norm(ref_aff[:3, :3], axis=0)
+    if (
+        tuple(boldref_img.shape[:3]) == tuple(raw_img.shape[:3])
+        and np.all(raw_zooms > 0)
+        and np.all(ref_zooms > 0)
+        and np.allclose(ref_zooms, raw_zooms, rtol=1e-2, atol=1e-2)
+    ):
+        rot = (ref_aff[:3, :3] / ref_zooms) @ (raw_aff[:3, :3] / raw_zooms).T
+        if np.isfinite(rot).all() and np.linalg.det(rot) > 0 and np.allclose(rot.T @ rot, np.eye(3), atol=1e-2):
+            warnings.warn(
+                f"{stem}: BOLD-to-T1w ITK transform missing; estimated rotation from boldref vs raw BOLD affine",
+                UserWarning,
+                stacklevel=2,
+            )
+            axis = rot @ raw_axis
+            return axis / float(np.linalg.norm(axis))
+
+    warnings.warn(
+        f"{stem}: BOLD-to-T1w transform unavailable; using raw scanner-RAS PE axis",
+        UserWarning,
+        stacklevel=2,
+    )
+    return raw_axis
 
 
 # Probe gray-white BOLD contrast along the phase-encoding axis and measure weak-signal area.
@@ -75,7 +156,7 @@ def spatial(sub, runs, h):
     masks, area = regions(sub, h)
     cortex = nib.load(fl.anat_file(sub, f"hemi-{h}_desc-cortex_mask.label.gii")).darrays[0].data > 0
     masks["cortex"] = cortex
-    lesion = lesion_seg.active_surface_lesion_mask(fl.ROOT / "derivatives", sub, h)
+    lesion = lesion_seg.active_surface_lesion_mask(fl.derivatives_dir(), sub, h)
     if lesion is not None and len(lesion) != len(cortex):
         raise ValueError(f"Lesion projection does not match the hemi-{h} surface")
     white, pial = [
@@ -97,73 +178,132 @@ def spatial(sub, runs, h):
         data, inv = image.get_fdata(), np.linalg.inv(image.affine)
         raw = fl.ROOT / "rawdata" / b.parent.relative_to(fl.FMRIPREP)
         pe = json.loads((raw / f"{stem}_bold.json").read_text()).get("PhaseEncodingDirection")
-        if not pe:
-            raise ValueError(f"No phase encoding direction for {stem}")
-        axis = nib.load(raw / f"{stem}_bold.nii.gz").affine[:3, "ijk".index(pe[0])]
-        axis /= np.linalg.norm(axis)
+        axis = pe_axis_in_t1w(b, raw, stem, pe, image)
 
         def sample(points):
-            return map_coordinates(data, (points @ inv[:3, :3].T + inv[:3, 3]).T, order=1)
+            return map_coordinates(
+                data,
+                (points @ inv[:3, :3].T + inv[:3, 3]).T,
+                order=1,
+                mode="constant",
+                cval=np.nan,
+            )
 
-        scores = []
-        for s in shifts:
+        # Evaluate contrast across shifts; mask vertices with out-of-FOV NaNs or non-positive signals
+        # across any shift to avoid +/-2.0 FOV boundary spikes and negative-BSpline blowups.
+        scores = np.full((len(shifts), len(gm)), np.nan, dtype=float)
+        valid_shifts = np.ones(len(gm), dtype=bool)
+        for idx, s in enumerate(shifts):
             gray, white_signal = sample(gm + axis * s), sample(wm + axis * s)
-            scores.append(2 * (gray - white_signal) / np.maximum(gray + white_signal, 1e-6))
-        ref = sample(gm)
-        ref = ref / np.median(ref[cortex])
-        scores = np.asarray(scores)
-        mean = np.stack([d.data for d in nib.load(sg.surface_run(b, h)).darrays]).mean(0)
-        signal = mean / np.median(mean[cortex & (mean > 0)])
+            ok_s = np.isfinite(gray) & np.isfinite(white_signal) & (gray > 0) & (white_signal > 0)
+            valid_shifts &= ok_s
+            scores[idx, ok_s] = 2.0 * (gray[ok_s] - white_signal[ok_s]) / (gray[ok_s] + white_signal[ok_s])
+
+        ref_raw = sample(gm)
+        ref_pos = cortex & np.isfinite(ref_raw) & (ref_raw > 0)
+        if not ref_pos.any():
+            raise ValueError(f"No positive cortical boldref signal for {stem} hemi-{h}")
+        ref = ref_raw / float(np.median(ref_raw[ref_pos]))
+
+        surf_path = sg.surface_run(b, h)
+        if surf_path is None:
+            raise FileNotFoundError(f"Missing fsnative BOLD for {b.name} hemi-{h}")
+        ts = np.stack([d.data for d in nib.load(surf_path).darrays]).astype(float)
+        conf_tsv = b.parent / f"{stem}_desc-confounds_timeseries.tsv"
+        if conf_tsv.is_file():
+            steady = fl.steady_state_mask(pd.read_csv(conf_tsv, sep="\t"), ts.shape[0])
+        else:
+            warnings.warn(
+                f"{stem}: confounds TSV missing; using all frames for mean BOLD",
+                UserWarning,
+                stacklevel=2,
+            )
+            steady = np.ones(ts.shape[0], dtype=bool)
+        mean = ts[steady].mean(0)
+        sig_pos = cortex & np.isfinite(mean) & (mean > 0)
+        if not sig_pos.any():
+            raise ValueError(f"No positive cortical BOLD signal for {stem} hemi-{h}")
+        signal = mean / float(np.median(mean[sig_pos]))
+
         for key, mask in masks.items():
             m = mask & cortex
             if not m.any():
                 continue
+            area_sum = float(area[m].sum())
 
             def pct(low):
-                return 100 * area[m & low].sum() / area[m].sum()
+                return float(100.0 * area[m & low].sum() / area_sum) if area_sum > 0 else np.nan
 
-            keep = m & (depth > 1.5)
+            keep = m & (depth > 1.5) & valid_shifts
             for subset, ok in [
                 ("all", keep),
-                ("reference_aligned", keep & (ref > 0.7) & (np.abs(normal @ axis) > 0.5)),
-                ("timeseries_aligned", keep & (signal > 0.7) & (np.abs(normal @ axis) > 0.5)),
+                ("reference_aligned", keep & np.isfinite(ref) & (ref > 0.7) & (np.abs(normal @ axis) > 0.5)),
+                ("timeseries_aligned", keep & np.isfinite(signal) & (signal > 0.7) & (np.abs(normal @ axis) > 0.5)),
             ]:
                 if ok.sum() < 15:
                     continue
-                vals = scores[:, ok].mean(1)
+                vals = np.nanmedian(scores[:, ok], axis=1)
+                if not np.isfinite(vals).all():
+                    continue
                 peak, edge = profile(vals, shifts)
                 yield dict(
                     run=stem,
+                    pe=pe,
                     hemi=h,
                     region=key,
                     subset=subset,
-                    vertices=ok.sum(),
+                    vertices=int(ok.sum()),
                     shift_mm=peak,
                     at_limit=edge,
-                    contrast_zero=vals[zero],
-                    improvement=vals.max() - vals[zero],
+                    contrast_zero=float(vals[zero]),
+                    improvement=float(vals.max() - vals[zero]),
                     weak_task_pct=pct(signal < 0.4),
                     weak_rest_pct=pct(rs < 0.4) if rs is not None else np.nan,
                     missing_rest_pct=pct(rs <= 0.1) if rs is not None else np.nan,
-                    **({} if lesion is None else {"lesion_pct": lesion_seg.lesion_overlap_pct(m, lesion)}),
+                    **({} if lesion is None else {"lesion_pct": pct(lesion)}),
                 )
 
 
-# Write production stimulus-balance and spatial alignment/coverage tables for one subject.
-def check(sub):
-    runs = fl.runs_for(sub, "production")
+# Write stimulus-balance (for production) and spatial alignment/coverage tables for one subject.
+def check(sub, task="production"):
+    if task not in fl.TASKS:
+        raise ValueError(f"Unknown task: {task}")
+    runs = fl.usable_runs(sub, task)
     if not runs:
         return
     out = OUT / f"sub-{sub}"
     out.mkdir(parents=True, exist_ok=True)
-    stimuli = pd.DataFrame(balance(runs))
-    if len(stimuli):
-        stimuli.to_csv(out / f"sub-{sub}_stimuli.tsv", sep="\t", index=False)
+    if task == "production":
+        stimuli = pd.DataFrame(balance(runs))
+        if len(stimuli):
+            stimuli.to_csv(out / f"sub-{sub}_stimuli.tsv", sep="\t", index=False)
     rows = pd.DataFrame(row for h in "LR" for row in spatial(sub, runs, h))
-    rows.to_csv(out / f"sub-{sub}_spatial.tsv", sep="\t", index=False, float_format="%.4g")
-    print(f"{sub} checked {len(rows)} regional profiles. Search limit reached in {rows.at_limit.sum()}.")
+    spatial_path = out / (
+        f"sub-{sub}_spatial.tsv" if task == "production" else f"sub-{sub}_task-{task}_spatial.tsv"
+    )
+    if len(rows):
+        rows.to_csv(spatial_path, sep="\t", index=False, float_format="%.4g")
+        print(
+            f"{sub} ({task}) checked {len(rows)} regional profiles. "
+            f"Search limit reached in {int(rows.at_limit.sum())}."
+        )
+    else:
+        print(f"{sub} ({task}) checked 0 regional profiles.")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("subjects", nargs="+", help="participant label(s), with or without sub- prefix")
+    ap.add_argument(
+        "--task",
+        default="production",
+        choices=sorted(fl.TASKS),
+        help="task to inspect (default: production)",
+    )
+    args = ap.parse_args(argv)
+    for arg in args.subjects:
+        check(arg.removeprefix("sub-"), task=args.task)
 
 
 if __name__ == "__main__":
-    for arg in sys.argv[1:]:
-        check(arg.removeprefix("sub-"))
+    main()

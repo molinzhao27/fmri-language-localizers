@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sync processed neuroimaging derivatives, reports, MRIQC, and 3D viewers from the
-# processing PC (molinpc) to local derivatives/ for fMRIViewer, BrainsightTMS and offline review.
+# processing PC (molinpc) to local derivatives/ for fMRIViewer and offline review.
 #
 # Usage:
 #   code/sync_from_pc.sh [--dry-run] [--delete|--no-delete]                  # sync all subjects + cohort reports
@@ -8,7 +8,7 @@
 #
 # Environment overrides:
 #   PC_HOST          SSH host or IP (default: auto-detect 10.0.0.193 on LAN, else molinpc)
-#   PC_USER          SSH username when using direct IP (default: molin)
+#   PC_USER          SSH username for direct IP connections, or explicit override on hostnames (default: $USER)
 #   PC_DERIV         Remote derivatives root (default: /mnt/bigd/fMRI/derivatives)
 #   LOCAL_PROJECT    Local fMRI project root (default: repo root containing code/)
 #   SYNC_MAX_DELETE  Max automatic deletions per tree without explicit --delete in
@@ -20,12 +20,11 @@ usage() {
   cat <<'EOF'
 Usage: code/sync_from_pc.sh [--dry-run] [--delete | --no-delete] [SUBJECT ...]
 
-Syncs fMRIViewer and BrainsightTMS inputs (native T1w, brain mask, aparc+aseg,
-pial/midthickness/white surfaces, sulc, cortex masks, FreeSurfer annotations,
-task z-maps, rest FC, myelin, coverage and BOLD signal ratios) plus all HTML
-reports, check figures, MRIQC pages, and offline 3D viewers from molinpc into
-derivatives/. Excludes rawdata, 4D BOLD time series, *_space-* volumes,
-firstlevel/*/estimates/, and runs.npz.
+Syncs fMRIViewer inputs (native T1w, brain mask, aparc+aseg, pial/midthickness/white
+surfaces, sulc, cortex masks, FreeSurfer annotations, task z-maps, rest FC, myelin,
+coverage and BOLD signal ratios) plus all HTML reports, check figures, MRIQC pages,
+and offline 3D viewers from molinpc into derivatives/. Excludes rawdata, 4D BOLD
+time series, *_space-* volumes, firstlevel/*/estimates/, and runs.npz.
 
 Mirror deletion safety:
   - In interactive terminal sessions, mirror deletion (--delete) is OFF by
@@ -54,7 +53,7 @@ Arguments:
 
 Environment:
   PC_HOST          Override remote host (default: tries 10.0.0.193, then molinpc)
-  PC_USER          Remote SSH user for direct IP connections (default: molin)
+  PC_USER          Remote SSH user for direct IPs, or explicit override on hostnames (default: $USER)
   PC_DERIV         Remote derivatives path (default: /mnt/bigd/fMRI/derivatives)
   LOCAL_PROJECT    Local project root (default: parent of code/)
   SYNC_MAX_DELETE  Max automatic deletions per tree without --delete in
@@ -155,7 +154,11 @@ LOCAL_ROOT="${LOCAL_PROJECT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 LOCAL_DERIV="${LOCAL_ROOT}/derivatives"
 REMOTE_DERIV="${PC_DERIV:-/mnt/bigd/fMRI/derivatives}"
 REMOTE_DERIV_Q="$(sh_quote "$REMOTE_DERIV")"
-PC_USER="${PC_USER:-molin}"
+PC_USER_EXPLICIT=0
+if [[ -n "${PC_USER:-}" ]]; then
+  PC_USER_EXPLICIT=1
+fi
+PC_USER="${PC_USER:-${USER:-$(id -un)}}"
 DEFAULT_LAN_IP="10.0.0.193"
 
 # Resolve SSH host & command (prefer direct LAN IP, fallback to molinpc alias).
@@ -173,6 +176,8 @@ if [[ -n "${PC_HOST:-}" ]]; then
   if [[ "$host_part" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     SSH_USE_NULL_CFG=1
     SSH_TARGET="${SSH_TARGET:-${PC_USER}@${host_part}}"
+  elif ((PC_USER_EXPLICIT)); then
+    SSH_TARGET="${SSH_TARGET:-${PC_USER}@${host_part}}"
   else
     SSH_TARGET="${SSH_TARGET:-${PC_HOST}}"
   fi
@@ -180,13 +185,17 @@ else
   if ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 "${PC_USER}@${DEFAULT_LAN_IP}" true 2>/dev/null; then
     SSH_USE_NULL_CFG=1
     SSH_TARGET="${PC_USER}@${DEFAULT_LAN_IP}"
-  elif ssh -o BatchMode=yes -o ConnectTimeout=5 molinpc true 2>/dev/null; then
-    SSH_USE_NULL_CFG=0
-    SSH_TARGET="molinpc"
   else
-    echo "ERROR: Cannot reach processing PC via ${PC_USER}@${DEFAULT_LAN_IP} or molinpc." >&2
-    echo "Set PC_HOST=<host> to override." >&2
-    exit 1
+    fallback_target="molinpc"
+    ((PC_USER_EXPLICIT)) && fallback_target="${PC_USER}@molinpc"
+    if ssh -o BatchMode=yes -o ConnectTimeout=5 "$fallback_target" true 2>/dev/null; then
+      SSH_USE_NULL_CFG=0
+      SSH_TARGET="$fallback_target"
+    else
+      echo "ERROR: Cannot reach processing PC via ${PC_USER}@${DEFAULT_LAN_IP} or ${fallback_target}." >&2
+      echo "Set PC_HOST=<host> to override." >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -485,7 +494,7 @@ if remote_dir_exists "mriqc"; then
       --include='/group_*.tsv'
     )
     for s in "${SUBJECTS[@]}"; do
-      mriqc_filters+=(--include="/sub-${s}*.html")
+      mriqc_filters+=(--include="/sub-${s}.html" --include="/sub-${s}_*.html")
     done
     mriqc_filters+=(--exclude='/*')
     run_rsync "mriqc (cohort + html)" \
@@ -510,10 +519,10 @@ if remote_dir_exists "mriqc"; then
   fi
 fi
 
-# 3. fMRIPrep top-level HTML reports
+# 3. fMRIPrep top-level HTML reports and dataset metadata
 if remote_dir_exists "fmriprep"; then
   ensure_dir "${LOCAL_DERIV}/fmriprep"
-  fmriprep_html_filters=()
+  fmriprep_html_filters=(--include='/dataset_description.json')
   if ((${#REQ_SUBJECTS[@]} == 0)); then
     fmriprep_html_filters+=(--include='/sub-*.html')
   else
@@ -522,7 +531,7 @@ if remote_dir_exists "fmriprep"; then
     done
   fi
   fmriprep_html_filters+=(--exclude='/*')
-  run_rsync "fmriprep (HTML reports)" \
+  run_rsync "fmriprep (HTML + metadata)" \
     "${fmriprep_html_filters[@]}" \
     "${SSH_TARGET}:${REMOTE_DERIV}/fmriprep/" \
     "${LOCAL_DERIV}/fmriprep/"
@@ -592,6 +601,7 @@ for s in "${SUBJECTS[@]}"; do
       --include='/surface/**/' \
       --include='/surface/**/*.shape.gii' \
       --include='/temporal/' \
+      --include='/temporal/**/' \
       --include='/temporal/volume/' \
       --include='/temporal/volume/**/' \
       --include='/temporal/volume/**/*_stat-z.nii.gz' \

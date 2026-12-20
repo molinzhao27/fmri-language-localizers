@@ -64,6 +64,7 @@ extension AppState {
     // Enters placement mode for a landmark and swings the camera to the skin or slices.
     func armLandmark(_ name: String) {
         guard tmsMode else { return }
+        if let id = draggingGrid { setGridEditing(false, id: id) }
         setMeasuring(false)
         if placingLandmark == name { cancelLandmark(); return }
         guard let row = landmarks.first(where: { $0.name == name }) else { return }

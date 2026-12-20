@@ -249,7 +249,8 @@ extension AppState {
             return Inspection(hemisphere: side, vertex: index, ras: inspection.ras, region: inspection.region,
                               medialWall: inspection.medialWall, weakSignal: inspection.weakSignal,
                               surfaceRuns: inspection.surfaceRuns, runs: inspection.runs, values: rows,
-                              restR: inspection.restR, restNoData: inspection.restNoData, myelin: inspection.myelin)
+                              restR: inspection.restR, restNoData: inspection.restNoData, myelin: inspection.myelin,
+                              inLesion: inspection.inLesion, distanceToLesionMm: inspection.distanceToLesionMm)
         }
         let value = overlay?.value(hemisphere: side, vertex: index)
         let region = mesh.label(at: index).flatMap { loaded?.parcelNames?[String($0)] }

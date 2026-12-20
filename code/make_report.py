@@ -80,7 +80,7 @@ iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
 const items = [...document.querySelectorAll("#list a")].map(a => ({sub:a.textContent, url:a.getAttribute("href"), block:a.dataset.block==="1"}));
 const who = document.getElementById("who"), holder = document.getElementById("frames");
 for (const it of items) who.add(new Option("sub-" + it.sub, it.sub));
-const KEEP = 3;  // viewers kept loaded, so going back to a recent participant is instant
+const KEEP = 2;  // viewers kept loaded, so going back to the previous participant is instant
 const frames = {};  // participant -> {el, ready, pending settings, last shown}
 let current = null, clock = 0;
 
@@ -110,7 +110,7 @@ function choose(sub) {
   frames[sub].shown = ++clock;
   for (const [k, f] of Object.entries(frames)) f.el.style.visibility = k === sub ? "visible" : "hidden";
   const loaded = Object.keys(frames).sort((a, b) => frames[b].shown - frames[a].shown);
-  for (const k of loaded.slice(KEEP)) { frames[k].el.remove(); delete frames[k]; }
+  for (const k of loaded.slice(KEEP)) { frames[k].el.src = "about:blank"; frames[k].el.remove(); delete frames[k]; }
   if (before && before.ready) before.el.contentWindow.postMessage({type:"getState"}, "*");  // answered below
 }
 
@@ -137,15 +137,49 @@ choose(items.some(it => it.sub === hashSub()) ? hashSub() : items[0].sub);
 """
 
 
+def _viewer_has_block(viewer_path):
+    """Detect embedded block/temporal models from the viewer HTML's META JSON.
+
+    Falls back to derivatives/firstlevel/<sub_dir>/temporal/surface only if META
+    cannot be located or parsed (e.g. placeholder files in unit tests).
+    """
+    marker = b"const META = "
+    try:
+        size = viewer_path.stat().st_size
+        with viewer_path.open("rb") as f:
+            tail_bytes = min(size, 8 * 1024 * 1024)
+            f.seek(size - tail_bytes)
+            buf = f.read()
+            idx = buf.rfind(marker)
+            if idx == -1 and tail_bytes < size:
+                f.seek(0)
+                buf = f.read()
+                idx = buf.rfind(marker)
+        if idx != -1:
+            meta, _ = json.JSONDecoder().raw_decode(buf[idx + len(marker):].decode("utf-8"))
+            if isinstance(meta, dict) and isinstance(meta.get("tasks"), list):
+                return int(any(
+                    ver in pair.get("versions", {})
+                    for task in meta["tasks"]
+                    for pair in task.get("pairs", [])
+                    for ver in ("block", "blockVolume", "runT")
+                ))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, AttributeError):
+        pass
+    return int((DERIV / "firstlevel" / viewer_path.parent.name / "temporal" / "surface").is_dir())
+
+
 def viewer_page():
     """derivatives/reports/viewer.html: every participant's 3D viewer, one at a time, with a menu."""
     viewers = sorted((DERIV / "surface").glob("sub-*/sub-*_desc-3d_viewer.html"))
     if not viewers:
         return None
     out = DERIV / "reports" / "viewer.html"
-    def has_block(v):
-        return int((DERIV/"firstlevel"/v.parent.name/"temporal"/"surface").is_dir())
-    links = "".join(f"<a data-block='{has_block(v)}' href='{rel(v)}'>{html.escape(v.parent.name[4:])}</a>" for v in viewers)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    links = "".join(
+        f"<a data-block='{_viewer_has_block(v)}' href='{rel(v)}'>{html.escape(v.parent.name[4:])}</a>"
+        for v in viewers
+    )
     out.write_text(VIEWER_PAGE.replace("__LIST__", links))
     return out
 
@@ -212,7 +246,8 @@ def lesion_section(sub, deriv=None):
     png = lesion_seg.qc_png_path(deriv, sub)
     if png.exists():
         parts.append("<p>Axial, coronal and sagittal slices through the largest component (red fill, yellow "
-                     f"outline; left on the left):</p><a href='{rel(png)}'><img src='{rel(png)}' "
+                     "outline; neurological convention: left hemisphere on the left — L/R on axial and coronal, "
+                     f"P/A on sagittal):</p><a href='{rel(png)}'><img src='{rel(png)}' "
                      "style='max-width:960px'></a>")
     return parts
 
@@ -314,18 +349,34 @@ def main(sub):
 
     parts.append(temporal_summary.section(sub,DERIV,rel,table))
     fmriprep = DERIV / "fmriprep" / f"sub-{sub}.html"
-    parts.append("<h2>Preprocessing</h2><ul>")
+    extra_fp = sorted((DERIV / "fmriprep").glob(f"sub-{sub}_*.html")) if fmriprep.parent.is_dir() else []
+    fmriprep_rest = DERIV / "fmriprep_hcprest" / f"sub-{sub}.html"
+    extra_fp_rest = (
+        sorted((DERIV / "fmriprep_hcprest").glob(f"sub-{sub}_*.html"))
+        if fmriprep_rest.parent.is_dir() else []
+    )
+    fp_links = []
     if fmriprep.exists():
-        extra_fp = sorted((DERIV / "fmriprep").glob(f"sub-{sub}_*.html"))
         lbl = "fMRIPrep report (initial pass)" if extra_fp else "fMRIPrep report"
-        parts.append(f"<li><a href='{rel(fmriprep)}'>{html.escape(lbl)}</a> (registration, distortion correction, "
-                     "motion, signal dropout)</li>")
+        fp_links.append(
+            f"<li><a href='{rel(fmriprep)}'>{html.escape(lbl)}</a> (registration, distortion correction, "
+            "motion, signal dropout)</li>"
+        )
         for fp in extra_fp:
             tag = fp.stem.split(f"sub-{sub}_", 1)[1]
-            parts.append(f"<li><a href='{rel(fp)}'>fMRIPrep report ({html.escape(tag)})</a></li>")
-    parts.append("</ul>")
+            fp_links.append(f"<li><a href='{rel(fp)}'>fMRIPrep report ({html.escape(tag)})</a></li>")
+    if fmriprep_rest.exists():
+        lbl_rest = "fMRIPrep report (hcprest, initial pass)" if extra_fp_rest else "fMRIPrep report (hcprest)"
+        fp_links.append(
+            f"<li><a href='{rel(fmriprep_rest)}'>{html.escape(lbl_rest)}</a> (resting-state preprocessing: "
+            "registration, distortion correction, motion, signal dropout)</li>"
+        )
+        for fp in extra_fp_rest:
+            tag = fp.stem.split(f"sub-{sub}_", 1)[1]
+            fp_links.append(f"<li><a href='{rel(fp)}'>fMRIPrep report (hcprest, {html.escape(tag)})</a></li>")
+    parts.append("<h2>Preprocessing</h2><ul>" + "".join(fp_links) + "</ul>")
 
-    if fmriprep.exists() and extra_fp:
+    if len(fp_links) > 1:
         parts.append("<p>Each preprocessing page covers a separate pass. Use run summaries and the verified "
                      "inventory below. Boilerplate Methods text can describe other scans.</p>")
     qc_rows = []
@@ -356,15 +407,17 @@ def main(sub):
 
     checks = DERIV / "validation" / f"sub-{sub}"
     validation = checks / f"sub-{sub}_validation.tsv"
+    surface_checks = checks / f"sub-{sub}_surface_calibration.tsv"
+    rows = []
     if validation.exists():
         with validation.open() as f:
-            rows = list(csv.DictReader(f, delimiter="\t"))
-        surface_checks = checks / f"sub-{sub}_surface_calibration.tsv"
-        if surface_checks.exists():
-            with surface_checks.open() as f:
-                rows.extend(csv.DictReader(f,delimiter="\t"))
-        if any(r["result"].startswith(("WARN","FAIL")) for r in rows):
-            parts.insert(1,"<p class='warning'><b>Research maps only.</b> Quality checks flagged this analysis. "
+            rows.extend(csv.DictReader(f, delimiter="\t"))
+    if surface_checks.exists():
+        with surface_checks.open() as f:
+            rows.extend(csv.DictReader(f, delimiter="\t"))
+    if rows:
+        if any(r["result"].startswith(("WARN", "FAIL")) for r in rows):
+            parts.insert(1, "<p class='warning'><b>Research maps only.</b> Quality checks flagged this analysis. "
                          "The z &gt; 3.1 display threshold is uncorrected. Colored areas cannot establish "
                          "word decoding, functional borders or a safe implant location.</p>")
         failures = [r for r in rows if r["result"].startswith("FAIL") and r["result"] != "FAIL (known cause)"]
@@ -379,50 +432,53 @@ def main(sub):
                      "calibration diagnostics. They do not provide corrected significance for individual locations. "
                      "Timing scores are exploratory and depend on the hemodynamic response.</p>"
                      + table(rows, ["check", "result", "detail"]))
-        for suffix,title,note in [
-            ("behavior","Recorded behavior",
-             "Counts describe scored trial responses. The motor regressors below can include extra key events. "
-             "Reading RT is relative to the probe. Missing production responses leave engagement and motor "
-             "confounding unresolved. No response was required for the auditory and covert completion tasks."),
-            ("stimuli","Production task balance",
-             "Photo matches count shared stimulus IDs within each visit. Pooled matching can hide differences "
-             "between visits. Neighbor pairs count distinct unordered transitions between task blocks out of "
-             "15 possible pairs. Four-item displays are counted using multiple-space separators in the logs."),
-            ("visits","Cross-visit replication","AR(1) spatial correlations and Dice use vertices observed in all runs."),
-            ("block_visits","Production effects by visit",
-             "Unsmoothed native surface region means. Separate block coefficients were averaged within run, "
-             "then within visit. Values are percent signal differences. The p column is an exploratory two-sided "
-             "maximum-statistic sign check across the whole table, assuming independent symmetric visit errors. "
-             "Two visits can only resolve p ≥ 0.5. Projected HCP labels are group estimates. "
-             "Covert tasks cannot establish attempted-speech decoding. Picture sets may differ between visits."),
-            ("preprocessing","Run provenance","Distortion correction checked against the actual fMRIPrep summaries.")]:
-            path = checks/f"sub-{sub}_{suffix}.tsv"
-            if path.exists():
-                with path.open() as f:
-                    data = list(csv.DictReader(f,delimiter="\t"))
-                if data:
-                    cols = [k for k in data[0] if not k.endswith("_sha256")]
-                    if suffix=="preprocessing":
-                        note += " Session hand takes precedence over participant defaults. Check long readouts and extended phase FOV for residual distortion and dropout. The per-run summaries are the source for correction methods."
-                    parts.append(f"<h2>{html.escape(title)}</h2><p>{html.escape(note)}</p>"+table(data,cols))
-        spatial = checks/f"sub-{sub}_spatial.tsv"
-        if spatial.exists():
-            with spatial.open() as f:
-                entries = list(csv.DictReader(f, delimiter="\t"))
-            data = [r for r in entries if r["region"] in ("55b","pMTG","55b_in_precentral")]
+    for suffix, title, note in [
+        ("behavior", "Recorded behavior",
+         "Counts describe scored trial responses. The motor regressors below can include extra key events. "
+         "Reading RT is relative to the probe. Missing production responses leave engagement and motor "
+         "confounding unresolved. No response was required for the auditory and covert completion tasks."),
+        ("stimuli", "Production task balance",
+         "Photo matches count shared stimulus IDs within each visit. Pooled matching can hide differences "
+         "between visits. Neighbor pairs count distinct unordered transitions between task blocks out of "
+         "15 possible pairs. Four-item displays are counted using multiple-space separators in the logs."),
+        ("visits", "Cross-visit replication", "AR(1) spatial correlations and Dice use vertices observed in all runs."),
+        ("block_visits", "Production effects by visit",
+         "Unsmoothed native surface region means. Separate block coefficients were averaged within run, "
+         "then within visit. Values are percent signal differences. The p column is an exploratory two-sided "
+         "maximum-statistic sign check across the whole table, assuming independent symmetric visit errors. "
+         "Two visits can only resolve p ≥ 0.5. Projected HCP labels are group estimates. "
+         "Covert tasks cannot establish attempted-speech decoding. Picture sets may differ between visits."),
+        ("preprocessing", "Run provenance", "Distortion correction checked against the actual fMRIPrep summaries.")]:
+        path = checks / f"sub-{sub}_{suffix}.tsv"
+        if path.exists():
+            with path.open() as f:
+                data = list(csv.DictReader(f, delimiter="\t"))
             if data:
-                limits = sum(r["at_limit"]=="True" for r in data)
-                parts.append("<h2>Regional alignment and coverage</h2>"
-                             f"<p>{limits} of {len(data)} profiles reached the ±7 mm search limit. "
-                             "Shift is the offset giving the highest gray–white contrast along one image axis. "
-                             "A boundary maximum, negative contrast at zero or large change with the subset "
-                             "indicates an unreliable estimate. No shifts were applied. The aligned subsets "
-                             "require at least 70% median signal in the BOLD reference or time series respectively, and an absolute normal projection above 0.5. "
-                             "Weak areas are below 40% of hemisphere median signal. Rest uses the weaker run. "
-                             "The HCP label is projected from fsaverage. The posterior temporal cutoff uses "
-                             "the inferior postcentral–supramarginal boundary.</p><details><summary>Show profiles</summary>"
-                             +table(data,list(data[0]))+"</details>")
-        for png in sorted(checks.glob(f"sub-{sub}_check-*.png")):
+                cols = [k for k in data[0] if not k.endswith("_sha256")]
+                if suffix == "preprocessing":
+                    note += " Session hand takes precedence over participant defaults. Check long readouts and extended phase FOV for residual distortion and dropout. The per-run summaries are the source for correction methods."
+                parts.append(f"<h2>{html.escape(title)}</h2><p>{html.escape(note)}</p>" + table(data, cols))
+    spatial = checks / f"sub-{sub}_spatial.tsv"
+    if spatial.exists():
+        with spatial.open() as f:
+            data = list(csv.DictReader(f, delimiter="\t"))
+        if data:
+            limits = sum(r.get("at_limit") == "True" for r in data)
+            parts.append("<h2>Regional alignment and coverage</h2>"
+                         f"<p>{limits} of {len(data)} profiles reached the ±7 mm search limit. "
+                         "Shift is the offset giving the highest gray–white contrast along one image axis. "
+                         "A boundary maximum, negative contrast at zero or large change with the subset "
+                         "indicates an unreliable estimate. No shifts were applied. The aligned subsets "
+                         "require at least 70% median signal in the BOLD reference or time series respectively, and an absolute normal projection above 0.5. "
+                         "Weak areas are below 40% of hemisphere median signal. Rest uses the weaker run. "
+                         "The HCP label is projected from fsaverage. The posterior temporal cutoff uses "
+                         "the inferior postcentral–supramarginal boundary.</p><details><summary>Show profiles</summary>"
+                         + table(data, list(data[0])) + "</details>")
+    check_pngs = sorted(checks.glob(f"sub-{sub}_check-*.png")) if checks.is_dir() else []
+    if check_pngs:
+        parts.append("<p>Positive-control slice figures (neurological convention: left hemisphere on the left — "
+                     "L/R on coronal and axial, P/A on sagittal; |z| &gt; 3.1, uncorrected):</p>")
+        for png in check_pngs:
             parts.append(f"<a href='{rel(png)}'><img src='{rel(png)}' style='width:49%'></a>")
 
     first = DERIV / "firstlevel" / f"sub-{sub}"
@@ -471,7 +527,8 @@ def main(sub):
                                        for png in pngs)
                              + "</div>")
         else:  # no FreeSurfer surfaces (fMRIPrep --fast): fall back to slices
-            parts.append("<h2>Maps</h2>")
+            parts.append("<h2>Maps</h2><p>Slice views in native T1w space (neurological convention: left hemisphere "
+                         "on the left — L/R on axial slices, P/A on sagittal slices; |z| &gt; 3.1, uncorrected).</p>")
             for r in rows:
                 stem = f"sub-{sub}_task-{r['task']}_contrast-{r['contrast']}"
                 parts.append(f"<h3>{html.escape(r['task'])}: {html.escape(r['contrast'])}</h3>")

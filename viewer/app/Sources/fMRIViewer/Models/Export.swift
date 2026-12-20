@@ -235,6 +235,18 @@ extension AppState {
         }
     }
 
+    // Applies an export result, clearing `dirty` only if no target/landmark edits occurred mid-export.
+    func applyExportResult(_ result: ExportResponse, imagesOnly: Bool, startGeneration: Int) {
+        // Only a result in the requested format counts as exported.
+        if let issue = Self.exportModeIssue(result, imagesOnly: imagesOnly) {
+            panelError = PanelError(title: "Export failed", message: issue)
+            return
+        }
+        if dirtyGeneration == startGeneration { dirty = false }
+        exportResult = result
+        showExportSheet = true
+    }
+
     // Prompts for a destination folder and runs the export in a one-shot engine process.
     func chooseFolderAndExport() {
         guard tmsMode, let study, let loaded, !isBusy else { return }
@@ -255,20 +267,14 @@ extension AppState {
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.dateFormat = "yyyyMMdd_HHmmss"
             let base = "Brainsight_sub-\(study.id.subject)_\(formatter.string(from: Date()))"
+            let startGen = dirtyGeneration
             request(.export, operation: { [bridge] in
                 let out = Self.availableDirectory(parent: parent, base: base)
                 return try await bridge.exportProject(study, payload: payload, out: out, imagesOnly: imagesOnly)
             }, failure: { [self] message in
                 panelError = PanelError(title: "Export failed", message: message)
             }) { [self] result in
-                // Only a result in the requested format counts as exported.
-                if let issue = Self.exportModeIssue(result, imagesOnly: imagesOnly) {
-                    panelError = PanelError(title: "Export failed", message: issue)
-                    return
-                }
-                dirty = false
-                exportResult = result
-                showExportSheet = true
+                applyExportResult(result, imagesOnly: imagesOnly, startGeneration: startGen)
             }
         } catch {
             panelError = PanelError(title: "Export failed", message: error.localizedDescription)

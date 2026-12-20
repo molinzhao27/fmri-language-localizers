@@ -52,16 +52,33 @@ sub=${1#sub-}
 
 log="$LOGS/sub-${sub}_pipeline.log"
 pidfile="$LOGS/sub-${sub}_pipeline.pid"
+lockfile="$LOGS/sub-${sub}_pipeline.lock"
+
+if ! command -v flock >/dev/null 2>&1; then
+    echo "ERROR: 'flock' is required for per-subject locking (util-linux on Linux; on macOS install via 'brew install flock' or run inside the Linux container)." >&2
+    exit 1
+fi
+
+run_cohort() {
+    if command -v flock >/dev/null 2>&1; then
+        flock "$LOGS/cohort.lock" "$@"
+    else
+        "$@"
+    fi
+}
+
 # Re-launch detached in the background unless --foreground was passed
 if [[ "${_PIPELINE_CHILD:-}" != 1 ]]; then
-    # A process-name search would also match tmux/ssh command lines, so track the PID instead.
-    if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-        echo "sub-$sub is already being processed (PID $(cat "$pidfile")); see $log" >&2; exit 1
+    # Test the per-subject flock directly so a stale pidfile from an aborted run never blocks restarts.
+    if ! flock -n "$lockfile" true; then
+        active_pid=""
+        [[ -f "$pidfile" ]] && active_pid="$(cat "$pidfile" 2>/dev/null || true)"
+        echo "sub-$sub is already being processed${active_pid:+ (PID $active_pid)}; see $log" >&2
+        exit 1
     fi
     _PIPELINE_CHILD=1 nohup "$0" ${fast[@]+"${fast[@]}"} ${reuse[@]+"${reuse[@]}"} \
         ${reuse_qc[@]+"${reuse_qc[@]}"} ${lesion[@]+"${lesion[@]}"} "$sub" >>"$log" 2>&1 </dev/null &
-    echo $! >"$pidfile"
-    echo "started sub-$sub in the background"
+    echo "started sub-$sub in the background (PID $!)"
     echo "  progress: tail -f $log"
     echo "  report:   $DERIV/reports/sub-$sub.html (when finished)"
     exit 0
@@ -69,13 +86,50 @@ fi
 
 step() { echo; echo "=== $(date '+%F %T') $*"; }
 # Hold an exclusive per-subject lock and back up prior outputs for rollback on failure
-exec 9>"$LOGS/sub-${sub}_pipeline.lock"
+exec 9>"$lockfile"
 flock -n 9 || { echo "sub-$sub already processing" >&2; exit 1; }
+echo "$$" >"$pidfile"
 backup="$WORK/previous/sub-$sub/$(date +%Y%m%d-%H%M%S)-$$"
 mkdir -p "$backup"
 managed=("events/sub-$sub" "firstlevel/sub-$sub" "validation/sub-$sub" "rest/sub-$sub"
          "surface/sub-$sub" "reports/sub-$sub.html")
 started=()
+active_lesion_info=""
+# Query active lesion mask: 0 = active mask found, 1 = no active mask, >1 = unexpected error (abort).
+check_active_lesion() {
+    local out rc=0
+    set +e
+    out="$(python3 "$here/lesion_seg.py" active "$sub")"
+    rc=$?
+    set -e
+    if ((rc == 0)); then
+        active_lesion_info="$out"
+        return 0
+    elif ((rc == 1)); then
+        active_lesion_info=""
+        return 1
+    else
+        echo "ERROR: lesion_seg.py active $sub failed unexpectedly (exit $rc)" >&2
+        exit "$rc"
+    fi
+}
+prune_previous_backups() {
+    local prev_dir="$WORK/previous/sub-$sub"
+    [[ -d "$prev_dir" ]] || return 0
+    local dirs=() d
+    while IFS= read -r d; do
+        [[ -n "$d" && -d "$d" ]] && dirs+=("$d")
+    done < <(find "$prev_dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort)
+    local count=${#dirs[@]}
+    if ((count > 2)); then
+        local i
+        for ((i = 0; i < count - 2; i++)); do
+            if [[ "${dirs[i]}" != "$backup" ]]; then
+                rm -rf "${dirs[i]}" || echo "WARNING: failed to prune old backup ${dirs[i]}" >&2
+            fi
+        done
+    fi
+}
 # Lesion outputs: back up only generated files. A human-edited desc-reviewed_mask.nii.gz is never moved.
 lesion_dir="lesion/sub-$sub"
 lesion_backed=0
@@ -129,8 +183,8 @@ finish() {
             fi
         done
         if ((${#started[@]})); then
-            python3 "$here/group_tables.py" || echo "WARNING: group_tables.py failed during rollback" >&2
-            python3 -c 'import sys;sys.path.insert(0,sys.argv[1]);import make_report;make_report.viewer_page()' "$here" \
+            run_cohort python3 "$here/group_tables.py" || echo "WARNING: group_tables.py failed during rollback" >&2
+            run_cohort python3 -c 'import sys;sys.path.insert(0,sys.argv[1]);import make_report;make_report.viewer_page()' "$here" \
                 || echo "WARNING: make_report.viewer_page() failed during rollback" >&2
         fi
     fi
@@ -163,12 +217,15 @@ if ((${#lesion[@]})); then
     if [[ ${lesion[0]} == --lesion ]]; then
         "$here/run_lesion_seg.sh" "$sub"
     else
-        python3 "$here/lesion_seg.py" active "$sub" >/dev/null || { echo "no lesion mask for sub-$sub" >&2; exit 1; }
+        if ! check_active_lesion; then
+            echo "no lesion mask for sub-$sub" >&2
+            exit 1
+        fi
         image_python "$here/lesion_seg.py" metrics "$sub"
     fi
     python3 "$here/preprocess.py" plan "$sub" > "$LOGS/sub-${sub}_plan.json"
-elif python3 "$here/lesion_seg.py" active "$sub" >/dev/null; then
-    echo "Using the existing lesion mask: $(python3 "$here/lesion_seg.py" active "$sub")"
+elif check_active_lesion; then
+    echo "Using the existing lesion mask: $active_lesion_info"
     backup_lesion
     image_python "$here/lesion_seg.py" metrics "$sub"
 fi
@@ -176,9 +233,18 @@ fi
 step "2/7 preprocessing and run inventory"
 if ((!${#reuse[@]})); then "$here/run_fmriprep.sh" ${fast[@]+"${fast[@]}"} "$sub"; fi
 python3 "$here/preprocess.py" verify "$sub" ${fast[@]+"${fast[@]}"}
-if ((!${#fast[@]})) && python3 "$here/lesion_seg.py" active "$sub" >/dev/null; then
+if ((!${#fast[@]})) && check_active_lesion; then
     backup_lesion
     image_python "$here/lesion_seg.py" project "$sub"
+fi
+if ((${#fast[@]})); then
+    archived_fast=()
+    for d in "rest/sub-$sub" "surface/sub-$sub"; do
+        [[ -e "$DERIV/$d" ]] && archived_fast+=("$d")
+    done
+    if ((${#archived_fast[@]})); then
+        echo "WARNING: --fast skips surface and resting-state analysis; existing outputs (${archived_fast[*]}) will be archived to $backup and not regenerated." >&2
+    fi
 fi
 for item in "${managed[@]}"; do
     if [[ -e "$DERIV/$item" ]]; then
@@ -229,8 +295,9 @@ step "6/7 surface panels and viewer"
 if ((!${#fast[@]})); then "$here/run_surface_report.sh" "$sub"; fi
 
 step "7/7 report and output verification"
-python3 "$here/make_report.py" "$sub"
+run_cohort python3 "$here/make_report.py" "$sub"
 image_python "$here/check_outputs.py" verify "$sub" ${fast[@]+"${fast[@]}"} ${qc_flags[@]+"${qc_flags[@]}"}
-python3 "$here/group_tables.py"
+run_cohort python3 "$here/group_tables.py"
 echo "$status" >"$LOGS/sub-${sub}_status"
+prune_previous_backups
 step "$status: $DERIV/reports/sub-$sub.html"

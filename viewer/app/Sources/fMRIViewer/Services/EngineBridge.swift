@@ -1,6 +1,7 @@
 // Typed IPC bridge to the Python engine over a persistent JSON-lines worker with CLI fallback.
 
 import Foundation
+import os
 
 // Encode the daemon and CLI forms from the same arguments. In particular an
 // anatomical session, vertex or threshold must survive a transport fallback.
@@ -82,22 +83,36 @@ actor EngineWorker {
         let continuation: CheckedContinuation<Void, any Error>
     }
 
+    private struct ActiveState: Sendable {
+        var process: EngineProcess?
+        var oneShots: [ObjectIdentifier: EngineProcess] = [:]
+        var stopGeneration = 0
+        var stopped = false
+    }
+
+    private static let slowCommands: Set<String> = ["load", "landmarks", "slices"]
+
     private var nextID = 0
     private var nextTicket = 0
     private var occupied = false
     private var queue: [Waiter] = []
-    private var process: EngineProcess?
     private var cliOnly = false
     private let installation: EngineInstallation?
+    private let active = OSAllocatedUnfairLock(initialState: ActiveState())
 
     init(installation: EngineInstallation? = nil) { self.installation = installation }
 
     // Priority FIFO lock: picks and inspections jump ahead of queued slice and landmark jobs.
     private func acquire(id: Int, cmd: String) async throws {
+        guard !active.withLock({ $0.stopped }) else { throw CancellationError() }
         guard occupied else { occupied = true; return }
         let priority = ["pick", "inspect"].contains(cmd) ? 2 : (["slices", "landmarks", "check_landmarks"].contains(cmd) ? 0 : 1)
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if active.withLock({ $0.stopped }) {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 let index = queue.firstIndex { $0.priority < priority } ?? queue.endIndex
                 queue.insert(Waiter(id: id, priority: priority, continuation: continuation), at: index)
             }
@@ -117,9 +132,51 @@ actor EngineWorker {
         else { queue.removeFirst().continuation.resume() }
     }
 
+    private func checkNotStopped(_ generation: Int) throws {
+        let stopped = active.withLock { $0.stopped || $0.stopGeneration != generation }
+        if stopped { throw CancellationError() }
+    }
+
+    private func clearProcess(_ target: EngineProcess) {
+        active.withLock { state in
+            if state.process === target { state.process = nil }
+        }
+    }
+
+    // Synchronously stops and reaps the active daemon and any one-shot helpers.
+    // Safe to call from AppState.closeStudy() / applicationWillTerminate before removing study.cache.
+    nonisolated func terminateSync(grace: TimeInterval = 0.35) {
+        let processes = active.withLock { state -> [EngineProcess] in
+            state.stopped = true
+            state.stopGeneration += 1
+            var list = Array(state.oneShots.values)
+            state.oneShots.removeAll()
+            if let proc = state.process {
+                list.append(proc)
+                state.process = nil
+            }
+            return list
+        }
+        for proc in processes {
+            proc.terminate(synchronous: true, grace: grace)
+        }
+    }
+
     func stop() {
-        process?.terminate()
-        process = nil
+        let processes = active.withLock { state -> [EngineProcess] in
+            state.stopped = true
+            state.stopGeneration += 1
+            var list = Array(state.oneShots.values)
+            state.oneShots.removeAll()
+            if let proc = state.process {
+                list.append(proc)
+                state.process = nil
+            }
+            return list
+        }
+        for proc in processes {
+            proc.terminate()
+        }
         let waiting = queue
         queue.removeAll()
         for item in waiting { item.continuation.resume(throwing: CancellationError()) }
@@ -127,7 +184,9 @@ actor EngineWorker {
 
     // Sends one request line and verifies the reply header ID matches before checking ok/error.
     private func exchange(_ command: EngineRequest, with child: EngineProcess) async throws -> Data {
-        let data = try await child.transact(command.line(), timeout: command.cmd == "ping" ? 12 : 180)
+        let timeout: TimeInterval = command.cmd == "ping" ? 12 : 180
+        let cancelDrain: TimeInterval? = Self.slowCommands.contains(command.cmd) ? 0.5 : nil
+        let data = try await child.transact(command.line(), timeout: timeout, cancelDrainWindow: cancelDrain)
         guard let header = try? JSONDecoder().decode(ReplyHeader.self, from: data), header.id == command.id else {
             throw TransportError(detail: "Unexpected engine response ID.")
         }
@@ -142,19 +201,42 @@ actor EngineWorker {
     // Runs a command on the warm daemon (spawning and pinging if needed), falling back to one-shot CLI on transport error.
     func run<T: Decodable & Sendable>(_ type: T.Type, _ cmd: String, _ args: EngineArguments = [:]) async throws -> T {
         try Task.checkCancellation()
+        let startGeneration = try active.withLock { state -> Int in
+            if state.stopped { throw CancellationError() }
+            return state.stopGeneration
+        }
         nextTicket += 1
         try await acquire(id: nextTicket, cmd: cmd)
         defer { release() }
         try Task.checkCancellation()
+        try checkNotStopped(startGeneration)
         let installation = try installation ?? EngineInstallation.cached.get()
 
         nextID += 1
         var request = EngineRequest(id: nextID, cmd: cmd, args: args)
         if !cliOnly {
+            var currentChild: EngineProcess?
             do {
-                if process?.isRunning != true {
+                let existing = active.withLock { $0.process }
+                if let existing, existing.isRunning {
+                    currentChild = existing
+                } else {
+                    if let existing {
+                        clearProcess(existing)
+                        existing.terminate()
+                    }
+                    try checkNotStopped(startGeneration)
                     let child = try EngineProcess(installation, arguments: ["serve"])
-                    process = child
+                    let installed = active.withLock { state -> Bool in
+                        guard !state.stopped, state.stopGeneration == startGeneration else { return false }
+                        state.process = child
+                        return true
+                    }
+                    guard installed else {
+                        child.terminate()
+                        throw CancellationError()
+                    }
+                    currentChild = child
                     if cmd != "ping" {
                         _ = try await exchange(EngineRequest(id: nextID, cmd: "ping", args: [:]), with: child)
                         nextID += 1
@@ -162,22 +244,56 @@ actor EngineWorker {
                     }
                 }
                 try Task.checkCancellation()
-                if let process {
-                    let data = try await exchange(request, with: process)
+                try checkNotStopped(startGeneration)
+                if let child = currentChild {
+                    let data = try await exchange(request, with: child)
                     try Task.checkCancellation()
+                    try checkNotStopped(startGeneration)
                     if cmd == "ping" { return try JSONDecoder().decode(type, from: Data("{}".utf8)) }
                     return try Self.decode(Reply<T>.self, from: data, cmd: cmd).result
                 }
+            } catch is CancellationError {
+                if let child = currentChild, child.isTerminated {
+                    clearProcess(child)
+                }
+                throw CancellationError()
             } catch let error as TransportError {
-                process?.terminate()
-                process = nil
+                if let child = currentChild {
+                    clearProcess(child)
+                    child.terminate()
+                }
+                // Never fall back to oneShot if stop() or terminateSync() interrupted the worker.
+                try checkNotStopped(startGeneration)
                 // An old CLI need only be probed once. A crashed or slow worker
                 // gets a fresh launch on the next request.
                 cliOnly = error.detail.contains("invalid choice: 'serve'") || error.detail.contains("unknown command: serve")
                 try Task.checkCancellation()
             }
         }
-        return try await Self.oneShot(type, installation: installation, request: request)
+        try checkNotStopped(startGeneration)
+        return try await runOneShot(type, installation: installation, request: request)
+    }
+
+    // Runs a single command in a fresh Python process tracked by this worker so terminateSync() can reap it.
+    nonisolated func runOneShot<T: Decodable & Sendable>(_ type: T.Type, installation: EngineInstallation,
+                                                         request: EngineRequest) async throws -> T {
+        try Task.checkCancellation()
+        if active.withLock({ $0.stopped }) { throw CancellationError() }
+        let child = try EngineProcess(installation, arguments: request.cli())
+        let key = ObjectIdentifier(child)
+        let registered = active.withLock { state -> Bool in
+            guard !state.stopped else { return false }
+            state.oneShots[key] = child
+            return true
+        }
+        guard registered else {
+            child.terminate()
+            throw CancellationError()
+        }
+        defer { active.withLock { _ = $0.oneShots.removeValue(forKey: key) } }
+        let bytes = try await child.collect()
+        let data = request.cmd == "ping" ? Data("{}".utf8) : bytes
+        return try Self.decode(type, from: data, cmd: request.cmd)
     }
 
     // Runs a single command in a fresh Python process when the daemon is unavailable or bypassed.
@@ -363,8 +479,8 @@ struct EngineBridge: Sendable {
         args["request"] = .text(requestURL.path)
         args["out"] = .text(out.path)
         args["images_only"] = .flag(imagesOnly)
-        return try await EngineWorker.oneShot(ExportResponse.self, installation: installation ?? EngineInstallation.cached.get(),
-                                              request: EngineRequest(id: 0, cmd: "export", args: args))
+        return try await worker.runOneShot(ExportResponse.self, installation: installation ?? EngineInstallation.cached.get(),
+                                           request: EngineRequest(id: 0, cmd: "export", args: args))
     }
 
     func demo(out: URL) async throws -> DemoResponse {

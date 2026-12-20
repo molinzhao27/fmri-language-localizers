@@ -101,12 +101,29 @@ private func blockingIO<T: Sendable>(_ work: @escaping @Sendable () throws -> T)
 
 // Wraps one Python subprocess with a background stderr ring buffer and blocking pipe I/O.
 final class EngineProcess: Sendable {
+    private struct Lifecycle: Sendable {
+        var launched = false
+        var pid: pid_t = 0
+        var terminated = false
+        var reapingStarted = false
+        var inputClosed = false
+        var outputClosed = false
+        var activeWrites = 0
+        var activeReads = 0
+    }
+
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
     private let stderrTail = OSAllocatedUnfairLock(initialState: Data())
+    private let readBuffer = OSAllocatedUnfairLock(initialState: Data())
+    private let lifecycle = OSAllocatedUnfairLock(initialState: Lifecycle())
+    private let exited = DispatchGroup()
     private let errorsFinished = DispatchGroup()
+
     var isRunning: Bool { process.isRunning }
+    var isTerminated: Bool { lifecycle.withLock { $0.terminated } }
+    var processIdentifier: pid_t { lifecycle.withLock { $0.pid } }
 
     init(_ installation: EngineInstallation, arguments: [String]) throws {
         let errors = Pipe()
@@ -119,11 +136,29 @@ final class EngineProcess: Sendable {
         // A worker may exit between isRunning and write. Report EPIPE instead of
         // delivering SIGPIPE to the macOS app.
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        try process.run()
+        // Use a terminationHandler-backed DispatchGroup instead of NSConcreteTask.waitUntilExit()
+        // to avoid CFRunLoop wakeup deadlocks on background/cooperative threads and enable timed waits.
+        exited.enter()
+        let exitedGroup = exited
+        process.terminationHandler = { _ in exitedGroup.leave() }
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            exitedGroup.leave()
+            throw error
+        }
+        lifecycle.withLock { state in
+            state.launched = true
+            state.pid = process.processIdentifier
+        }
         // Drain stderr continuously into an 8 KB ring buffer so the child never blocks on a full pipe.
         errorsFinished.enter()
         DispatchQueue.global(qos: .utility).async { [stderrTail, errorsFinished] in
-            defer { errorsFinished.leave() }
+            defer {
+                try? errors.fileHandleForReading.close()
+                errorsFinished.leave()
+            }
             while let bytes = try? errors.fileHandleForReading.read(upToCount: 8192), !bytes.isEmpty {
                 stderrTail.withLock { tail in
                     tail.append(bytes)
@@ -133,10 +168,136 @@ final class EngineProcess: Sendable {
         }
     }
 
-    deinit { terminate() }
+    deinit { terminate(synchronous: false) }
 
-    func terminate() {
+    // Signals SIGTERM, escalates to SIGKILL after `grace`, reaps the child, and closes pipes cleanly.
+    // Never captures `self` on the background utility queue so calling from `deinit` is safe.
+    func terminate(synchronous: Bool = false, grace: TimeInterval = 0.4) {
+        let action = lifecycle.withLock { state -> (launched: Bool, pid: pid_t, closeIn: Bool, startAsyncReap: Bool) in
+            state.terminated = true
+            var closeIn = false
+            if state.activeWrites == 0 && !state.inputClosed {
+                state.inputClosed = true
+                closeIn = true
+            }
+            var startAsyncReap = false
+            if state.launched && !synchronous && !state.reapingStarted {
+                state.reapingStarted = true
+                startAsyncReap = true
+            }
+            return (state.launched, state.pid, closeIn, startAsyncReap)
+        }
+        if action.closeIn { try? input.fileHandleForWriting.close() }
+        guard action.launched else {
+            Self.closePipesIfIdle(lifecycle: lifecycle, input: input, output: output)
+            return
+        }
+        if !process.isRunning {
+            if synchronous { _ = exited.wait(timeout: .now() + 0.5) }
+            Self.closePipesIfIdle(lifecycle: lifecycle, input: input, output: output)
+            return
+        }
+        Self.signalTree(pid: action.pid, signal: SIGTERM)
         if process.isRunning { process.terminate() }
+        let proc = process
+        let pid = action.pid
+        let lc = lifecycle
+        let grp = exited
+        let inp = input
+        let out = output
+        if synchronous {
+            Self.escalateAndReap(process: proc, pid: pid, grace: grace, exited: grp, lifecycle: lc, input: inp, output: out)
+        } else if action.startAsyncReap {
+            DispatchQueue.global(qos: .utility).async {
+                Self.escalateAndReap(process: proc, pid: pid, grace: grace, exited: grp, lifecycle: lc, input: inp, output: out)
+            }
+        }
+    }
+
+    private static func signalTree(pid: pid_t, signal: Int32, depth: Int = 0) {
+        guard pid > 0, depth < 4 else { return }
+        let pgid = getpgid(pid)
+        if depth == 0 && pgid == pid && pgid != getpgrp() {
+            _ = Darwin.kill(-pid, signal)
+            return
+        }
+        var children = [pid_t](repeating: 0, count: 64)
+        let count = proc_listchildpids(pid, &children, Int32(children.count * MemoryLayout<pid_t>.stride))
+        if count > 0 {
+            for child in children.prefix(min(Int(count), children.count)) where child > 0 {
+                signalTree(pid: child, signal: signal, depth: depth + 1)
+            }
+        }
+        _ = Darwin.kill(pid, signal)
+    }
+
+    private static func escalateAndReap(process: Process, pid: pid_t, grace: TimeInterval, exited: DispatchGroup,
+                                        lifecycle: OSAllocatedUnfairLock<Lifecycle>, input: Pipe, output: Pipe) {
+        if exited.wait(timeout: .now() + max(0, grace)) == .timedOut, process.isRunning {
+            signalTree(pid: pid, signal: SIGKILL)
+            _ = exited.wait(timeout: .now() + 2.0)
+        }
+        closePipesIfIdle(lifecycle: lifecycle, input: input, output: output)
+    }
+
+    private static func closePipesIfIdle(lifecycle: OSAllocatedUnfairLock<Lifecycle>, input: Pipe, output: Pipe) {
+        let (closeIn, closeOut) = lifecycle.withLock { state -> (Bool, Bool) in
+            var ci = false, co = false
+            if state.activeWrites == 0 && !state.inputClosed { state.inputClosed = true; ci = true }
+            if state.activeReads == 0 && !state.outputClosed { state.outputClosed = true; co = true }
+            return (ci, co)
+        }
+        if closeIn { try? input.fileHandleForWriting.close() }
+        if closeOut { try? output.fileHandleForReading.close() }
+    }
+
+    private func beginWrite() -> Bool {
+        lifecycle.withLock { state in
+            guard state.launched, !state.terminated, !state.inputClosed else { return false }
+            state.activeWrites += 1
+            return true
+        }
+    }
+
+    private func endWrite() {
+        let shouldClose = lifecycle.withLock { state -> Bool in
+            state.activeWrites -= 1
+            if state.terminated && state.activeWrites == 0 && !state.inputClosed {
+                state.inputClosed = true
+                return true
+            }
+            return false
+        }
+        if shouldClose { try? input.fileHandleForWriting.close() }
+    }
+
+    private func closeInputIfIdle() {
+        let shouldClose = lifecycle.withLock { state -> Bool in
+            guard state.activeWrites == 0, !state.inputClosed else { return false }
+            state.inputClosed = true
+            return true
+        }
+        if shouldClose { try? input.fileHandleForWriting.close() }
+    }
+
+    private func beginRead() -> Bool {
+        lifecycle.withLock { state in
+            guard state.launched, !state.terminated, !state.outputClosed else { return false }
+            state.activeReads += 1
+            return true
+        }
+    }
+
+    private func endRead() {
+        let shouldClose = lifecycle.withLock { state -> Bool in
+            state.activeReads -= 1
+            if state.terminated && state.activeReads == 0 && !state.outputClosed {
+                state.outputClosed = true
+                return true
+            }
+            return false
+        }
+        if shouldClose { try? output.fileHandleForReading.close() }
     }
 
     // Runs a one-shot CLI command to completion and returns stdout bytes.
@@ -144,9 +305,11 @@ final class EngineProcess: Sendable {
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
             let bytes = try await blockingIO { [self] in
-                try input.fileHandleForWriting.close()
+                guard beginRead() else { throw CancellationError() }
+                defer { endRead() }
+                closeInputIfIdle()
                 let bytes = try output.fileHandleForReading.readToEnd() ?? Data()
-                process.waitUntilExit()
+                exited.wait()
                 errorsFinished.wait()
                 guard process.terminationStatus == 0 else {
                     throw PlanningError(engineMessage(stderr: stderrTail.withLock { $0 }, stdout: bytes,
@@ -161,49 +324,100 @@ final class EngineProcess: Sendable {
         }
     }
 
-    // Exactly one command is outstanding on this pipe. Even when its caller is
-    // superseded, drain its reply before writing the next command.
-    func transact(_ line: Data, timeout: TimeInterval) async throws -> Data {
-        try await blockingIO { [self] in
-            do {
-                try input.fileHandleForWriting.write(contentsOf: line)
-                let deadline = ProcessInfo.processInfo.systemUptime + timeout
-                let fd = output.fileHandleForReading.fileDescriptor
-                var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                var buffer = Data()
-                var chunk = [UInt8](repeating: 0, count: 16384)
-                // Poll stdout with a deadline, skipping empty lines and the daemon's initial {"ready":true} banner.
-                while buffer.count < 32 * 1024 * 1024 {
-                    let remaining = deadline - ProcessInfo.processInfo.systemUptime
-                    guard remaining > 0 else { throw TransportError(detail: "Engine timed out.") }
-                    let ready = poll(&descriptor, 1, Int32(remaining * 1000) + 1)
-                    if ready < 0 && errno == EINTR { continue }
-                    guard ready > 0 else { throw TransportError(detail: "Engine timed out.") }
-                    let count = Darwin.read(fd, &chunk, chunk.count)
-                    if count < 0 && errno == EINTR { continue }
-                    guard count > 0 else {
-                        _ = errorsFinished.wait(timeout: .now() + 0.25)
-                        throw TransportError(detail: engineMessage(stderr: stderrTail.withLock { $0 },
-                                                                  fallback: "The engine stopped."))
-                    }
-                    buffer.append(contentsOf: chunk.prefix(count))
-                    while let end = buffer.firstIndex(of: 10) {
-                        let reply = Data(buffer[..<end])
-                        buffer.removeSubrange(...end)
-                        if reply.isEmpty { continue }
-                        if reply.count < 512, let hello = try? JSONDecoder().decode(Ready.self, from: reply), hello.ready {
-                            continue
-                        }
-                        return reply
-                    }
-                }
-                throw TransportError(detail: "Engine response exceeds the size limit.")
-            } catch let error as TransportError {
-                throw error
-            } catch {
-                throw TransportError(detail: error.localizedDescription)
-            }
+    // Exactly one command is outstanding on this pipe. Leftover bytes after a newline
+    // remain in `readBuffer` for the next transaction. When `cancelDrainWindow` is set,
+    // a canceled long command that fails to reply within that window recycles the process.
+    func transact(_ line: Data, timeout: TimeInterval, cancelDrainWindow: TimeInterval? = nil) async throws -> Data {
+        let cancelDeadline = OSAllocatedUnfairLock<TimeInterval?>(initialState: nil)
+        let markCanceled: @Sendable () -> Void = {
+            guard let drain = cancelDrainWindow else { return }
+            let target = ProcessInfo.processInfo.systemUptime + drain
+            cancelDeadline.withLock { if $0 == nil { $0 = target } }
         }
+        return try await withTaskCancellationHandler {
+            if Task.isCancelled { markCanceled() }
+            return try await blockingIO { [self] in
+                guard beginWrite() else { throw TransportError(detail: "The engine stopped.") }
+                do {
+                    try input.fileHandleForWriting.write(contentsOf: line)
+                    endWrite()
+                } catch {
+                    endWrite()
+                    throw TransportError(detail: error.localizedDescription)
+                }
+                guard beginRead() else { throw TransportError(detail: "The engine stopped.") }
+                defer { endRead() }
+                var buffer = readBuffer.withLock { current -> Data in
+                    defer { current.removeAll(keepingCapacity: false) }
+                    return current
+                }
+                defer {
+                    let remaining = buffer
+                    readBuffer.withLock { $0 = remaining }
+                }
+                do {
+                    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+                    let fd = output.fileHandleForReading.fileDescriptor
+                    var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    var chunk = [UInt8](repeating: 0, count: 16384)
+                    // Check persisted buffer first, then poll stdout with a deadline.
+                    while true {
+                        if let reply = Self.takeReplyLine(&buffer) {
+                            return reply
+                        }
+                        guard buffer.count < 32 * 1024 * 1024 else {
+                            throw TransportError(detail: "Engine response exceeds the size limit.")
+                        }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let canceledAt = cancelDeadline.withLock { $0 }
+                        let effectiveDeadline = canceledAt.map { min(deadline, $0) } ?? deadline
+                        let remaining = effectiveDeadline - now
+                        if remaining <= 0 {
+                            if canceledAt != nil {
+                                self.terminate()
+                                throw CancellationError()
+                            }
+                            throw TransportError(detail: "Engine timed out.")
+                        }
+                        let slice = cancelDrainWindow != nil ? min(remaining, 0.05) : remaining
+                        let waitMS = Int32(min(max(ceil(slice * 1000), 1), Double(Int32.max - 1)))
+                        let ready = poll(&descriptor, 1, waitMS)
+                        if ready < 0 && errno == EINTR { continue }
+                        if ready == 0 { continue }
+                        guard ready > 0 else { throw TransportError(detail: "Engine pipe poll failed.") }
+                        let count = Darwin.read(fd, &chunk, chunk.count)
+                        if count < 0 && errno == EINTR { continue }
+                        guard count > 0 else {
+                            _ = errorsFinished.wait(timeout: .now() + 0.25)
+                            throw TransportError(detail: engineMessage(stderr: stderrTail.withLock { $0 },
+                                                                      fallback: "The engine stopped."))
+                        }
+                        buffer.append(contentsOf: chunk.prefix(count))
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let error as TransportError {
+                    throw error
+                } catch {
+                    throw TransportError(detail: error.localizedDescription)
+                }
+            }
+        } onCancel: {
+            markCanceled()
+        }
+    }
+
+    private static func takeReplyLine(_ buffer: inout Data) -> Data? {
+        while let end = buffer.firstIndex(of: 10) {
+            let reply = Data(buffer[buffer.startIndex..<end])
+            buffer.removeSubrange(buffer.startIndex...end)
+            if reply.isEmpty { continue }
+            if reply.count < 512, let hello = try? JSONDecoder().decode(Ready.self, from: reply), hello.ready {
+                continue
+            }
+            return reply
+        }
+        return nil
     }
 
     private struct Ready: Decodable { let ready: Bool }

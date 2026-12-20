@@ -2,6 +2,7 @@
 
 import AppKit
 import SwiftUI
+import os
 
 // Keeps the app active when launched directly and confirms before quitting with unsaved targets.
 @MainActor
@@ -46,17 +47,17 @@ struct fMRIViewerApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("Import fMRI Folder…") { state.openImportPanel() }
                     .keyboardShortcut("o", modifiers: .command)
-                    .disabled(state.isBusy)
+                    .disabled(state.isBusy || state.showExportOptionsSheet)
                 if state.tmsMode {
                     Button("Export Project…") { state.exportProject() }
                         .keyboardShortcut("e", modifiers: .command)
-                        .disabled(!state.canExport)
+                        .disabled(!state.canExport || state.showExportOptionsSheet)
                 }
             }
             CommandGroup(after: .toolbar) {
                 Button("Reset View") { state.triggerCamera(.overview) }
                     .keyboardShortcut("0", modifiers: .command)
-                    .disabled(state.loaded == nil || state.isBusy)
+                    .disabled(state.loaded == nil || state.isBusy || state.showExportOptionsSheet)
             }
         }
     }
@@ -74,29 +75,67 @@ private struct WindowGuard: NSViewRepresentable {
     }
 
     func updateNSView(_ view: Attachment, context: Context) {
+        view.guardDelegate.state = state
         view.window?.isDocumentEdited = state.hasUnsavedTargets
+    }
+
+    // Owns one NSEvent local monitor handle and guarantees balanced removal on replace or deinit.
+    private final class EventMonitorToken: Sendable {
+        private struct Box: @unchecked Sendable { let raw: Any }
+        private let state = OSAllocatedUnfairLock<Box?>(initialState: nil)
+
+        func install(_ monitor: Any) {
+            remove()
+            let boxed = Box(raw: monitor)
+            state.withLock { $0 = boxed }
+        }
+
+        func remove() {
+            guard let previous = state.withLock({ box -> Box? in
+                defer { box = nil }
+                return box
+            }) else { return }
+            if Thread.isMainThread {
+                NSEvent.removeMonitor(previous.raw)
+            } else {
+                DispatchQueue.main.async { NSEvent.removeMonitor(previous.raw) }
+            }
+        }
+
+        deinit { remove() }
     }
 
     final class Attachment: NSView {
         let guardDelegate = CloseDelegate()
-        private var monitor: Any?
+        private let monitor = EventMonitorToken()
+
+        deinit { monitor.remove() }
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
-            if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
-            if let window, window.delegate === guardDelegate { window.delegate = guardDelegate.original }
+            monitor.remove()
+            if let window, window.delegate === guardDelegate {
+                window.delegate = guardDelegate.original
+                guardDelegate.original = nil
+            }
             super.viewWillMove(toWindow: newWindow)
         }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard let window, window.delegate !== guardDelegate else { return }
-            guardDelegate.original = window.delegate
-            window.delegate = guardDelegate
+            guard let window else {
+                monitor.remove()
+                return
+            }
+            if window.delegate !== guardDelegate {
+                guardDelegate.original = window.delegate
+                window.delegate = guardDelegate
+            }
             // Delete/Forward-delete removes the selected target; keys 1-4 arm the four fiducial landmarks.
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if let token = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
                 guard let self, let state = guardDelegate.state, let window = self.window,
                       event.window === window, window.attachedSheet == nil, window.isKeyWindow,
                       !(window.firstResponder is NSTextView), state.tmsMode, !state.isBusy,
+                      !state.showExportOptionsSheet,
                       event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return event }
                 if event.keyCode == 51 || event.keyCode == 117 {
                     guard let id = state.selectedTargetID, state.placingLandmark == nil, state.preview == nil else { return event }
@@ -109,6 +148,8 @@ private struct WindowGuard: NSViewRepresentable {
                     return nil
                 }
                 return event
+            }) {
+                monitor.install(token)
             }
         }
     }

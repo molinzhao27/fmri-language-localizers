@@ -17,6 +17,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import uuid
 
 import lesion_seg
 
@@ -43,8 +44,58 @@ def many(x):
     return x if isinstance(x, list) else [x] if x else []
 
 
-def metadata(image):
-    return json.loads(image.with_suffix("").with_suffix(".json").read_text())
+def _bids_entities(stem):
+    """Return (entities_dict, suffix) for a BIDS filename stem, or (None, stem) if malformed."""
+    parts = stem.split("_")
+    suffix = parts[-1]
+    entities = {}
+    for part in parts[:-1]:
+        if "-" not in part:
+            return None, suffix
+        k, v = part.split("-", 1)
+        entities[k] = v
+    return entities, suffix
+
+
+def metadata(image, bids_root=None):
+    """Resolve BIDS JSON metadata for `image` via inheritance from `bids_root` (default RAW)."""
+    image = Path(image)
+    root = Path(RAW if bids_root is None else bids_root)
+    stem = image.name
+    for ext in (".nii.gz", ".nii"):
+        if stem.endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    target_entities, target_suffix = _bids_entities(stem)
+    if target_entities is None:
+        target_entities = {}
+    try:
+        rel_parent = image.parent.resolve().relative_to(root.resolve())
+        dirs = [root]
+        cur = root
+        for part in rel_parent.parts:
+            cur = cur / part
+            dirs.append(cur)
+    except ValueError:
+        dirs = [image.parent]
+    merged = {}
+    found = False
+    for directory in dirs:
+        if not directory.is_dir():
+            continue
+        matches = []
+        for cand in sorted(directory.glob(f"*{target_suffix}.json")):
+            c_entities, c_suffix = _bids_entities(cand.stem)
+            if c_entities is None or c_suffix != target_suffix:
+                continue
+            if all(target_entities.get(k) == v for k, v in c_entities.items()):
+                matches.append((len(c_entities), cand.name, cand))
+        for _, _, cand in sorted(matches):
+            merged.update(json.loads(cand.read_text()))
+            found = True
+    if not found:
+        raise FileNotFoundError(image.with_name(stem + ".json"))
+    return merged
 
 
 # Group a subject's BOLD runs into separate fMRIPrep passes by protocol, session, and fieldmaps
@@ -153,15 +204,21 @@ def lesion_roi(batch):
 
 
 def _stage_file_atomic(src, dest):
-    """Install src at dest without ever truncating a hard-linked file in rawdata."""
+    """Install src at dest atomically without ever truncating a hard-linked source file."""
+    src, dest = Path(src), Path(dest)
     dest.parent.mkdir(exist_ok=True, parents=True)
-    tmp = dest.with_name(dest.name + f".tmp-{os.getpid()}")
-    tmp.unlink(missing_ok=True)
+    if dest.exists() and not dest.is_symlink() and src.samefile(dest):
+        return
+    tmp = dest.with_name(f".{dest.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
     try:
-        os.link(src, tmp)
-    except OSError:
-        shutil.copyfile(src, tmp)
-    tmp.replace(dest)
+        try:
+            os.link(src, tmp)
+        except OSError:
+            shutil.copyfile(src, tmp)
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 # Build a temporary BIDS view for one pass using hard links into rawdata
@@ -176,6 +233,12 @@ def build_view(batch, folder):
     (folder / ".generated").touch()
     roi = lesion_roi(batch)
     files = [p for p in RAW.iterdir() if p.name.endswith(".json")]
+    sub_dir = RAW / Path(batch["anatomy"]).parts[0]
+    files.extend(p for p in sorted(sub_dir.glob("*.json")) if p.is_file() and not p.name.endswith("_roi.json"))
+    if batch["session"]:
+        ses_dir = sub_dir / f"ses-{batch['session']}"
+        if ses_dir.is_dir():
+            files.extend(p for p in sorted(ses_dir.glob("*.json")) if p.is_file() and not p.name.endswith("_roi.json"))
     anat_dir = RAW / batch["anatomy"]
     for p in sorted(anat_dir.glob("*")):
         if roi is not None:
@@ -205,7 +268,13 @@ def build_view(batch, folder):
         # Strip impossible slice times in the temporary BIDS view without touching rawdata
         if src.parent.name == "fmap" and src.suffix == ".json":
             info = json.loads(src.read_text())
-            if max(info.get("SliceTiming") or [0]) >= info.get("RepetitionTime", float("inf")):
+            epi = src.with_name(src.stem + ".nii.gz")
+            resolved_tr = (
+                metadata(epi).get("RepetitionTime", float("inf"))
+                if epi.is_file()
+                else info.get("RepetitionTime", float("inf"))
+            )
+            if max(info.get("SliceTiming") or [0]) >= resolved_tr:
                 info.pop("SliceTiming")
             dest.write_text(json.dumps(info, indent=2))
         elif not dest.exists():
@@ -223,16 +292,6 @@ def build_view(batch, folder):
                                       "input_t1w_sha256": lesion_seg.sha256(ref_t1w),
                                       "roi": str(dest.relative_to(bids))}, indent=2))
     return bids
-
-
-# Atomically hard-link a file into place via a temporary name
-def link(src, dest):
-    dest.parent.mkdir(exist_ok=True, parents=True)
-    if dest.exists() and src.samefile(dest):
-        return
-    tmp = dest.with_name(dest.name + f".tmp-{os.getpid()}")
-    os.link(src, tmp)
-    tmp.replace(dest)
 
 
 def lesion_registration_path(sub):
@@ -308,13 +367,13 @@ def anatomy_view(primary, subject, folder):
         shutil.rmtree(base)
     base.mkdir(parents=True)
     (base / ".generated").touch()
-    link(primary / "dataset_description.json", base / "dataset_description.json")
+    _stage_file_atomic(primary / "dataset_description.json", base / "dataset_description.json")
     files = list((primary / f"sub-{subject}").glob("**/anat/*"))
     if not any(p.name.endswith("_desc-preproc_T1w.nii.gz") for p in files):
         raise FileNotFoundError(f"No anatomical reference for {subject}")
     for path in files:
         if path.is_file():
-            link(path, base / path.relative_to(primary))
+            _stage_file_atomic(path, base / path.relative_to(primary))
     return base
 
 
@@ -323,18 +382,22 @@ def run(args, recipe):
     sub = args.subject
     root = ROOT / "work" / "passes" / f"sub-{sub}"
     primary = DERIV / "fmriprep"
+    fs_subjects_dir = primary / "sourcedata" / "freesurfer"
+    if not args.fast:
+        fs_subjects_dir.mkdir(parents=True, exist_ok=True)
     ran_anatomy = False
     for i, batch in enumerate(recipe["passes"]):
         rest = batch["rest"]
         if args.fast and rest:
             continue
+        first_pass = not ran_anatomy
         folder = root / batch["key"]
         bids = build_view(batch, folder)
         out = (
             DERIV / "fmriprep_hcprest"
             if rest
             else primary
-            if not ran_anatomy
+            if first_pass
             else DERIV / "fmriprep_passes" / batch["key"]
         )
         spaces = (
@@ -352,8 +415,6 @@ def run(args, recipe):
             args.license,
             "--output-spaces",
             *spaces,
-            "--use-syn-sdc",
-            "warn",
             "--nprocs",
             str(min(args.threads, 3) if rest else args.threads),
             "--omp-nthreads",
@@ -368,14 +429,15 @@ def run(args, recipe):
         ]
         if args.fast:
             cmd += ["--fs-no-reconall"]
+        else:
+            # Always keep FreeSurfer outputs under primary even when pass 0 is rest-only.
+            cmd += ["--fs-subjects-dir", str(fs_subjects_dir)]
         if batch["correction"] == "SyN":
-            cmd += ["--ignore", "fieldmaps"]
+            cmd += ["--use-syn-sdc", "warn", "--ignore", "fieldmaps"]
         # Later passes reuse T1w preprocessing and FreeSurfer surfaces from the first executed pass
         if ran_anatomy:
             reference = anatomy_view(primary, sub, folder)
             cmd += ["--derivatives", f"fmriprep={reference}"]
-            if not args.fast:
-                cmd += ["--fs-subjects-dir", str(primary / "sourcedata/freesurfer")]
         if rest:
             cmd += ["--low-mem"]
         print(shlex.join(cmd), flush=True)
@@ -385,7 +447,7 @@ def run(args, recipe):
             subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, check=True)
         if "fMRIPrep finished successfully" not in log.read_text(errors="replace"):
             raise RuntimeError(f"Missing finish marker in {log}")
-        if not ran_anatomy:
+        if first_pass:
             pass_lesion = folder / "lesion.json"
             prov = (json.loads(pass_lesion.read_text()) if pass_lesion.is_file()
                     else {"lesion_mask": None, "lesion_source": None, "mask_sha256": None})
@@ -394,12 +456,21 @@ def run(args, recipe):
             prov_path.parent.mkdir(parents=True, exist_ok=True)
             prov_path.write_text(json.dumps(prov, indent=2))
             ran_anatomy = True
-        # Hard-link outputs and figures from secondary passes back into derivatives/fmriprep
+        # Hard-link outputs and figures from secondary passes (and rest-only pass 0 anatomy) into derivatives/fmriprep
         if out != primary:
+            if first_pass:
+                ds_desc = out / "dataset_description.json"
+                primary_desc = primary / "dataset_description.json"
+                if ds_desc.is_file() and not primary_desc.exists():
+                    _stage_file_atomic(ds_desc, primary_desc)
             src = out / f"sub-{sub}"
             for p in src.rglob("*"):
-                if p.is_file() and (p.parent.name == "figures" or (not rest and p.parent.name == "func")):
-                    link(p, primary / p.relative_to(out))
+                if p.is_file() and (
+                    p.parent.name == "figures"
+                    or (not rest and p.parent.name == "func")
+                    or (first_pass and p.parent.name == "anat")
+                ):
+                    _stage_file_atomic(p, primary / p.relative_to(out))
             tag = (
                 "hcprest"
                 if rest and sum(p["rest"] for p in recipe["passes"]) == 1
@@ -407,26 +478,50 @@ def run(args, recipe):
             )
             if sum(p["session"] == batch["session"] and p["rest"] == rest for p in recipe["passes"]) > 1:
                 tag = batch["key"]
-            link(out / f"sub-{sub}.html", primary / f"sub-{sub}_{tag}.html")
+            _stage_file_atomic(out / f"sub-{sub}.html", primary / f"sub-{sub}_{tag}.html")
     verify(sub, recipe, args.fast)
     print("fMRIPrep finished successfully and SDC was verified", flush=True)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["plan", "run", "verify"])
     parser.add_argument("subject")
     parser.add_argument("--fast", action="store_true")
-    parser.add_argument("--license")
-    for opt in ("threads", "mem", "omp"):
-        parser.add_argument("--" + opt, type=int)
-    args, cmd = parser.parse_known_args()
+    parser.add_argument(
+        "--license",
+        default=os.environ.get("FS_LICENSE") or str(Path.home() / ".freesurfer" / "license.txt"),
+    )
+    parser.add_argument("--threads", type=int, default=int(os.environ.get("TOTAL_THREADS", "16")))
+    parser.add_argument("--mem", type=int, default=int(os.environ.get("TOTAL_MEM_MB", "28000")))
+    parser.add_argument("--omp", type=int, default=None)
+    args, cmd = parser.parse_known_args(argv)
+    args.subject = args.subject.removeprefix("sub-")
+    if args.threads < 1:
+        parser.error("--threads must be >= 1")
+    if args.mem < 1:
+        parser.error("--mem must be >= 1")
+    if args.omp is None:
+        args.omp = min(args.threads, 4)
+    elif args.omp < 1:
+        parser.error("--omp must be >= 1")
     args.command = cmd[1:] if cmd[:1] == ["--"] else cmd
+    if args.action == "run":
+        if not args.command:
+            args.command = ["fmriprep"]
+        if not args.license:
+            parser.error("--license is required for 'run'")
     recipe = plan(args.subject)
     if args.action == "run":
-        (ROOT / "logs" / f"sub-{args.subject}_passes.json").write_text(json.dumps(recipe, indent=2))
+        logs_dir = ROOT / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / f"sub-{args.subject}_passes.json").write_text(json.dumps(recipe, indent=2))
         run(args, recipe)
     elif args.action == "verify":
         verify(args.subject, recipe, args.fast)
     else:
         print(json.dumps(recipe, indent=2))
+
+
+if __name__ == "__main__":
+    main()

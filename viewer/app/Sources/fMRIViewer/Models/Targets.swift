@@ -125,6 +125,7 @@ extension AppState {
     }
 
     func selectTarget(_ id: UUID?, focusSurface: Bool = true) {
+        if let dragging = draggingGrid { setGridEditing(false, id: dragging) }
         clearPreview()
         cancelLandmark()
         if tmsMode { setMeasuring(false) }
@@ -137,7 +138,7 @@ extension AppState {
 
     // Removes a target and registers an undo action to restore its last validated state.
     func deleteTarget(_ id: UUID) {
-        guard !isBusy, let index = targets.firstIndex(where: { $0.id == id }) else { return }
+        guard !isBusy, !showExportOptionsSheet, let index = targets.firstIndex(where: { $0.id == id }) else { return }
         cancel(.grid(id))
         dismissIssue(.grid(id))
         if draggingGrid == id { draggingGrid = nil }
@@ -153,6 +154,7 @@ extension AppState {
     }
 
     private func restoreTarget(_ target: TargetPlan, at index: Int) {
+        guard tmsMode, !isBusy, !showExportOptionsSheet else { return }
         var restored = target
         restored.name = TargetPlan.uniqueName(target.name, region: target.pick.region, existing: targets.map(\.name))
         targets.insert(restored, at: min(index, targets.count))

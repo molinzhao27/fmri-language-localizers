@@ -46,7 +46,7 @@ def anat(sub, suffix):
     return next((h for h in hits if "_space-" not in h.name or "space-" in suffix), None)
 
 
-# Sample a volume z-map at 6 cortical depths between the subject's white and pial surfaces.
+# Sample a volume map at 6 cortical depths between the subject's white and pial surfaces.
 def sample(sub, zmap, hemi):
     from nilearn import surface
 
@@ -54,6 +54,37 @@ def sample(sub, zmap, hemi):
     return surface.vol_to_surf(img, str(anat(sub, f"hemi-{hemi}_pial.surf.gii")),
                                inner_mesh=str(anat(sub, f"hemi-{hemi}_white.surf.gii")),
                                kind="depth", n_samples=6)
+
+
+# Coverage-normalized depth projection matching surface_report.py (avoids boundary zero-dilution).
+def sample_masked(sub, zmap, hemi, mask=None, min_coverage=0.5):
+    img = zmap if hasattr(zmap, "affine") else nib.load(zmap)
+    data = np.asarray(img.dataobj, dtype=np.float32)
+    if mask is None:
+        inside = np.isfinite(data) & (data != 0)
+    else:
+        mask_img = mask if hasattr(mask, "affine") else nib.load(mask)
+        inside = (np.asarray(mask_img.dataobj) > 0) & np.isfinite(data)
+    masked_img = nib.Nifti1Image(np.where(inside, data, 0.0).astype(np.float32), img.affine)
+    mask_nifti = nib.Nifti1Image(inside.astype(np.float32), img.affine)
+    raw = np.asarray(sample(sub, masked_img, hemi), dtype=np.float64)
+    cov = np.asarray(sample(sub, mask_nifti, hemi), dtype=np.float64)
+    ok = cov >= min_coverage
+    cortex_path = anat(sub, f"hemi-{hemi}_desc-cortex_mask.label.gii")
+    if cortex_path is not None:
+        ok &= np.asarray(nib.load(cortex_path).darrays[0].data) > 0
+    return np.where(ok, raw / np.maximum(cov, min_coverage), 0.0)
+
+
+def task_cmap(vmax=VMAX, threshold=None):
+    """cold_hot colormap with sub-threshold |z| <= threshold grayed out."""
+    from nilearn.plotting.cm import cold_hot
+
+    thr = fl.Z_THRESHOLD if threshold is None else float(threshold)
+    cols = cold_hot(np.linspace(0, 1, 256))[:, :3].copy()
+    vals = np.linspace(-vmax, vmax, 256)
+    cols[np.abs(vals) <= thr] = 0.78
+    return matplotlib.colors.ListedColormap(cols)
 
 
 def render(sub, data, hemi):
@@ -79,18 +110,20 @@ def missing(ax):
     ax.text(0.5, 0.5, "not acquired", transform=ax.transAxes, ha="center", va="center", color="#999999", fontsize=10)
 
 
-# Draw a horizontal cold_hot colorbar with ticks at +/-Z_THRESHOLD and +/-VMAX.
+# Draw a horizontal cold_hot colorbar with sub-threshold values grayed out and ticks at +/-Z_THRESHOLD and +/-VMAX.
 def colorbar(fig, rect):
     ax = fig.add_axes(rect)
-    sm = plt.cm.ScalarMappable(cmap="cold_hot", norm=plt.Normalize(-VMAX, VMAX))
+    sm = plt.cm.ScalarMappable(cmap=task_cmap(VMAX, fl.Z_THRESHOLD), norm=plt.Normalize(-VMAX, VMAX))
     cb = fig.colorbar(sm, cax=ax, orientation="horizontal")
     cb.set_ticks([-VMAX, -fl.Z_THRESHOLD, fl.Z_THRESHOLD, VMAX])
-    cb.set_label(f"z (shown where |z| > {fl.Z_THRESHOLD}, uncorrected)", fontsize=9)
+    cb.set_label(f"z (shown where |z| > {fl.Z_THRESHOLD:g}, uncorrected)", fontsize=9)
 
 
 # Render inflated-surface lateral views for each contrast and save per-contrast and overview PNGs.
 def main():
-    warnings.filterwarnings("ignore")
+    warnings.filterwarnings("ignore", category=FutureWarning)
+    warnings.filterwarnings("ignore", category=DeprecationWarning)
+    warnings.filterwarnings("ignore", category=UserWarning, module=r"nilearn\.plotting.*")
     subjects = [s.removeprefix("sub-") for s in sys.argv[1:]] or sorted(
         p.name[4:] for p in (fl.ROOT / "rawdata").glob("sub-*") if p.is_dir())
     no_surface = [s for s in subjects if anat(s, "hemi-L_inflated.surf.gii") is None]
@@ -103,7 +136,7 @@ def main():
         for sub in subjects:
             z = fl.OUT / f"sub-{sub}" / f"sub-{sub}_task-{task}_contrast-{contrast}_stat-z.nii.gz"
             if z.exists():
-                renders[task, contrast, sub] = [render(sub, sample(sub, z, h), h) for h in "LR"]
+                renders[task, contrast, sub] = [render(sub, sample_masked(sub, z, h), h) for h in "LR"]
         print(f"{task}:{contrast} rendered", flush=True)
 
     if not renders:

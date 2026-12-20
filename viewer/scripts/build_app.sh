@@ -38,12 +38,17 @@ DEST="$DEST_DIR/$APP_NAME.app"
 STAGE="$(mktemp -d "$DEST_DIR/.$APP_NAME.XXXXXXXX")"
 APP_BUNDLE="$STAGE/$APP_NAME.app"
 cleanup() {
-    if [[ -d "$STAGE/previous" && ! -e "$DEST" ]]; then
-        mv "$STAGE/previous" "$DEST" || return 1
+    local rc=$?
+    trap - EXIT INT TERM
+    if [[ -d "$STAGE/previous" && ! -e "$DEST" && ! -L "$DEST" ]]; then
+        mv "$STAGE/previous" "$DEST" || true
     fi
-    rm -rf "$STAGE"
+    rm -rf "$STAGE" || true
+    exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "Building ${APP_NAME} (release)..."
 cd "${APP_PKG_DIR}"
@@ -65,6 +70,7 @@ chmod +x "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 
 test -f "$ENGINE_SRC_DIR/brainsight_surface.py"
 rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
+        --exclude 'Brainsight.command' \
         "${ENGINE_SRC_DIR}/" "${APP_BUNDLE}/Contents/Resources/engine/"
 
 cat > "${APP_BUNDLE}/Contents/Info.plist" << 'EOF'
@@ -100,16 +106,21 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" << 'EOF'
 </plist>
 EOF
 
-# Embed the local derivatives path and venv Python into Info.plist, then ad-hoc sign.
+# Embed the local derivatives path, venv Python, and git commit (when available) into Info.plist, then ad-hoc sign.
 plutil -insert FMRIViewerDefaultDerivatives -string "$DERIVATIVES" "$APP_BUNDLE/Contents/Info.plist"
 plutil -insert FMRIViewerPythonPath -string "$PYTHON" "$APP_BUNDLE/Contents/Info.plist"
+GIT_SHA="$(git -C "$VIEWER_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+if [[ -n "$GIT_SHA" ]]; then
+    plutil -replace CFBundleVersion -string "1.${GIT_SHA}" "$APP_BUNDLE/Contents/Info.plist"
+    plutil -insert FMRIViewerGitCommit -string "$GIT_SHA" "$APP_BUNDLE/Contents/Info.plist"
+fi
 plutil -lint "$APP_BUNDLE/Contents/Info.plist"
 codesign --force --sign - "$APP_BUNDLE"
 codesign --verify --strict --verbose=2 "$APP_BUNDLE"
 
 # Stage on the destination volume. Keep the previous installation until the
 # signed replacement is ready and restore it if the rename fails.
-if [[ -e "$DEST" ]]; then
+if [[ -e "$DEST" || -L "$DEST" ]]; then
     identifier="$(plutil -extract CFBundleIdentifier raw "$DEST/Contents/Info.plist" 2>/dev/null || true)"
     if [[ -L "$DEST" || ! -d "$DEST" || "$identifier" != com.molinzhao.fmri-viewer ]]; then
         echo "Refusing to replace unexpected path $DEST" >&2

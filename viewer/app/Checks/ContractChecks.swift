@@ -46,6 +46,52 @@ func checkContracts(_ root: URL, mesh: BinaryMesh, descriptor: MeshDescriptor) t
     """.utf8))
     try expect(load.hasLesion == true && load.lesion?.source == "reviewed" && load.lesion?.volumeCm3 == 9.5 &&
                load.lesion?.verySmallLesion == true && load.meshes["L"]?.lesionPath == "mask.bin", "Lesion metadata")
+    // InspectResponse / Inspection decodes optional lesion fields and stays compatible when absent or null.
+    let inspectInside = try JSONDecoder().decode(InspectResponse.self, from: Data("""
+    {"hemisphere":"L","vertex":0,"ras":[-1,-1,0],"region":"L-IFG","medial_wall":false,"weak_signal":false,
+     "values":[{"version":"block","label":"Block GLS · surface","value":4.5,"no_data":false}],
+     "rest_r":null,"rest_no_data":false,"myelin":null,"in_lesion":true,"distance_to_lesion_mm":0.0}
+    """.utf8))
+    let inspectNear = try JSONDecoder().decode(InspectResponse.self, from: Data("""
+    {"hemisphere":"L","vertex":0,"ras":[-1,-1,0],"region":"L-IFG","medial_wall":false,"weak_signal":false,
+     "values":[],"rest_r":null,"rest_no_data":false,"myelin":null,"in_lesion":false,"distance_to_lesion_mm":3.75}
+    """.utf8))
+    let inspectNull = try JSONDecoder().decode(InspectResponse.self, from: Data("""
+    {"hemisphere":"L","vertex":0,"ras":[-1,-1,0],"region":null,"medial_wall":false,"weak_signal":false,
+     "values":[],"rest_r":null,"rest_no_data":false,"myelin":null,"in_lesion":null,"distance_to_lesion_mm":null}
+    """.utf8))
+    let inspectLegacy = try JSONDecoder().decode(InspectResponse.self, from: Data("""
+    {"hemisphere":"L","vertex":0,"ras":[-1,-1,0],"region":null,"medial_wall":false,"weak_signal":false,
+     "values":[],"rest_r":null,"rest_no_data":false,"myelin":null}
+    """.utf8))
+    try expect(inspectInside.inLesion == true && inspectInside.distanceToLesionMm == 0.0 &&
+               inspectNear.inLesion == false && inspectNear.distanceToLesionMm == 3.75 &&
+               inspectNull.inLesion == nil && inspectNull.distanceToLesionMm == nil &&
+               inspectLegacy.inLesion == nil && inspectLegacy.distanceToLesionMm == nil,
+               "InspectResponse optional in_lesion and distance_to_lesion_mm decoding")
+    let readoutState = AppState()
+    readoutState.meshes = MeshBundle(cortex: ["L": mesh], skin: nil, center: [0, 0, 0], skinError: nil)
+    readoutState.selection = SurfaceSelection(hemisphere: "L", vertex: 0, point: [-1, -1, 0])
+    readoutState.inspection = inspectInside
+    readoutState.inspectionSign = -1
+    try expect(readoutState.readout?.inLesion == true && readoutState.readout?.distanceToLesionMm == 0.0 &&
+               readoutState.readout?.values.first?.value == -4.5,
+               "AppState.readout sign flip must preserve lesion inspection metadata")
+    // flags and lesionMask are copied into owned Data rather than retaining mmap'd descriptors into study.cache.
+    let ownedFlags = root.appendingPathComponent("owned-flags.bin")
+    let ownedLesion = root.appendingPathComponent("owned-lesion.bin")
+    try Data([0, 2, 1]).write(to: ownedFlags)
+    try Data([1, 0, 1]).write(to: ownedLesion)
+    var ownedDesc = descriptor
+    ownedDesc.flagsPath = ownedFlags.path
+    ownedDesc.lesionPath = ownedLesion.path
+    let ownedMesh = try BinaryMesh.load(ownedDesc, center: .zero)
+    try Data([0, 0, 0]).write(to: ownedFlags)
+    try Data([0, 0, 0]).write(to: ownedLesion)
+    try FileManager.default.removeItem(at: ownedFlags)
+    try FileManager.default.removeItem(at: ownedLesion)
+    try expect(Array(ownedMesh.flags) == [0, 2, 1] && Array(ownedMesh.lesionMask ?? Data()) == [1, 0, 1],
+               "BinaryMesh flags and lesionMask must be owned copies independent of study.cache files")
     try expect(try EngineArgument.flag(false).cli(key: "show_lesion") == ["--no-show-lesion"], "Hide lesion in CLI")
     var invalidMask = descriptor
     invalidMask.lesionPath = short.path

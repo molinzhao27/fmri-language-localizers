@@ -148,11 +148,14 @@ struct Inspection: Decodable, Equatable, Sendable {
     let restR: Double?
     let restNoData: Bool
     let myelin: Double?
+    var inLesion: Bool? = nil
+    var distanceToLesionMm: Double? = nil
 
     enum CodingKeys: String, CodingKey {
         case hemisphere, vertex, ras, region, values, myelin
         case surfaceRuns = "surface_runs", runs
         case medialWall = "medial_wall", weakSignal = "weak_signal"
         case restR = "rest_r", restNoData = "rest_no_data"
+        case inLesion = "in_lesion", distanceToLesionMm = "distance_to_lesion_mm"
     }
 }

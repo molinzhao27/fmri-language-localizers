@@ -46,7 +46,8 @@ common=(--root "$study_dir" --subject DEMO --anat-session ses-01)
 | `shutdown` | none, returns `{"shutdown":true}` |
 | `discover` | `--root PATH` |
 | `load` | `S --cache DIR` |
-| `overlay` | `S --map KEY --cache DIR` |
+| `overlay` | `S --map KEY --cache DIR [--version block/blockVolume/runT/smoothed/surface/unsmoothed]` |
+| `inspect` | `S --hemisphere/--hemi L/R --vertex INDEX [--map KEY] [--sign 1/-1]` |
 | `pick` | `S --map KEY [--ras R A S] [--peak-in-region NAME] [--hemisphere L/R] [--vertex INDEX] [--threshold T] [--size N] [--spacing MM] [--angle DEG] [--angle-mode manual/gyrus] [--curved or --flat] [--trajectory or --marker-only]` |
 | `landmarks` | `S [--cache DIR]` |
 | `head` | `S --cache DIR`, same as `landmarks` with a cache |
@@ -67,13 +68,15 @@ The blocks below describe result keys. `T?` is nullable, `key?` may be omitted, 
 Capabilities = {has_v21_template:bool, can_build_native:bool}
 discover = Capabilities + {derivatives_root:str, subjects:[Subject]}
 Subject = {id:str, anat_session:str?, anat_sessions:[str], has_surfaces:bool,
-           task_count:int, map_count:int, rest_seed_count:int, has_lesion?:bool}
+           task_count:int, map_count:int, rest_seed_count:int, has_lesion?:bool,
+           lesion_error?:str}
 
 load = Capabilities + {
   subject:str, anat_session:str?, t1_sha256:SHA, t1_shape:I, affine:A,
   resampled:bool, center_ras:V, has_atlas:bool, meshes:{side:Cortex}, skin:Skin?,
   parcel_names:{decimal_ID:str}, landmark_names:[str], tasks:[Group],
-  default_map:str?, supports_gyrus_alignment?:bool, warnings:[str], has_lesion?:bool, lesion?:Lesion?
+  default_map:str?, supports_gyrus_alignment?:bool, warnings:[str],
+  has_lesion?:bool, lesion?:Lesion?, viewer:ViewerMetadata
 }
 Lesion = {source:"reviewed"|"nnunet", mask_path:str, mask_sha256:SHA, probseg_path:str?,
           volume_cm3:num, small_lesion_lt20cm3:bool, very_small_lesion_lt10cm3:bool,
@@ -81,8 +84,17 @@ Lesion = {source:"reviewed"|"nnunet", mask_path:str, mask_sha256:SHA, probseg_pa
 Group = {id:str, label:str, contrasts:[Contrast]}
 Contrast = {key:str, label:str, kind:"task"|"rest", has_volume:bool,
             model:"temporal_gls"|"legacy_ar1"|"rest_fc", unit:"z"|"r", default_threshold:num}
+ViewerMetadata = {
+  threshold:num, vmax:num, rest_threshold:num, rest_vmax:num, hatch_mm:num,
+  tasks:[ViewerTask], rest:ViewerRest?, myelin:ViewerMyelin?
+}
+ViewerTask = {id:str, title:str, levels:[[str,str]], first:[str,str], pairs:[ViewerPair]}
+ViewerPair = {a:str, b:str, contrast:str, map_key:str, versions:[str]}
+ViewerRest = {threshold:num, vmax:num, seeds:[ViewerRestSeed]}
+ViewerRestSeed = {key:str, name:str, map_key:str}
+ViewerMyelin = {available:true, range:[num,num], map_key:"myelin"}
 Mesh = {path:str, n_verts:int, n_faces:int, sha256:SHA}
-Cortex = Mesh + {native:bool, alignment_fraction:num?, lesion_path?:str}
+Cortex = Mesh + {native:bool, alignment_fraction:num?, flags_path:str, lesion_path?:str}
 Skin = Mesh + {t1_sha256:SHA, detector_version:str}
 ```
 
@@ -92,7 +104,9 @@ Skin = Mesh + {t1_sha256:SHA, detector_version:str}
 
 The T1 needs a scanner sform (code 1), millimetres, matching coded qform and sform within 0.0001 mm, `SkullStripped:false` in the sidecar and a matching brain mask. Standalone `head`, `landmarks`, `check_landmarks` and anatomy-only `slices` read the T1, sidecar, brain mask and any active lesion inputs. A later `load` reuses that anatomy and any computed skin and proposals. Cortex targeting needs the aligned native aparcaseg. Oblique, flipped or non-unit data are resampled to a 1 mm RAS+ grid covering the original voxel centres. The identity tolerance is 0.000001. Intensity sampling is linear and discrete labels use nearest neighbour. Use the returned affine to map working-grid voxel centres to scanner RAS. The engine also checks the acquired source bounds so padded corners outside an oblique scan cannot become grid nodes. The source T1 hash identifies the original file.
 
-`meshes` has `L` and/or `R` keys and may be empty. `center_ras` is a viewing centre. A mesh derived from the mask is display-only (`native:false`). Native surfaces must have consistent geometry. Where an atlas is available at least 80% of the midthickness points must be within one voxel of ipsilateral cortex. Ambiguous transforms are rejected. `skin:null` is accompanied by a warning. The default map can be null. A rest contrast has `has_volume:false` because the source is a GIFTI pair. Its native overlay is computed on demand.
+`meshes` has `L` and/or `R` keys and may be empty. `center_ras` is a viewing centre. A mesh derived from the mask is display-only (`native:false`). Native surfaces must have consistent geometry. Where an atlas is available at least 80% of the midthickness points must be within one voxel of ipsilateral cortex. Ambiguous transforms are rejected. `skin:null` is accompanied by a warning. The default map can be null. A rest contrast has `has_volume:false` because the source is a GIFTI pair. Its native overlay is computed on demand. Each `Cortex` descriptor includes `flags_path` pointing to its per-vertex uint8 flag mask (`flags_L.bin` / `flags_R.bin`).
+
+`load.viewer` (`ViewerMetadata`) supplies the interactive 3D viewer catalog and display defaults matching the offline web viewer: `threshold` (3.1), `vmax` (10.0), `rest_threshold` (0.25), `rest_vmax` (0.8), `hatch_mm` (4.0), ordered task groups (`tasks`, each with condition `levels`, default condition pair `first`, and contrast `pairs` listing every discovered display `version`), `rest` (or null without resting seeds), and `myelin` (with `available:true`, `[vmin, vmax]` 2nd–98th percentile cortical `range`, and `map_key:"myelin"`, or null when bilateral myelin maps are absent).
 
 ### Optional lesion inputs
 
@@ -116,17 +130,51 @@ All scalars are little-endian. Arrays are contiguous with no padding. Triples ar
 | all three | `8+24V` | `uint32[F,3]` zero-based triangle indices |
 | cortex only | `8+24V+12F` | `float32[V]` sulcal shading in [0,1] |
 | cortex only | `8+28V+12F` | `int32[V]` aparc IDs, 0 for unknown |
+| `flags_L.bin`, `flags_R.bin` | 0 | `uint8[V]` bitmask in mesh order, no header, linked by `Cortex.flags_path`: bit 1 (`TASK_WEAK`, task BOLD signal < 40% median), bit 2 (`MEDIAL_WALL`), bit 4 (`REST_WEAK`, rest signal < 40% median) |
 | `lesion_L.bin`, `lesion_R.bin` | 0 | optional `uint8[V]` binary 0/1 in mesh order, no header, linked by `lesion_path` |
 | `overlay_L.bin`, `overlay_R.bin` | 0 | `float32[V]` signed values in corresponding mesh vertex order, no header |
+| `nodata_L.bin`, `nodata_R.bin` | 0 | `uint8[V]` binary 0/1 in mesh order, no header, linked by `overlay.nodata_L` / `nodata_R` (`1` = missing/non-finite cortical vertex outside the medial wall) |
+| `partial_L.bin`, `partial_R.bin` | 0 | optional `uint8[V]` binary 0/1 in mesh order, no header, linked by `overlay.partial_L` / `partial_R` (present for `version:"surface"` when run counts exist; `1` = cortical vertex with fewer valid runs than total) |
 
-Check total bytes before reading. Skin uses `8+24V+12F`, cortex `8+32V+12F` and overlays `4V`. Skin cache entries include a `skin.sha256` sidecar. The descriptor binds the mesh to the T1 and detector version. The cache path is also derived from the detector version, the head inputs and the affine, so a Skin cached by an earlier detector version is rebuilt instead of reused.
+Check total bytes before reading. Skin uses `8+24V+12F`, cortex `8+32V+12F`, overlays `4V`, and `flags`/`lesion`/`nodata`/`partial` masks `V`. Skin cache entries include a `skin.sha256` sidecar. The descriptor binds the mesh to the T1 and detector version. The cache path is also derived from the detector version, the head inputs and the affine, so a Skin cached by an earlier detector version is rebuilt instead of reused.
 
 ```text
-overlay = {key:str, kind:"task"|"rest", model:str, unit:"z"|"r", default_threshold:num,
-           min:num, max:num, overlay_L:str, overlay_R:str, warnings:[str]}
+overlay = {
+  key:str, kind:"task"|"rest"|"myelin", model:str, unit:"z"|"r"|"ratio",
+  version:"block"|"blockVolume"|"runT"|"smoothed"|"surface"|"unsmoothed"|"rest"|"myelin",
+  default_threshold:num, default_vmax:num, vmin:num, min:num, max:num,
+  overlay_L:str, overlay_R:str, nodata_L:str, nodata_R:str,
+  partial_L?:str, partial_R?:str, warnings:[str]
+}
 ```
 
-Temporal GLS wins by key in both spaces. If only its volume exists, derive the surface by linear sampling at midthickness. If only its surface exists, keep the key view-only. A legacy AR(1) volume cannot silently supply that target. Rest uses the matched `rest/<seed>` GIFTIs and requires native pial and midthickness (or matching white) surfaces. Missing samples become zero in display files. The engine excludes missing values from peak searches and rejects a missing clicked correlation. No task fallback is used for any rest request.
+For `overlay`, `--version` (worker key `version`) selects a specific display version of a task map: `"block"` (`Block GLS · surface`, `model:"temporal_gls"`), `"blockVolume"` (`Block GLS · volume`, `model:"temporal_gls"`), `"runT"` (`Run t · surface`, `model:"run_t"`), `"smoothed"` (`AR(1) · volume`, `model:"legacy_ar1"`), `"surface"` (`AR(1) · surface`, `model:"legacy_ar1"`), or `"unsmoothed"` (`AR(1) · unsmoothed`, `model:"legacy_ar1"`). Passing `--version` for `"myelin"` or `"rest/<seed>"` fails. When omitted on a task map, the engine picks the highest-priority available version in order `block`, `blockVolume`, `surface`, `smoothed`, `runT`, `unsmoothed`.
+
+* `"myelin"` returns `kind:"myelin"`, `unit:"ratio"`, `model:"myelin"`, `version:"myelin"`, `default_threshold:0`, and `vmin`/`default_vmax`/`max` from the bilateral cortical myelin range.
+* `"rest/<seed>"` returns `kind:"rest"`, `unit:"r"`, `model:"rest_fc"`, `version:"rest"`, `default_threshold:0.3` (legacy planning cutoff; interactive display uses `viewer.rest.threshold`), `vmin:-0.8`, and `default_vmax:0.8`.
+* Volume task versions (`blockVolume`, `smoothed`, `unsmoothed`) sample 6 evenly spaced depths from pial to white surfaces (falling back to midthickness when white is absent), normalize by the volume coverage mask, and mark vertices with less than 50% in-mask support in `nodata_L`/`nodata_R`. `partial_L` and `partial_R` are returned only for `version:"surface"` when per-vertex run counts are present.
+
+For TMS planning (`pick` and `export`), Temporal GLS wins by key in both spaces. If only its volume exists, derive the surface by linear sampling at midthickness. If only its surface exists, keep the key view-only. A legacy AR(1) volume cannot silently supply that target. Rest uses the matched `rest/<seed>` GIFTIs and requires native pial and midthickness (or matching white) surfaces. Missing samples become zero in display files and are flagged in `nodata_L`/`nodata_R` (medial-wall vertices remain separate in `flags_L`/`flags_R`). The engine excludes missing values from peak searches and rejects a missing clicked correlation. No task fallback is used for any rest request.
+
+### Vertex inspection (`inspect`)
+
+`inspect` reads one pial surface vertex directly without snapping, target selection, or cache file publication. Repeated `inspect` requests on the same `(map, hemisphere)` serve directly from memory after checking the lightweight inspection file stamp.
+
+* Required options: `--hemisphere` / `--hemi` (`"L"` or `"R"`) and `--vertex` (zero-based integer in `[0, V)`).
+* Optional options: `--map KEY` (a task map key, `"rest/<seed>"`, `"myelin"`, or omitted/null for anatomy and myelin only) and `--sign` (`1` or `-1`, default `1`; negates displayed task `values[].value` for reversed contrast comparisons without altering `rest_r` or `myelin`).
+
+```text
+inspect = {
+  hemisphere:"L"|"R", vertex:int, ras:V, region:str?,
+  medial_wall:bool, weak_signal:bool,
+  values:[InspectValue], rest_r:num?, rest_no_data:bool, myelin:num?,
+  in_lesion:bool?, distance_to_lesion_mm:num?,
+  surface_runs?:int, runs?:int
+}
+InspectValue = {version:str, label:str, value:num?, no_data:bool}
+```
+
+For a task `--map`, `values` lists every available model version for that key in catalog order (with `value:null` and `no_data:true` on medial wall or missing data), and `surface_runs`/`runs` are included on non-medial-wall vertices when run coverage is available. For `"rest/<seed>"`, `values` is empty and `rest_r`/`rest_no_data` carry the resting-state readout. When `--map` is `"myelin"` or omitted, `values` is empty and `rest_r` is null (`rest_no_data:false`). `weak_signal` reflects `REST_WEAK` for rest maps, `TASK_WEAK` for task/anatomy inspections, and `false` for `"myelin"`. When an active lesion mask exists and the vertex lies inside the working T1 volume, `in_lesion` and `distance_to_lesion_mm` report exact membership and distance in mm; otherwise both are null.
 
 ## Picking and grids
 
@@ -197,7 +245,7 @@ The projected rest volume assigns each labelled cortical voxel the nearest same-
 
 When a mask exists, picks and all grid nodes carry `in_lesion` and `distance_to_lesion_mm`. The nearest working voxel determines membership. Inside points have distance zero. Outside distances use the nearest positive voxel centre, with an exact 3D Euclidean distance transform in millimetres at voxel centres and an exact nearest-boundary-centre query at fractional positions. Empty masks yield false membership and null distance. Outside-T1 nodes have null values and remain ineligible for export.
 
-The engine warns for a target or any flat, curved or trajectory node inside the mask or within **5.0 mm inclusive**. This research review flag evaluates the target coordinates only. It cannot certify clearance, trajectory safety, segmentation accuracy or registration.
+The engine warns for a target or any flat, curved or trajectory node inside the mask or within **5.0 mm inclusive** (and for trajectory poses with a scalp contact, additionally warns if the target-to-scalp ray intersects the lesion or passes within **2.0 mm**). Export fails closed for any target whose centre or grid node is inside or within 5.0 mm of the lesion unless `allow_lesion_proximity:true` is explicitly set on that target (see [Export](#export)). Note that voxel-centre distances can overstate surface clearance by up to ~0.9 mm on a 1 mm grid. This research review flag evaluates the target coordinates only. It cannot certify clearance, trajectory safety, segmentation accuracy or registration.
 
 ### Geometry and orientation
 
@@ -375,13 +423,14 @@ request = {subject?:str, anat_session?:str?, t1_sha256?:SHA, targets:[Target], l
 Target = {key:str, name?:str, region?:str, ras?:V, point?:I, hemisphere?:side?,
           vertex?:int?, surface_vertex?:int?, threshold?:num, size?:int, spacing?:num,
           angle?:num, angle_mode?:"manual"|"gyrus", expected_coil_angle?:num,
-          curved?:bool, trajectory?:bool, allow_below_threshold?:bool, map_hash?:SHA}
+          curved?:bool, trajectory?:bool, allow_below_threshold?:bool,
+          allow_lesion_proximity?:bool, map_hash?:SHA}
 Mark = {name:str, ras:V, verified:true, source:"manual"|"auto"}
 Extra = str | {key:str, threshold?:num}
 export = {
   folder:str, zip:str, has_bsproj:bool, reconstructions?:[str], warnings:[str],
   summary:{subject:str, targets:int, grids:int, landmarks:int, overlays:int,
-           functional_overlays:int, overrides:[str]}
+           functional_overlays:int, overrides:[str], lesion_overrides:[str]}
 }
 ```
 
@@ -390,6 +439,7 @@ export = {
 * `angle_mode` is `"manual"` or `"gyrus"` and defaults to `"manual"`. Any other value, including null, fails. In `manual` mode `angle` is the twist about Z. In `gyrus` mode the target needs `trajectory:true`. The engine then uses no supplied angle as an input and fits the handle again on the fresh anatomy. `angle` and `coil_angle` may each be omitted, 0 or the resolved `coil_angle` of the reviewed pick. Any other value fails with `For angle_mode 'gyrus', angle must be zero or match the resolved coil_angle.`
 * A `gyrus` target should carry the angle that was reviewed, so that a fresh export cannot silently apply a different automatic angle. There are two ways to send it. A nonzero `angle` or `coil_angle` must agree with the fresh fit within 0.00001°, compared around the full turn, or the export fails with the error above. A value of exactly 0 is not compared, because 0 also stands for an angle that was not supplied. `expected_coil_angle` is always compared, also when it is 0, and a mismatch fails with `Stale expected_coil_angle. Review the automatic angle again.` A client can also send the reviewed pick’s `surface_vertex` unchanged. If the freshly located surface vertex differs, the export fails with `Surface vertex changed during export. Re-pick the target.` These comparisons run only in `gyrus` mode, and both fields are optional. The pick’s `map_hash` token covers the surface files and the cortex mask that the alignment reads, so a change in them between pick and export already fails with `Source files changed. Reload.` In the Swift viewer the target is an `ExportTargetPayload`, whose `angle_mode`, `expected_coil_angle` and `surface_vertex` are optional. For a gyrus-aligned trajectory the viewer sends `angle_mode:"gyrus"`, the resolved angle as both `angle` and `expected_coil_angle`, and the reviewed pick’s `surface_vertex`. For a manual target it omits all three, so that request is the same as before this change.
 * A threshold override requires explicit `allow_below_threshold:true` on that target. This never bypasses a missing map, invalid geometry or an out-of-bounds grid. The default is false. Failures include the target index and name. Names are ASCII-folded and sanitized with a region fallback and a numeric prefix. `summary.overrides` contains the resulting target names.
+* **Lesion proximity export gate:** When an active lesion mask exists and a target or any of its grid nodes lies inside the lesion or within **5.0 mm inclusive**, export fails closed (`Target '<name>' is inside or within 5 mm of the lesion; confirm lesion override before exporting.`) unless that target sets explicit boolean `allow_lesion_proximity:true` (default `false`). `summary.lesion_overrides` (and `plan.json` `summary.lesion_overrides`) records the resulting exported target names that required and received a lesion proximity override.
 * Omit landmarks, send `[]`, or supply all four confirmed rows. The engine repeats the geometry, source and verification checks on fresh anatomy. `verified:true` must reflect human review. Any edit requires fresh confirmation.
 * `extra_overlays` adds functional maps beyond those the targets use. Each entry is a map key from `load.tasks`, or an object with `key` and an optional display `threshold`. Only task maps with a native volume (`has_volume:true`) and resting-state seeds can become overlays. An unknown or unavailable key fails the export. A repeated key keeps its first entry. A key that a target already uses is skipped, because the target already exports that map. The default cutoffs are z 3.1 and r 0.3. `include_all_overlays:true` exports every available map in catalog order, which is the `load.tasks` order with the task maps first and the resting-state seeds last. Explicit entries can still set their cutoffs in this mode. A resting-state seed that the request does not list and that cannot be loaded is skipped with a warning instead of failing the export. A listed key that cannot be loaded still fails the export. The defaults, an empty list and `false`, export only the target maps. The CLI accepts both fields only inside `--request`.
 * Extra maps are written in export order as overlays named `extra_01_<key>`, `extra_02_<key>` and so on, with every character other than letters, digits, `_` and `-` in the key replaced by `_`. The file is `sub-<ID>_` plus that name plus `.nii`. Their `plan.json` `maps` records carry `extra:true`. A map with no voxel at or above its cutoff is saved for review without a live overlay, and a warning names the file. `summary.functional_overlays` counts the live task z and rest r overlays, target maps and extra maps together. `summary.overlays` also counts the atlas and the ROI masks. Older engines omit `functional_overlays`, and the Swift viewer then shows only the total.
@@ -548,7 +598,7 @@ demo = {subject:"DEMO", derivatives_root:str, maps:[str], surfaces:{L:str,R:str}
 Run these scripts from `viewer/` using `.venv/bin/python`.
 
 * `engine/brainsight_pack.py ID --derivatives PATH --out NEW.tmsdata [--anat-session ses-XX]` copies the selected inputs into a private directory outside Git. It follows file symlinks under their logical names, verifies hashes and publishes by rename. The result has `subject`, `out`, `manifest`, `file_count` and `total_bytes`. `MANIFEST.json` records the copied relative paths, byte counts, hashes and selected models.
-* `engine/brainsight_plan.py ID [--derivatives PATH] [--anat-session ses-XX] [--list] [--map KEY] [--region PARCEL …] [--overlay KEY …] [--all-overlays] [--threshold T] [--size N] [--spacing MM] [--trajectory] [--curved] [--angle DEG] [--angle-mode manual/gyrus or --align-gyrus] [--reuse-landmarks PLAN] [--out DIR] [--images-only]` is the batch or Tk planner. Repeat `--region` to batch peaks and provide `--out`. Repeat `--overlay` to add each extra functional map, or use `--all-overlays` to add every available one. Both behave like `extra_overlays` and `include_all_overlays` in an export request and require `--region`. Without the geometry options a batch target is a flat marker grid. `--trajectory` drafts a trajectory for each batch target and node, `--curved` bends the grids along the cortical envelope and `--angle DEG` sets a manual angle. `--angle-mode gyrus`, or its shorthand `--align-gyrus`, applies the [gyrus handle alignment](#gyrus-handle-alignment) and turns trajectories on by itself. It fails together with a nonzero `--angle`, and the two spellings cannot be combined. A batch peak of a task map has no surface vertex, so the fit starts from the vertex of the alignment surface nearest to the peak. A batch peak of a resting-state seed is itself a surface vertex, and the fit starts there. All of these geometry options require `--region`. Read the contact and alignment warnings of a batch draft in `plan.json` or `READ-ME.txt`, because a batch run shows no preview. Without regions it opens Tk. `--list` prints the map keys that can become overlays, then the parcels. The default key is `production/sprod_gt_evsem`. The default root is `BRAINSIGHT_DERIVATIVES` or the sibling `fmri/derivatives`. `engine/Brainsight.command` launches this planner.
+* `engine/brainsight_plan.py ID [--derivatives PATH] [--anat-session ses-XX] [--list] [--map KEY] [--region PARCEL …] [--overlay KEY …] [--all-overlays] [--threshold T] [--size N] [--spacing MM] [--trajectory] [--curved] [--angle DEG] [--angle-mode manual/gyrus or --align-gyrus] [--allow-lesion-proximity] [--reuse-landmarks PLAN] [--out DIR] [--images-only]` is the batch or Tk planner. Repeat `--region` to batch peaks and provide `--out`. Repeat `--overlay` to add each extra functional map, or use `--all-overlays` to add every available one. Both behave like `extra_overlays` and `include_all_overlays` in an export request and require `--region`. Pass `--allow-lesion-proximity` (with `--region`) to confirm exporting batch targets inside or within 5 mm of an active lesion mask. Without the geometry options a batch target is a flat marker grid. `--trajectory` drafts a trajectory for each batch target and node, `--curved` bends the grids along the cortical envelope and `--angle DEG` sets a manual angle. `--angle-mode gyrus`, or its shorthand `--align-gyrus`, applies the [gyrus handle alignment](#gyrus-handle-alignment) and turns trajectories on by itself. It fails together with a nonzero `--angle`, and the two spellings cannot be combined. A batch peak of a task map has no surface vertex, so the fit starts from the vertex of the alignment surface nearest to the peak. A batch peak of a resting-state seed is itself a surface vertex, and the fit starts there. All of these geometry options require `--region`. Read the contact and alignment warnings of a batch draft in `plan.json` or `READ-ME.txt`, because a batch run shows no preview. Without regions it opens Tk. `--list` prints the map keys that can become overlays, then the parcels. The default key is `production/sprod_gt_evsem`. The default root is `BRAINSIGHT_DERIVATIVES` or the sibling `fmri/derivatives`. `engine/Brainsight.command` launches this planner.
 * `engine/brainsight_phantom.py NEW_FOLDER [--images-only | --embedded]` creates an asymmetric image-geometry check with two 3×3 grids (18 nodes), a left sphere, a right cube and four landmarks. The tilted lateral grid lies outside the opening slices. `--images-only` skips the native draft. `--embedded` builds the native draft with one synthetic blended surface, `TEST Asymmetric surface`. It is a tapered ellipsoid whose narrow end meets the left sphere (z = 5) and whose wider end meets the right cube (z = 8), and `CHECK-FIRST.txt` then adds surface checks. The two options cannot be combined. Use the separate `demo` study for embedded cortical and Skin checks.
 * `engine/brainsight_audit.py FOLDER` checks the original image or native bundle and matching ZIP (including any aligned lesion mask), runs `Relink.command` in a temporary extraction for native drafts, verifies bookmark resolution and compares all database contents except the bookmarks. The alternative `--capture PNG` checks two opening slices of a synthetic capture only.
 

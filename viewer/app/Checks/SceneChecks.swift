@@ -75,7 +75,108 @@ func checkTrajectoryScene(_ target: TargetPlan, legacy: PickResponse) throws {
                !point.payload.curved && point.payload.trajectory, "Oriented point and legacy center-axis fallback")
     markers.updateTargets([point], selected: point.id, surface: .skin)
     try expect(pose.isHidden, "Missing scalp coordinates must not produce a skin contact")
-    print("Curved grid adjacency, per-node normals, point rotation, contact, depth testing and geometry reuse passed")
+    try checkSkinPinAndZoom()
+    print("Curved grid adjacency, per-node normals, point rotation, contact, depth testing, skin pin picking, close zoom and geometry reuse passed")
+}
+
+// Verifies target pin selection on the scalp in Skin-only mode and relaxed close-up cortex zoom.
+@MainActor
+private func checkSkinPinAndZoom() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("skin-pin-check-\(UUID())", isDirectory: true)
+    try AppState.makePrivateDirectory(dir)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    func writeMesh(name: String, verts: [Float], normals: [Float], skin: Bool) throws -> BinaryMesh {
+        let path = dir.appendingPathComponent(name)
+        var raw = bytes([UInt32(3), 1]) + bytes(verts) + bytes(normals) + bytes([Int32(0), 1, 2])
+        if !skin { raw += bytes([Float(0.5), 0.5, 0.5]) + bytes([Int32(1), 1, 1]) }
+        try raw.write(to: path)
+        return try BinaryMesh.load(MeshDescriptor(path: path.path, nVerts: 3, nFaces: 1), center: .zero, skin: skin)
+    }
+
+    // Overview camera looks from +X toward the origin. Place a large cortex triangle at x = 0 (radius >= 80)
+    // and a front-facing skin triangle at x = 20.
+    let cortex = try writeMesh(name: "cortex.bin",
+                               verts: [0, -80, -80, 0, 80, -80, 0, 0, 80],
+                               normals: [1, 0, 0, 1, 0, 0, 1, 0, 0], skin: false)
+    let skin = try writeMesh(name: "skin.bin",
+                             verts: [20, -40, -40, 20, 40, -40, 20, 0, 40],
+                             normals: [1, 0, 0, 1, 0, 0, 1, 0, 0], skin: true)
+    let meshes = MeshBundle(cortex: ["L": cortex], skin: skin, center: [0, 0, 0], skinError: nil)
+
+    let state = AppState()
+    state.study = StudyContext(root: dir, id: StudyID(subject: "SKIN", session: nil), cache: dir)
+    state.loaded = try JSONDecoder().decode(LoadResponse.self, from: Data("""
+    {"subject":"SKIN","t1_sha256":"hash","t1_shape":[192,244,232],
+     "affine":[[1,0,0,-96],[0,1,0,-114],[0,0,1,-112],[0,0,0,1]],"center_ras":[0,0,0],"meshes":{},
+     "tasks":[],"has_v21_template":false}
+    """.utf8))
+    state.meshes = meshes
+    state.setTMSMode(true)
+
+    func makePick(ras: [Double], scalp: [Double]?, depth: Double?) throws -> PickResponse {
+        var obj: [String: Any] = [
+            "ras": ras, "ijk": [96, 114, 112], "region": "L-IFG", "z": 4.5, "in_roi": true,
+            "hemisphere": "L", "axes": [[0, 1, 0], [0, 0, 1], [1, 0, 0]],
+            "axes_method": "scalp_normal", "curved": false, "trajectory": true,
+            "grid_points": [["i": 0, "j": 0, "ras": ras, "in_roi": true]],
+        ]
+        if let scalp { obj["scalp_ras"] = scalp }
+        if let depth { obj["depth_mm"] = depth }
+        return try JSONDecoder().decode(PickResponse.self, from: JSONSerialization.data(withJSONObject: obj))
+    }
+
+    let front = TargetPlan(name: "Front", key: "production/test", threshold: 3.1,
+                           pick: try makePick(ras: [0, 5, 0], scalp: [20, 5, 0], depth: 20),
+                           allowBelowThreshold: false, grid: GridSettings(), validatedGrid: GridSettings())
+    let back = TargetPlan(name: "Back", key: "production/test", threshold: 3.1,
+                          pick: try makePick(ras: [-20, -5, 0], scalp: [-20, -5, 0], depth: 20),
+                          allowBelowThreshold: false, grid: GridSettings(), validatedGrid: GridSettings())
+    let noScalp = TargetPlan(name: "NoScalp", key: "production/test", threshold: 3.1,
+                             pick: try makePick(ras: [0, 18, 0], scalp: nil, depth: nil),
+                             allowBelowThreshold: false, grid: GridSettings(), validatedGrid: GridSettings())
+    state.targets = [front, back, noScalp]
+    state.selectedTargetID = nil
+    state.setSurface(.skin)
+
+    let view = CorticalSCNView(frame: NSRect(x: 0, y: 0, width: 400, height: 400), options: nil)
+    view.configure()
+    view.state = state
+    let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 400, height: 400), styleMask: .borderless,
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.ignoresMouseEvents = true
+    window.alphaValue = 0
+    window.contentView = view
+    window.orderBack(nil)
+    defer { window.orderOut(nil); window.close() }
+
+    view.sync(SceneSnapshot(state, meshes: meshes))
+    guard let frontPt = view.projection.project(front.pick.scalpRAS!.vector),
+          let backPt = view.projection.project(back.pick.scalpRAS!.vector),
+          let noScalpPt = view.projection.project(noScalp.markerRAS.vector) else {
+        throw PlanningError("Failed to project synthetic skin pins")
+    }
+    view.pick(at: backPt)
+    try expect(state.selectedTargetID == nil, "Occluded scalp pin behind skin must not be picked")
+    view.pick(at: noScalpPt)
+    try expect(state.selectedTargetID == nil, "Target without scalpRAS must not be picked in Skin-only mode")
+    view.pick(at: frontPt)
+    try expect(state.selectedTargetID == front.id && state.surface == .skin,
+               "Clicking a visible scalp pin in Skin-only mode must select the target and keep Skin surface")
+
+    // Relaxed cortex zoom allows zooming down to max(20, radius * 0.25) instead of radius * 0.95.
+    state.setSurface(.cortex)
+    state.triggerCamera(.overview)
+    view.sync(SceneSnapshot(state, meshes: meshes))
+    let box = meshes.cortexBounds!
+    let center = SIMD3<Double>(box.low + box.high) / 2
+    let radius = max(1, simd_length(SIMD3<Double>(box.high - box.low)) * 0.5)
+    let expectedMin = max(20, radius * 0.25)
+    view.zoom(0.01)
+    let zoomedDistance = simd_distance(view.projection.origin, center)
+    try expect(abs(zoomedDistance - expectedMin) < 1e-6 && zoomedDistance < radius * 0.95,
+               "Relaxed cortex minDistance expected \(expectedMin), got \(zoomedDistance) (radius \(radius))")
 }
 
 @MainActor
@@ -401,6 +502,13 @@ func checkScene(_ state: AppState) async throws {
     try expect(!targets.isHidden && !pose.isHidden && !contact.isHidden &&
                simd_distance(contact.simdWorldPosition, scalpRAS.vectorF) < 1e-4, "Skin-only scalp contact")
     try save(view.snapshot(), name: "point-skin")
+    if let scalpPt = view.projection.project(scalpRAS.vector) {
+        state.selectTarget(nil)
+        sync()
+        view.pick(at: scalpPt)
+        try expect(state.selectedTargetID == point.id && state.surface == .skin,
+                   "Skin-only mode must allow selecting target pins at scalpRAS")
+    }
     state.setSurface(.both)
     state.selectTarget(nil)
     sync()

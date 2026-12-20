@@ -175,14 +175,16 @@ PYTHONPATH=code viewer/.venv/bin/python -m unittest discover -s code/tests -p te
 
 ## Syncing derivatives to a review Mac
 
-`code/sync_from_pc.sh [--dry-run] [SUBJECT ...]` mirrors native viewer/Brainsight inputs (T1w, brain mask, `aparc+aseg`, pial/midthickness/white surfaces, FreeSurfer sulc/annotations, task z-maps, rest FC, myelin, coverage, and BOLD signal ratios) plus HTML reports, check figures, MRIQC pages, and offline 3D viewers from a remote processing host into gitignored `derivatives/` (excluding `rawdata/`, 4D BOLD time series, `*_space-*` volumes, `estimates/`, and `runs.npz`):
+`code/sync_from_pc.sh [--dry-run] [--delete | --no-delete] [SUBJECT ...]` syncs native `fMRIViewer` inputs (T1w, brain mask, `aparc+aseg`, pial/midthickness/white surfaces, FreeSurfer sulc/annotations, `fmriprep/dataset_description.json`, task z-maps, rest FC, myelin, coverage, BOLD signal ratios, and stroke lesion derivatives) plus HTML reports, check figures, MRIQC pages, and offline 3D viewers from a remote processing host into gitignored `derivatives/` (excluding `rawdata/`, 4D BOLD time series, `*_space-*` volumes, `estimates/`, and `runs.npz`):
 
 ```bash
 PC_HOST=processing-host PC_DERIV=/path/to/derivatives code/sync_from_pc.sh --dry-run SUB01
 PC_HOST=processing-host PC_DERIV=/path/to/derivatives code/sync_from_pc.sh SUB01 SUB02
 ```
 
-Omit subject labels to sync all subjects present under `PC_DERIV`. Set `PC_USER` if the SSH username differs from the local user, and `LOCAL_PROJECT` to target a different local directory.
+- **Host and user selection:** Omit subject labels to sync all subjects present under `PC_DERIV`. `PC_USER` defaults to the local `$USER` for direct LAN IP connections and, when explicitly set, overrides the SSH username for both IP addresses and hostnames (unless `PC_HOST` already specifies `user@`). Without an explicit `PC_USER`, hostname aliases such as `molinpc` use your `~/.ssh/config`. Set `LOCAL_PROJECT` to target a different local directory.
+- **Safe deletion defaults:** In interactive terminal sessions, mirror deletion (`--delete`) is **OFF by default** so locally added files (such as locally expanded resting-state FC maps) cannot be wiped accidentally; pass `--delete` (or `--dry-run --delete` to preview) to prune stale included files in `firstlevel/`, `rest/`, `surface/`, and `validation/`. In non-interactive runs without `--delete` or `--no-delete`, a pre-flight check aborts if any tree would delete more than `SYNC_MAX_DELETE` files (default: `5`); pass `--delete` to confirm or `--no-delete` for additive-only syncing.
+- **Hash-aware `derivatives/lesion/` syncing:** Lesion outputs are always synced additively with `--update` (never `--delete`). When a local `*_desc-reviewed_mask.nii.gz` exists, its SHA-256 digest is compared against the remote copy over SSH: if the hashes match, PC-computed review metrics, QC figure, and `fsnative` projections sync cleanly without overwriting the local reviewed mask; if they differ (or the remote lacks a reviewed mask), all local review files (`*_desc-reviewed_*`, `*_desc-lesion_qc.png`, `*_desc-lesion_mask.func.gii`) are preserved.
 
 ## Native macOS viewer and Brainsight 2.6b export
 

@@ -72,7 +72,12 @@ final class AppState {
     var overrideSize: Int?
     var targets: [TargetPlan] = []
     var selectedTargetID: UUID?
-    var dirty = false
+    var dirty = false {
+        didSet {
+            if dirty { dirtyGeneration += 1 }
+        }
+    }
+    private(set) var dirtyGeneration: Int = 0
     var draggingGrid: UUID?
     // Session preference: a new target starts with its coil handle turned across the local gyrus.
     // It lives in memory only and starts on with every launch. Change it with setAutoAlignToGyrus.
@@ -229,7 +234,7 @@ final class AppState {
     }
 
     func openImportPanel() {
-        guard !isBusy else { return }
+        guard !isBusy, !showExportOptionsSheet else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -439,6 +444,7 @@ final class AppState {
 
     func closeStudy() {
         for channel in Array(requests.keys) { cancel(channel) }
+        bridge.worker.terminateSync()
         if let cache = study?.cache { try? FileManager.default.removeItem(at: cache) }
         Task { await bridge.worker.stop() }
     }

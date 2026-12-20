@@ -107,7 +107,9 @@ struct BinaryMesh: Sendable {
     private static func mask(_ path: String?, count: Int) throws -> Data {
         guard let path else { return Data(count: count) }
         let url = URL(fileURLWithPath: path)
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        // Copy small per-vertex byte masks into owned memory rather than retaining
+        // open memory-mapped file descriptors into study.cache.
+        let data = try Data(contentsOf: url)
         guard data.count == count else { throw PlanningError("Invalid vertex mask: \(url.lastPathComponent)") }
         return data
     }

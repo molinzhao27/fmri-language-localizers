@@ -511,6 +511,9 @@ private struct TargetEditor: View {
         .monospacedDigit()
         .font(.callout)
         .padding(.top, 2)
+        .onDisappear {
+            if state.draggingGrid == target.id { state.setGridEditing(false, id: target.id) }
+        }
     }
 
     private var currentName: String {

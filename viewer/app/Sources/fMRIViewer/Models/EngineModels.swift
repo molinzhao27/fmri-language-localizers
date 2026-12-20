@@ -757,6 +757,9 @@ struct ExportResponse: Decodable, Sendable {
     }
 }
 
+// Wire response model for cmd_inspect (defined in ViewerMetadata.swift).
+typealias InspectResponse = Inspection
+
 struct DemoResponse: Decodable, Sendable {
     let derivativesRoot: String
     let subject: String

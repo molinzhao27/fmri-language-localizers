@@ -20,6 +20,7 @@
 Usage: validate.py [SUBJECT ...]     writes derivatives/validation/
 """
 
+import os
 import re
 from functools import lru_cache
 import sys
@@ -28,6 +29,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 import pandas as pd
+from scipy.stats import norm
 
 import firstlevel as fl
 import shift_events
@@ -35,9 +37,31 @@ import shift_events
 OUT = fl.ROOT / "derivatives" / "validation"
 N_PERMUTATIONS = 100
 NULL_NOISE_MODELS = [fl.NOISE_MODEL, "ar3"]
-NOMINAL = 0.000968            # P(z > 3.1), one-sided
+NOMINAL = float(norm.sf(fl.Z_THRESHOLD))  # P(z > Z_THRESHOLD), one-sided
 NULL_PASS_RATIO = 2           # PASS if the shuffled mean FPR is at most this many times nominal
-SHIFTS = [-4.52, -3.39, -2.26, -1.13, 0.0, 1.13, 2.26, 3.39, 4.52]
+TIMING_MIN_S = -2.5
+TIMING_MAX_S = 0.5
+
+
+def shifts_for(tr):
+    """Symmetric half-TR shift grid spanning +/- 2 TR around trigger time."""
+    tr = float(tr)
+    if not np.isfinite(tr) or tr <= 0:
+        raise ValueError(f"Invalid repetition time: {tr}")
+    return [round(float(s), 4) for s in np.arange(-4, 5) * (tr / 2.0)]
+
+
+def timing_status(best, shifts):
+    """Classify the best onset shift as PASS, WARN, or FAIL."""
+    limit = max(abs(float(s)) for s in shifts)
+    if abs(float(best)) >= limit - 1e-6:
+        return "FAIL", f"best shift {best:.2f} s hit search boundary (±{limit:.2f} s)"
+    if float(best) < TIMING_MIN_S or float(best) > TIMING_MAX_S:
+        return "WARN", f"best shift {best:.2f} s outside expected [{TIMING_MIN_S:+.1f}, {TIMING_MAX_S:+.1f}] s"
+    return "PASS", f"best shift {best:.2f} s"
+
+
+SHIFTS = shifts_for(2.26)     # default reference grid for TR = 2.26 s ([-4.52..+4.52])
 TIMING_TASKS = {"readinglocalizer": "sentence + nonword", "auditorylocalizer": "intact + degraded",
                 "almsemanticvisual": "language", "almrhymevisual": "language",
                 "almsentencecompletion": "task", "almwordgeneration": "task",
@@ -84,11 +108,18 @@ class Run:
 
     def shifted(self, seconds):
         ev = self.raw_events.assign(onset=self.raw_events["onset"] + seconds)
-        ev = ev[(ev["onset"] < self.n * self.tr) & (ev["onset"] + ev["duration"] > 0)]
+        ev = ev[(ev["onset"] < self.n * self.tr) & (ev["onset"] + ev["duration"] > 0)].copy()
+        attrs = {}
         if "motor_onsets" in self.events.attrs:
-            ev.attrs["motor_onsets"] = [t + seconds for t in self.events.attrs["motor_onsets"]
-                                        if 0 <= t + seconds < self.n * self.tr]
-        return fl.instruction_screens(ev) if "instruction" in self.spec["conditions"] else ev
+            attrs["motor_onsets"] = [t + seconds for t in self.events.attrs["motor_onsets"]
+                                     if 0 <= t + seconds < self.n * self.tr]
+        if "motor_source" in self.events.attrs:
+            attrs["motor_source"] = self.events.attrs["motor_source"]
+        ev.attrs.update(attrs)
+        if "instruction" in self.spec["conditions"]:
+            ev = fl.instruction_screens(ev)
+            ev.attrs.update(attrs)
+        return ev
 
 
 # Intersect brain masks across runs on the first run's voxel grid.
@@ -153,7 +184,7 @@ def session_of(bold):
 
 
 def hand_record(sub, ses=None):
-    """Return the recorded hand and its source. An explicit unknown visit overrides the default."""
+    """Return the recorded hand and its source. An explicit n/a or empty visit overrides the default."""
     raw = fl.ROOT / "rawdata"
     sources = []
     if ses is not None:
@@ -162,12 +193,20 @@ def hand_record(sub, ses=None):
     for path, key, value, source in sources:
         if not path.exists():
             continue
-        df = pd.read_csv(path, sep="\t")
+        df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
         if key in df and "response_hand" in df:
-            hit = df.loc[df[key].astype(str) == value, "response_hand"]
+            hit = df.loc[df[key].astype(str).str.strip() == value, "response_hand"]
             if not hit.empty:
-                hand = str(hit.iloc[0]).strip().lower()
-                return (hand, source) if hand in ("left", "right") else (None, None)
+                raw_val = str(hit.iloc[0]).strip()
+                hand = raw_val.lower()
+                if hand in ("left", "right"):
+                    return hand, source
+                if hand in ("", "n/a"):
+                    return None, None
+                raise ValueError(
+                    f"Unrecognized response_hand {raw_val!r} for {value} in {path} "
+                    "(expected 'left', 'right', or 'n/a')"
+                )
     return None, None
 
 
@@ -200,13 +239,36 @@ def press_events(run):
 def split_merged(blocks):
     """Back-to-back blocks of one condition were merged by fl.blocks; split them into blocks of the
     usual length again, so each shuffle reassigns whole blocks of equal duration."""
-    usual = blocks["duration"].round(1).mode().iloc[0]
+    cols = ["onset", "duration", "trial_type"]
+    if blocks is None or len(blocks) == 0:
+        return pd.DataFrame(columns=cols)
+    usual_by_type = {}
+    for trial_type, grp in blocks.groupby("trial_type", sort=False):
+        durs = pd.to_numeric(grp["duration"], errors="coerce")
+        pos = durs[np.isfinite(durs) & (durs > 0)]
+        if pos.empty:
+            usual_by_type[trial_type] = None
+            continue
+        mode_r = pos.round(1).mode()
+        usual = float(mode_r.iloc[0]) if not mode_r.empty else 0.0
+        if usual <= 0.0:
+            mode_raw = pos.mode()
+            usual = float(mode_raw.iloc[0]) if not mode_raw.empty else float(pos.median())
+        usual_by_type[trial_type] = usual if (np.isfinite(usual) and usual > 0.0) else None
     rows = []
     for _, b in blocks.iterrows():
-        k = max(1, int(round(b.duration / usual)))
-        rows += [{"onset": b.onset + i * b.duration / k, "duration": b.duration / k, "trial_type": b.trial_type}
-                 for i in range(k)]
-    return pd.DataFrame(rows)
+        dur = float(b.duration)
+        usual = usual_by_type.get(b.trial_type)
+        k = (
+            max(1, int(round(dur / usual)))
+            if (usual is not None and usual > 0.0 and np.isfinite(dur) and dur > 0.0)
+            else 1
+        )
+        rows += [
+            {"onset": float(b.onset) + i * dur / k, "duration": dur / k, "trial_type": b.trial_type}
+            for i in range(k)
+        ]
+    return pd.DataFrame(rows, columns=cols)
 
 
 def shuffled(run, conditions, keep, contrast_pair, rng, nuisance=None, model_presses=False):
@@ -221,6 +283,8 @@ def shuffled(run, conditions, keep, contrast_pair, rng, nuisance=None, model_pre
     nuisance = nuisance or {}
     real = fl.blocks(run.events, {**conditions, **nuisance})
     pool = split_merged(real[real["trial_type"].isin(conditions)])
+    if pool.empty:
+        raise ValueError("no task blocks available to shuffle")
     labels = pool["trial_type"].to_numpy()
     pos, neg = contrast_pair
     for _ in range(200):
@@ -249,10 +313,13 @@ def validate(sub):
     from nilearn.image import resample_to_img
     from nilearn.plotting import find_xyz_cut_coords
 
-    warnings.filterwarnings("ignore")
+    warnings.filterwarnings("ignore", category=FutureWarning)
+    warnings.filterwarnings("ignore", category=DeprecationWarning)
+    warnings.filterwarnings("ignore", message="The following conditions contain events with null duration.*")
+    warnings.filterwarnings("ignore", message="The following unexpected columns in events data will be ignored.*")
     out = OUT / f"sub-{sub}"
     out.mkdir(parents=True, exist_ok=True)
-    runs = {task: [Run(b) for b in fl.runs_for(sub, task)] for task in fl.TASKS}
+    runs = {task: [Run(b) for b in fl.usable_runs(sub, task)] for task in fl.TASKS}
     runs = {t: r for t, r in runs.items() if r}
     columns = ["subject", "check", "result", "detail"]
     if not runs:
@@ -272,7 +339,8 @@ def validate(sub):
                 dseg_file, ref, interpolation="nearest", force_resample=True, copy_header=True).dataobj)
         return np.asarray(ref.dataobj) > 0, grids[key], ref.affine
 
-    t1w = str(fl.anat_file(sub, "desc-preproc_T1w.nii.gz"))
+    t1w_path = fl.anat_file(sub, "desc-preproc_T1w.nii.gz")
+    t1w = str(t1w_path) if t1w_path is not None else None
     rows = []
 
     def figure(z, name, title):
@@ -320,7 +388,7 @@ def validate(sub):
             result, note = hand_check(hand["L"][0], hand["R"][0], *hand_record(sub, ses))
             crossed = cereb[other][0] > cereb[side][0]
             rows.append({"check": check_name, "result": result,
-                         "detail": f"hand area z>3.1 voxels L={hand['L'][0]} R={hand['R'][0]} (peak {hand[side][1]}); "
+                         "detail": f"hand area z>{fl.Z_THRESHOLD:g} voxels L={hand['L'][0]} R={hand['R'][0]} (peak {hand[side][1]}); "
                                    f"{note}; "
                                    f"cerebellum (info) L={cereb['L'][0]} R={cereb['R'][0]} "
                                    f"({'crossed' if crossed else 'not crossed'})"})
@@ -382,8 +450,9 @@ def validate(sub):
         brain = grid(r)[0]
         conds = fl.TASKS[task]["conditions"]
         model_presses = fl.TASKS[task].get("model_presses", False)
+        shifts = shifts_for(r[0].tr)
         scores = []
-        for s in SHIFTS:
+        for s in shifts:
             ev_list = []
             for x in r:
                 sev = x.shifted(s)
@@ -396,10 +465,11 @@ def validate(sub):
             z = fit(r, ev_list, hrf_model="spm").compute_contrast(expr, output_type="z_score")
             zd = np.sort(z.get_fdata()[brain])[-500:]
             scores.append(round(float(zd.mean()), 2))
-        best = SHIFTS[int(np.argmax(scores))]
-        rows.append({"check": f"timing: {task}", "result": f"best shift {best:.2f} s",
-                     "detail": "mean z of top 500 voxels by onset shift " +
-                               ", ".join(f"{s:.2f}s={v}" for s, v in zip(SHIFTS, scores))})
+        best = shifts[int(np.argmax(scores))]
+        result, note = timing_status(best, shifts)
+        rows.append({"check": f"timing: {task}", "result": result,
+                     "detail": f"{note}; mean z of top 500 voxels by onset shift " +
+                               ", ".join(f"{s:.2f}s={v}" for s, v in zip(shifts, scores))})
 
     for row in rows:
         reason = KNOWN_ISSUES.get(sub, {}).get(row["check"])
@@ -415,8 +485,12 @@ def validate(sub):
 
 def main():
     subjects = [s.removeprefix("sub-") for s in sys.argv[1:]] or sorted(p.name[4:] for p in (fl.ROOT / "rawdata").glob("sub-*") if p.is_dir())
+    if not subjects:
+        print("no subjects found; nothing to validate", flush=True)
+        return
     OUT.mkdir(parents=True, exist_ok=True)
-    with ProcessPoolExecutor(max_workers=len(subjects)) as pool:
+    max_workers = min(len(subjects), max(1, (os.cpu_count() or 2) // 2))
+    with ProcessPoolExecutor(max_workers=max_workers) as pool:
         list(pool.map(validate, subjects))
     tables = [pd.read_csv(f, sep="\t") for f in sorted(OUT.glob("sub-*/sub-*_validation.tsv"))]
     if tables:

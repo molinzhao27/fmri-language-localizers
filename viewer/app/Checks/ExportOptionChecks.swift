@@ -130,7 +130,8 @@ func checkExportOptions() throws {
                "Float32 NIfTI footprint")
     try expect(AppState.footprintText(mapBytes: 43_000_000, extra: 1).contains("1 extra map adds about"), "Footprint wording")
     try checkLesionExportGate()
-    print("Export request fields, overlay filtering, study reset, lesion export gate and result summaries passed")
+    try checkStateMachineHygiene()
+    print("Export request fields, overlay filtering, study reset, lesion export gate, state hygiene and result summaries passed")
 }
 
 @MainActor
@@ -246,4 +247,115 @@ private func checkLesionExportGate() throws {
     state.resetExportOptions()
     try expect(!state.exportLesionAcknowledged && !state.showExportOptionsSheet,
                "resetExportOptions must clear lesion acknowledgment")
+}
+
+@MainActor
+private func checkStateMachineHygiene() throws {
+    let state = AppState()
+    state.loaded = try study("HYGIENE", groups: """
+    {"id":"production","label":"Production","contrasts":[\(contrast("production/sprod_gt_evsem"))]}
+    """)
+    state.space = try VoxelSpace(shape: [192, 244, 232],
+                                 affine: [[1, 0, 0, -96], [0, 1, 0, -114], [0, 0, 1, -112], [0, 0, 0, 1]])
+    state.setTMSMode(true)
+    let undo = UndoManager()
+    undo.groupsByEvent = false
+    state.undoManager = undo
+
+    let pick = try JSONDecoder().decode(PickResponse.self, from: Data("""
+    {"ras":[-1,2,3],"ijk":[95,116,115],"region":"L-IFG","z":4.2,"in_roi":true,
+     "axes":[[1,0,0],[0,1,0],[0,0,1]],"curved":false,"trajectory":true,
+     "grid_points":[{"i":0,"j":0,"ras":[-1,2,3],"in_roi":true}]}
+    """.utf8))
+    func makeTarget(_ name: String) -> TargetPlan {
+        TargetPlan(name: name, key: "production/sprod_gt_evsem", threshold: 3.1, pick: pick,
+                   allowBelowThreshold: false, grid: GridSettings(), validatedGrid: GridSettings())
+    }
+
+    // 1) Cmd+Z (restoreTarget) is blocked when !tmsMode, showExportOptionsSheet, or isBusy.
+    let t1 = makeTarget("T1")
+    state.targets = [t1]
+    undo.beginUndoGrouping()
+    state.deleteTarget(t1.id)
+    undo.endUndoGrouping()
+    try expect(state.targets.isEmpty, "Target deleted in TMS mode")
+    state.setTMSMode(false)
+    undo.undo()
+    try expect(state.targets.isEmpty, "restoreTarget must be blocked when !tmsMode")
+
+    state.setTMSMode(true)
+    let t2 = makeTarget("T2")
+    state.targets = [t2]
+    state.showExportOptionsSheet = true
+    state.deleteTarget(t2.id)
+    try expect(state.targets.count == 1, "deleteTarget must be blocked while showExportOptionsSheet is open")
+    state.showExportOptionsSheet = false
+    undo.beginUndoGrouping()
+    state.deleteTarget(t2.id)
+    undo.endUndoGrouping()
+    state.showExportOptionsSheet = true
+    undo.undo()
+    try expect(state.targets.isEmpty, "restoreTarget must be blocked while showExportOptionsSheet is open")
+    state.showExportOptionsSheet = false
+
+    let t3 = makeTarget("T3")
+    state.targets = [t3]
+    undo.beginUndoGrouping()
+    state.deleteTarget(t3.id)
+    undo.endUndoGrouping()
+    state.request(.export, operation: {
+        try await Task.sleep(for: .seconds(60))
+        return true
+    }) { _ in }
+    try expect(state.isBusy, "Pending export channel must mark state busy")
+    undo.undo()
+    try expect(state.targets.isEmpty, "restoreTarget must be blocked while isBusy")
+    state.cancel(.export)
+    try expect(!state.isBusy, "Canceled export clears busy state")
+
+    let t4 = makeTarget("T4")
+    state.targets = [t4]
+    undo.beginUndoGrouping()
+    state.deleteTarget(t4.id)
+    undo.endUndoGrouping()
+    undo.undo()
+    try expect(state.targets.map(\.id) == [t4.id], "restoreTarget must still succeed in TMS mode when idle and no options sheet is open")
+
+    // 2) dirtyGeneration prevents clearing dirty when edits occur mid-export.
+    state.dirty = false
+    let gen0 = state.dirtyGeneration
+    state.renameTarget(t4.id, name: "T4_edit1")
+    try expect(state.dirty && state.dirtyGeneration == gen0 + 1, "Target edit must set dirty and increment dirtyGeneration")
+    let startGen = state.dirtyGeneration
+    state.renameTarget(t4.id, name: "T4_edit2")
+    try expect(state.dirty && state.dirtyGeneration == startGen + 1, "Edits while already dirty must still increment dirtyGeneration")
+    let exportReply = try response(summary: #""targets":1,"grids":0,"landmarks":0,"overlays":4,"functional_overlays":1,"overrides":[]"#)
+    state.applyExportResult(exportReply, imagesOnly: true, startGeneration: startGen)
+    try expect(state.dirty, "Export completion must NOT clear dirty when edits occurred mid-export")
+    let settledGen = state.dirtyGeneration
+    state.applyExportResult(exportReply, imagesOnly: true, startGeneration: settledGen)
+    try expect(!state.dirty, "Export completion must clear dirty when dirtyGeneration is unchanged")
+
+    // 3) draggingGrid is flushed at the start of selectTarget and armLandmark.
+    var editedA = makeTarget("A")
+    editedA.grid.angle = 45
+    let targetB = makeTarget("B")
+    state.targets = [editedA, targetB]
+    state.study = StudyContext(root: FileManager.default.temporaryDirectory,
+                               id: StudyID(subject: "HYGIENE", session: nil),
+                               cache: FileManager.default.temporaryDirectory)
+    state.setGridEditing(true, id: editedA.id)
+    try expect(state.draggingGrid == editedA.id, "Dragging grid set")
+    state.selectTarget(targetB.id)
+    try expect(state.draggingGrid == nil && state.running.contains(.grid(editedA.id)),
+               "selectTarget must flush pending draggingGrid and trigger syncGrid")
+    state.cancel(.grid(editedA.id))
+
+    state.setGridEditing(true, id: editedA.id)
+    try expect(state.draggingGrid == editedA.id, "Dragging grid set before armLandmark")
+    state.armLandmark(state.landmarks[0].name)
+    try expect(state.draggingGrid == nil && state.running.contains(.grid(editedA.id)),
+               "armLandmark must flush pending draggingGrid and trigger syncGrid")
+    state.cancel(.grid(editedA.id))
+    state.study = nil
 }

@@ -306,7 +306,10 @@ def panel_figure(images, titles, title, path, colorbar=None, note=None):
         fig.savefig(path, dpi=dpi)
         plt.close(fig)
         return
-    sm = plt.cm.ScalarMappable(cmap=matplotlib.colors.ListedColormap(lut()), norm=plt.Normalize(-VMAX, VMAX))
+    zcols = lut().copy()
+    vals = np.linspace(-VMAX, VMAX, 256)
+    zcols[np.abs(vals) <= fl.Z_THRESHOLD] = 0.78
+    sm = plt.cm.ScalarMappable(cmap=matplotlib.colors.ListedColormap(zcols), norm=plt.Normalize(-VMAX, VMAX))
     cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
     cb.set_ticks([-VMAX, -fl.Z_THRESHOLD, fl.Z_THRESHOLD, VMAX])
     cb.set_label(f"z (shown where |z| > {fl.Z_THRESHOLD}, uncorrected); hatched = partial coverage, no data or weak signal",
@@ -357,6 +360,24 @@ def myelin(sub):
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             a = nib.load(warped).get_fdata()
+    elif xfms:
+        from scipy.ndimage import affine_transform
+
+        t1 = nib.load(raw_t1[0])
+        t1_data = t1.get_fdata(dtype=np.float64)
+        if t1_data.ndim == 4:
+            t1_data = t1_data[..., 0]
+        t1w_to_orig = lesion_seg.itk_affine_ras(xfms[0])
+        vox_map = np.linalg.inv(t1.affine) @ t1w_to_orig @ ref.affine
+        a = affine_transform(
+            t1_data,
+            vox_map[:3, :3],
+            offset=vox_map[:3, 3],
+            output_shape=ref.shape[:3],
+            order=3,
+            mode="constant",
+            cval=0.0,
+        )
     else:
         t1 = nib.load(raw_t1[0])
         if t1.shape != ref.shape or not np.allclose(t1.affine, ref.affine, atol=1e-3):
@@ -369,10 +390,21 @@ def myelin(sub):
     ok = brain & (b > np.percentile(b[brain], 1))
     ratio = np.where(ok, a / np.maximum(b, 1e-6), 0.0)
     wm = np.isin(seg, [2, 41]) & ok  # divide out a linear trend left in white matter
-    xyz = lambda m: np.argwhere(m) @ ref.affine[:3, :3].T + ref.affine[:3, 3]
-    coef = np.linalg.lstsq(np.c_[xyz(wm), np.ones(wm.sum())], ratio[wm], rcond=None)[0]
-    trend = np.c_[xyz(ok), np.ones(ok.sum())] @ coef
-    ratio[ok] = ratio[ok] / (trend / ratio[wm].mean())
+    if wm.sum() >= 4:
+        wm_mean = float(ratio[wm].mean())
+        if np.isfinite(wm_mean) and wm_mean > 0:
+            xyz = lambda m: np.argwhere(m) @ ref.affine[:3, :3].T + ref.affine[:3, 3]
+            coef = np.linalg.lstsq(np.c_[xyz(wm), np.ones(wm.sum())], ratio[wm], rcond=None)[0]
+            trend = np.c_[xyz(ok), np.ones(ok.sum())] @ coef
+            pos_trend = np.isfinite(trend) & (trend > 0)
+            ok_coords = np.nonzero(ok)
+            if pos_trend.any():
+                good_coords = tuple(c[pos_trend] for c in ok_coords)
+                ratio[good_coords] = ratio[good_coords] / (trend[pos_trend] / wm_mean)
+            if not pos_trend.all():
+                bad_coords = tuple(c[~pos_trend] for c in ok_coords)
+                ratio[bad_coords] = 0.0
+                ok[bad_coords] = False
     img = nib.Nifti1Image(ratio.astype(np.float32), ref.affine)
     mask_img = nib.Nifti1Image(ok.astype(np.float32), ref.affine)
     out = {}
@@ -390,7 +422,13 @@ def myelin(sub):
         out[h] = smooth_on_surface(v, mid.darrays[0].data.astype(np.float64),
                                    mid.darrays[1].data.astype(np.int64), MYELIN_FWHM)
         out[h][~keep] = np.nan
-    med = np.nanmedian(np.concatenate(list(out.values())))
+    vals = np.concatenate(list(out.values()))
+    finite = vals[np.isfinite(vals)]
+    if not finite.size:
+        return None
+    med = float(np.median(finite))
+    if not np.isfinite(med) or med <= 0:
+        return None
     return {h: v / med for h, v in out.items()}
 
 
@@ -661,27 +699,34 @@ def subject(sub):
     my_range = None
     if my is not None:
         allv = np.concatenate(list(my.values()))
-        lo, hi = (float(np.round(x, 2)) for x in np.nanpercentile(allv, [2, 98]))
-        my_range = (lo, hi)
-        mtable = myelin_lut()
-        images = []
-        for view in views:
-            rgb = []
-            for h in view.shown:
-                c = np.repeat(hemis[h]["gray"][:, None], 3, 1)
-                ok = np.isfinite(my[h])
-                c[ok] = mtable[np.clip(np.round((my[h][ok] - lo) / (hi - lo) * 255), 0, 255).astype(int)]
-                rgb.append(lesion_overlay(c, hemis[h]))
-            images.append(view.draw(np.vstack(rgb)))
-        panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  myelin (T1w/T2w)",
-                     out / f"sub-{sub}_desc-myelin_surface.png",
-                     colorbar=(mtable, lo, hi, [lo, 1.0, hi],
-                               "T1w/T2w relative to the median over cortex (higher = more myelin); gray = medial wall"),
-                     note=note)
-        for h, v in my.items():
-            nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(v.astype(np.float32))]),
-                     out / f"sub-{sub}_hemi-{h}_desc-myelin.shape.gii")
-        print(f"sub-{sub}: myelin map, 2-98% range {lo}-{hi}", flush=True)
+        finite = allv[np.isfinite(allv)]
+        if finite.size:
+            lo, hi = (float(np.round(x, 2)) for x in np.percentile(finite, [2, 98]))
+            if hi <= lo:
+                lo, hi = round(lo - 0.1, 2), round(hi + 0.1, 2)
+            my_range = (lo, hi)
+            mtable = myelin_lut()
+            images = []
+            for view in views:
+                rgb = []
+                for h in view.shown:
+                    c = np.repeat(hemis[h]["gray"][:, None], 3, 1)
+                    ok = np.isfinite(my[h])
+                    c[ok] = mtable[np.clip(np.round((my[h][ok] - lo) / (hi - lo) * 255), 0, 255).astype(int)]
+                    rgb.append(lesion_overlay(c, hemis[h]))
+                images.append(view.draw(np.vstack(rgb)))
+            ticks = sorted({lo, 1.0, hi}) if lo < 1.0 < hi else [lo, hi]
+            panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  myelin (T1w/T2w)",
+                         out / f"sub-{sub}_desc-myelin_surface.png",
+                         colorbar=(mtable, lo, hi, ticks,
+                                   "T1w/T2w relative to the median over cortex (higher = more myelin); gray = medial wall"),
+                         note=note)
+            for h, v in my.items():
+                nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(v.astype(np.float32))]),
+                         out / f"sub-{sub}_hemi-{h}_desc-myelin.shape.gii")
+            print(f"sub-{sub}: myelin map, 2-98% range {lo}-{hi}", flush=True)
+        else:
+            my = None
     viewer(sub, hemis, tasks, sampled, no_data, out / f"sub-{sub}_desc-3d_viewer.html", my, my_range, rest)
     print(f"sub-{sub}: done ({out})", flush=True)
 
@@ -710,8 +755,18 @@ html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:14px/
 #ruler{position:absolute;inset:0;z-index:1;overflow:hidden;pointer-events:none}
 #ruler i,#rulerLabel,#rulerLine{position:absolute;top:0;left:0}
 #ruler i{width:7px;height:7px;box-sizing:border-box;border:1.25px solid #fff;background:#111;border-radius:50%;margin:-3.5px}
+#ruler i.occluded{opacity:.45}
+#rulerLine.occluded{opacity:.5}
 #rulerLabel{color:#111;background:white;font:500 11px/16px system-ui;font-variant-numeric:tabular-nums;
   box-shadow:0 0 0 .5px #0003;border-radius:10px;padding:1px 6px;white-space:nowrap}
+#rulerLabel:not(:empty)::after{content:" (straight-line)";font-weight:400;color:#555}
+#rulerLabel.occluded{opacity:.72}
+#gizmo{position:absolute;right:12px;bottom:12px;z-index:2;width:88px;height:88px;pointer-events:none;
+  background:rgba(255,255,255,.84);border:1px solid #0002;border-radius:50%;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+#gizmo text{font:700 10px/1 system-ui;text-anchor:middle;dominant-baseline:central;user-select:none}
+#contextLost{position:absolute;inset:0;z-index:4;display:flex;align-items:center;justify-content:center;
+  background:rgba(244,244,242,.92);color:#881717;font:600 15px/1.5 system-ui;padding:24px;text-align:center}
+#contextLost[hidden]{display:none}
 h1{font-size:18px;margin:0 0 2px}
 .sub{color:var(--muted);font-size:12px;margin-bottom:14px}
 label.block{display:block;margin:12px 0 4px;font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
@@ -776,6 +831,7 @@ __LESION_CONTROL__<label class="block">Views</label>
 <p class="note">Volume z-values are averaged over 6 depths between the white and pial surfaces and drawn on the pial surface, the subject's own FreeSurfer reconstruction at full resolution. Volume and surface fits use 5 mm smoothing in 3D and along the cortex respectively, except for the unsmoothed AR(1) fit. Block GLS and run t require coverage in every run. Hatching includes partial run coverage on surface fits. Research maps only. Thresholds are uncorrected and are unsuitable for deciding implant placement. Rest uses the weakest run relative to its own hemisphere. AR(1) exceeded the expected threshold rate in synthetic block tests. These tests assess different effects from the maps. Hatched cortex has no data (outside the analysis mask) or weak BOLD signal (below 40% of this subject's median), mostly from signal loss near the sinuses and skull base: no color there does not mean no activation.</p>
 </div>
 <div id="view"><div id="loading">Loading surfaces…</div>
+<div id="contextLost" role="alert" hidden>WebGL graphics context was lost. Waiting for browser recovery — reload the page if the 3D view does not return.</div>
 <div id="measureBar">
 <button type="button" id="measure" aria-pressed="false" title="Measure straight-line distance between two points">
 <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
@@ -791,6 +847,7 @@ __LESION_CONTROL__<label class="block">Views</label>
 </svg>
 <i id="pointA"></i><i id="pointB"></i><output id="rulerLabel"></output>
 </div>
+<svg id="gizmo" viewBox="0 0 88 88" aria-hidden="true"></svg>
 </div>
 </div>
 <script id="payload" type="application/octet-stream">__DATA__</script>
@@ -798,13 +855,18 @@ __LESION_CONTROL__<label class="block">Views</label>
 <script>__ORBIT__</script>
 <script>
 const META = __META__;
-const DIRS = {Llat:[[-1,0,0],[0,0,1],"LR"], Rlat:[[1,0,0],[0,0,1],"LR"], Lmed:[[1,0,0],[0,0,1],"L"],
-  Rmed:[[-1,0,0],[0,0,1],"R"], top:[[0,0,1],[0,1,0],"LR"], bottom:[[0,0,-1],[0,1,0],"LR"],
-  front:[[0,1,0],[0,0,1],"LR"], back:[[0,-1,0],[0,0,1],"LR"]};
+const DIRS = {Llat:[[-1,0,0],"LR"], Rlat:[[1,0,0],"LR"], Lmed:[[1,0,0],"L"],
+  Rmed:[[-1,0,0],"R"], top:[[0,-1e-3,1],"LR"], bottom:[[0,1e-3,-1],"LR"],
+  front:[[0,1,0],"LR"], back:[[0,-1,0],"LR"]};
 const TYPES = {float32:Float32Array, uint32:Uint32Array, uint8:Uint8Array, int16:Int16Array, uint16:Uint16Array};
 
 async function unpack() {
-  const text = document.getElementById("payload").textContent.trim();
+  if (typeof DecompressionStream === "undefined") {
+    throw new Error("This browser does not support DecompressionStream (gzip). Please open this viewer in a modern browser (Chrome 80+, Edge 80+, Firefox 113+, or Safari 16.4+).");
+  }
+  const payloadEl = document.getElementById("payload");
+  const text = payloadEl.textContent.trim();
+  payloadEl.remove();
   const bin = atob(text);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -813,7 +875,8 @@ async function unpack() {
 }
 
 unpack().then(start).catch(err => {
-  document.getElementById("loading").textContent = "Could not load the surfaces: " + err;
+  const el = document.getElementById("loading");
+  if (el) el.textContent = "Could not load the surfaces: " + (err && err.message ? err.message : err);
 });
 
 function start(buffer) {
@@ -864,6 +927,91 @@ function start(buffer) {
   group.add(marker);
 
   const $ = id => document.getElementById(id);
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const gizmoSvg = $("gizmo");
+  const gizmoAxes = [
+    {label:"R", vec:new THREE.Vector3(1, 0, 0), color:"#c0392b", pos:true},
+    {label:"L", vec:new THREE.Vector3(-1, 0, 0), color:"#c0392b", pos:false},
+    {label:"A", vec:new THREE.Vector3(0, 1, 0), color:"#218838", pos:true},
+    {label:"P", vec:new THREE.Vector3(0, -1, 0), color:"#218838", pos:false},
+    {label:"S", vec:new THREE.Vector3(0, 0, 1), color:"#1f6fb2", pos:true},
+    {label:"I", vec:new THREE.Vector3(0, 0, -1), color:"#1f6fb2", pos:false},
+  ];
+  const gizmoNodes = gizmoAxes.map(ax => {
+    const g = document.createElementNS(SVG_NS, "g");
+    const line = document.createElementNS(SVG_NS, "line");
+    line.setAttribute("x1", "44"); line.setAttribute("y1", "44");
+    line.setAttribute("stroke", ax.color);
+    line.setAttribute("stroke-width", ax.pos ? "2" : "1.1");
+    if (!ax.pos) line.setAttribute("stroke-dasharray", "2 2");
+    const circle = document.createElementNS(SVG_NS, "circle");
+    circle.setAttribute("r", ax.pos ? "8" : "6.8");
+    circle.setAttribute("fill", ax.pos ? ax.color : "#fff");
+    circle.setAttribute("stroke", ax.color);
+    circle.setAttribute("stroke-width", ax.pos ? "1" : "1.3");
+    const text = document.createElementNS(SVG_NS, "text");
+    text.textContent = ax.label;
+    text.setAttribute("fill", ax.pos ? "#fff" : ax.color);
+    g.append(line, circle, text);
+    gizmoSvg.appendChild(g);
+    return {ax, g, line, circle, text, proj:new THREE.Vector3()};
+  });
+  const gizmoCenter = document.createElementNS(SVG_NS, "circle");
+  gizmoCenter.setAttribute("cx", "44"); gizmoCenter.setAttribute("cy", "44");
+  gizmoCenter.setAttribute("r", "2.2"); gizmoCenter.setAttribute("fill", "#444");
+  gizmoSvg.appendChild(gizmoCenter);
+
+  function drawGizmo() {
+    const invQ = camera.quaternion.clone().invert();
+    const cx = 44, cy = 44, r = 27;
+    for (const node of gizmoNodes) {
+      node.proj.copy(node.ax.vec).applyQuaternion(invQ);
+      const sx = cx + node.proj.x * r;
+      const sy = cy - node.proj.y * r;
+      node.line.setAttribute("x2", sx.toFixed(1));
+      node.line.setAttribute("y2", sy.toFixed(1));
+      node.circle.setAttribute("cx", sx.toFixed(1));
+      node.circle.setAttribute("cy", sy.toFixed(1));
+      node.text.setAttribute("x", sx.toFixed(1));
+      node.text.setAttribute("y", sy.toFixed(1));
+      const depth = node.proj.z;
+      const alpha = depth >= 0 ? 1 : Math.max(0.38, 0.85 + 0.47 * depth);
+      node.g.setAttribute("opacity", alpha.toFixed(2));
+    }
+    const ordered = [...gizmoNodes].sort((a, b) => a.proj.z - b.proj.z);
+    for (const node of ordered) {
+      if (node.proj.z < 0) gizmoSvg.appendChild(node.g);
+    }
+    gizmoSvg.appendChild(gizmoCenter);
+    for (const node of ordered) {
+      if (node.proj.z >= 0) gizmoSvg.appendChild(node.g);
+    }
+  }
+
+  let contextLost = false, disposed = false, drawRaf = 0, recolorRaf = 0;
+  const onContextLost = e => {
+    e.preventDefault();
+    contextLost = true;
+    queued = false;
+    if (drawRaf) { cancelAnimationFrame(drawRaf); drawRaf = 0; }
+    $("contextLost").hidden = false;
+  };
+  const onContextRestored = () => {
+    contextLost = false;
+    $("contextLost").hidden = true;
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.setClearColor(0xf4f4f2);
+    for (const d of Object.values(hemis)) {
+      d.attr.needsUpdate = true;
+      d.mesh.geometry.attributes.position.needsUpdate = true;
+      if (d.mesh.geometry.attributes.normal) d.mesh.geometry.attributes.normal.needsUpdate = true;
+      if (d.mesh.geometry.index) d.mesh.geometry.index.needsUpdate = true;
+    }
+    resize();
+    draw();
+  };
+  renderer.domElement.addEventListener("webglcontextlost", onContextLost, false);
+  renderer.domElement.addEventListener("webglcontextrestored", onContextRestored, false);
   const taskSel = $("task"), selA = $("condA"), selB = $("condB");
   META.tasks.forEach((t, i) => taskSel.add(new Option(t.title, i)));
   if (META.rest) taskSel.add(new Option("Resting-state FC (hcprest)", "rest"));
@@ -946,14 +1094,17 @@ function start(buffer) {
   const lut = META.lut;
   let picked = null;
 
+  const fmtScale = (v, rs) => rs ? v.toFixed(2) : v.toFixed(1).replace(/\.0$/, "");
+
   function version() {
     if (isMyelin() || isRest()) {
       for (const r of document.querySelectorAll("input[name=version]")) r.disabled = true;
       return null;
     }
     const m = pair();
-    const want = document.querySelector("input[name=version]:checked").value;
-    const shown = want in m.versions ? want : ("block" in m.versions ? "block" : Object.keys(m.versions)[0]);
+    const checked = document.querySelector("input[name=version]:checked");
+    const want = checked ? checked.value : null;
+    const shown = want && want in m.versions ? want : ("block" in m.versions ? "block" : Object.keys(m.versions)[0]);
     for (const r of document.querySelectorAll("input[name=version]")) {
       r.disabled = !(r.value in m.versions);
       r.checked = r.value === shown;  // the checked button always names the map on screen
@@ -968,7 +1119,7 @@ function start(buffer) {
   }
 
   function myelinColor() {
-    const [lo, hi] = META.myelin.range, mlut = META.myelin.lut;
+    const [lo, hi] = META.myelin.range, mlut = META.myelin.lut, span = hi > lo ? hi - lo : 1;
     for (const id of ["thr", "vmax", "hatch"]) $(id).disabled = true;
     $("t0").textContent = lo.toFixed(2);
     $("t1").textContent = hi.toFixed(2);
@@ -976,7 +1127,7 @@ function start(buffer) {
       const m = arr(META.myelin.hemis[h]), c = d.colors, g = d.gray;
       for (let i = 0; i < g.length; i++) {
         if (m[i] === 0) { const gi = g[i] / 255; c[3*i] = c[3*i+1] = c[3*i+2] = gi; continue; }
-        const k = Math.max(0, Math.min(255, Math.round(((m[i] - 1) / 1000 - lo) / (hi - lo) * 255)));
+        const k = Math.max(0, Math.min(255, Math.round(((m[i] - 1) / 1000 - lo) / span * 255)));
         c[3*i] = mlut[k][0] / 255; c[3*i+1] = mlut[k][1] / 255; c[3*i+2] = mlut[k][2] / 255;
       }
       d.attr.needsUpdate = true;
@@ -990,15 +1141,17 @@ function start(buffer) {
   }
 
   function recolor() {
+    if (recolorRaf) { cancelAnimationFrame(recolorRaf); recolorRaf = 0; }
     if (isMyelin()) { version(); return myelinColor(); }
     for (const id of ["thr", "vmax", "hatch"]) $(id).disabled = false;
     $("cbarMid").textContent = "0";
     const rs = isRest();
     const thr = +$("thr").value, vmax = +$("vmax").value, v = version();
+    const vtxt = fmtScale(vmax, rs);
     $("thrv").textContent = rs ? thr.toFixed(2) : thr.toFixed(1);
-    $("vmaxv").textContent = rs ? vmax.toFixed(2) : vmax.toFixed(1);
-    $("t0").textContent = "-" + (rs ? vmax.toFixed(2) : vmax.toFixed(0));
-    $("t1").textContent = "+" + (rs ? vmax.toFixed(2) : vmax.toFixed(0));
+    $("vmaxv").textContent = vtxt;
+    $("t0").textContent = "-" + vtxt;
+    $("t1").textContent = "+" + vtxt;
     const hatch = $("hatch").checked, scale = rs ? 1 / 1000 : pair().sign / 100;
     const seed = rs ? restSeed() : null;
     for (const [h, d] of Object.entries(hemis)) {
@@ -1030,25 +1183,46 @@ function start(buffer) {
     draw();
   }
 
+  function scheduleRecolor() {
+    if (!isMyelin()) {
+      const rs = isRest(), thr = +$("thr").value, vmax = +$("vmax").value, vtxt = fmtScale(vmax, rs);
+      $("thrv").textContent = rs ? thr.toFixed(2) : thr.toFixed(1);
+      $("vmaxv").textContent = vtxt;
+      $("t0").textContent = "-" + vtxt;
+      $("t1").textContent = "+" + vtxt;
+    }
+    if (recolorRaf) return;
+    recolorRaf = requestAnimationFrame(() => {
+      recolorRaf = 0;
+      if (!disposed) recolor();
+    });
+  }
+
   __LESION_FUNCTION__function drawColorbar(thr, vmax) {
     const ctx = $("cbar").getContext("2d");
     const img = ctx.createImageData(256, 1);
+    const saturatedOnly = thr >= vmax;
     for (let x = 0; x < 256; x++) {
-      const z = (x / 255) * 2 * vmax - vmax;
-      const k = Math.round((z + vmax) / (2 * vmax) * 255);
-      const col = Math.abs(z) > thr ? lut[k] : [200, 200, 200];
+      let col;
+      if (saturatedOnly) {
+        col = x < 8 ? lut[0] : (x > 247 ? lut[255] : [200, 200, 200]);
+      } else {
+        const z = (x / 255) * 2 * vmax - vmax;
+        const k = Math.round((z + vmax) / (2 * vmax) * 255);
+        col = Math.abs(z) > thr ? lut[k] : [200, 200, 200];
+      }
       img.data.set([col[0], col[1], col[2], 255], 4 * x);
     }
     ctx.putImageData(img, 0, 0);
   }
 
   function setView(name) {
-    const [dir, up, shown] = DIRS[name];
+    const [dir, shown] = DIRS[name];
     $("showL").checked = shown.includes("L");
     $("showR").checked = shown.includes("R");
     visibility();
-    camera.up.set(...up);
-    camera.position.set(...dir).multiplyScalar(radius / Math.tan(Math.PI * 15 / 180) * 0.8);
+    camera.up.set(0, 0, 1);
+    camera.position.set(...dir).normalize().multiplyScalar(radius / Math.tan(Math.PI * 15 / 180) * 0.8);
     controls.target.set(0, 0, 0);
     controls.update();
     draw();
@@ -1057,6 +1231,11 @@ function start(buffer) {
   function visibility() {
     hemis.L.mesh.visible = $("showL").checked;
     hemis.R.mesh.visible = $("showR").checked;
+    if (endpoints.length === 1 && !endpoints[0].mesh.visible) {
+      endpoints.length = 0;
+      updateMeasure();
+      return;
+    }
     draw();
   }
 
@@ -1071,6 +1250,7 @@ function start(buffer) {
     const names = {block:"Block GLS · surface", blockVolume:"Block GLS · volume", runT:"Run t · surface", smoothed:"AR(1) · volume", surface:"AR(1) · surface", unsmoothed:"AR(1) · unsmoothed"};
     if (medial) {
       lines.push("<b>medial wall</b> (not cortex)");
+      __LESION_MEDIAL_PICK__
     } else {
       if (isRest()) {
         const rv = arr(restSeed().hemis[h])[i];
@@ -1091,8 +1271,9 @@ function start(buffer) {
         lines.push(m === 0 ? "myelin: medial wall" : `myelin (T1w/T2w): <b>${((m - 1) / 1000).toFixed(2)}</b> × median`);
       }
       if (isWeak) lines.push("<b>weak BOLD signal</b> here (below 40% of the median): a missing response may be signal loss");
+      __LESION_PICK__
     }
-    __LESION_PICK__$("readout").innerHTML = lines.join("<br>");
+    $("readout").innerHTML = lines.join("<br>");
   }
 
   // Both meshes use the same native T1w millimetres. Keep the exact triangle
@@ -1108,8 +1289,13 @@ function start(buffer) {
     $("measureHint").textContent = ["Pick first point", "Pick second point", ""][n];
     if (n === 2) {
       const mm = endpoints[0].point.distanceTo(endpoints[1].point);
-      $("rulerLabel").textContent = mm < 50 ? mm.toFixed(1) + " mm" : (mm / 10).toFixed(2) + " cm";
+      const text = mm < 50 ? mm.toFixed(1) + " mm" : (mm / 10).toFixed(2) + " cm";
+      const lbl = $("rulerLabel");
+      lbl.textContent = text;
+      lbl.title = `${mm.toFixed(1)} mm (straight-line)`;
+      lbl.setAttribute("aria-label", `${mm.toFixed(1)} mm (straight-line)`);
     }
+    occCacheKey = "";
     draw();
   }
   $("measure").addEventListener("click", () => {
@@ -1122,6 +1308,37 @@ function start(buffer) {
     endpoints.length = 0;
     updateMeasure();
   });
+  function onKeyDown(e) {
+    if (e.key === "Escape" && measuring) {
+      measuring = false;
+      if (endpoints.length === 1) endpoints.length = 0;
+      marker.visible = !!picked;
+      updateMeasure();
+    }
+  }
+  window.addEventListener("keydown", onKeyDown);
+
+  const occRay = new THREE.Raycaster();
+  const occCamPos = new THREE.Vector3();
+  const occDir = new THREE.Vector3();
+  let occCacheKey = "";
+  let occCacheVal = [false, false];
+
+  function isPointOccluded(worldPt) {
+    camera.getWorldPosition(occCamPos);
+    occDir.copy(worldPt).sub(occCamPos);
+    const dist = occDir.length();
+    if (dist <= 1.0) return false;
+    occDir.divideScalar(dist);
+    occRay.set(occCamPos, occDir);
+    occRay.near = 0.01;
+    occRay.far = dist - 0.8;
+    for (const d of Object.values(hemis)) {
+      if (!d.mesh.visible) continue;
+      if (occRay.intersectObject(d.mesh, false).length > 0) return true;
+    }
+    return false;
+  }
 
   // Project after rendering, when Three.js has updated the camera and mesh
   // matrices. CSS pixels keep the cap and label sizes fixed while zooming.
@@ -1133,17 +1350,32 @@ function start(buffer) {
     const [start, end] = endpoints.map(({mesh, point}) => point.clone().applyMatrix4(mesh.matrixWorld));
     const a = start.clone().project(camera), b = end && end.clone().project(camera);
     if ([a,b].some(p => p && Math.abs(p.z) > 1)) { layer.hidden = true; return; }
+    const camKey = camera.matrixWorldInverse.elements.map(v => v.toFixed(4)).join(",")
+      + "|" + (hemis.L.mesh.visible ? 1 : 0) + (hemis.R.mesh.visible ? 1 : 0)
+      + "|" + endpoints.map(e => `${e.point.x.toFixed(2)},${e.point.y.toFixed(2)},${e.point.z.toFixed(2)}`).join(";");
+    if (camKey !== occCacheKey) {
+      occCacheKey = camKey;
+      occCacheVal = [isPointOccluded(start), end ? isPointOccluded(end) : false];
+    }
+    const [occA, occB] = occCacheVal;
     function place(p, id) {
       p.x = (1 + p.x) * w / 2;
       p.y = (1 - p.y) * h / 2;
       $(id).style.transform = `translate(${p.x}px,${p.y}px)`;
     }
     place(a, "pointA");
+    $("pointA").classList.toggle("occluded", occA);
     const line = $("rulerLine"), label = $("rulerLabel");
     $("pointB").hidden = label.hidden = !b;
     line.style.display = b ? "" : "none";
     if (!b) return;
     place(b, "pointB");
+    $("pointB").classList.toggle("occluded", occB);
+    const segOccluded = occA || occB;
+    line.classList.toggle("occluded", segOccluded);
+    label.classList.toggle("occluded", segOccluded);
+    if (segOccluded) line.setAttribute("stroke-dasharray", "5 4");
+    else line.removeAttribute("stroke-dasharray");
     const dx = b.x - a.x, dy = b.y - a.y;
     const length = Math.hypot(dx, dy), angle = Math.atan2(dy, dx);
     // Place ticks along the 3D chord before projection. Skip fine divisions
@@ -1164,7 +1396,7 @@ function start(buffer) {
     ticks.setAttribute("transform", `translate(${a.x} ${a.y}) rotate(${angle*180/Math.PI})`);
     // Keep the text upright. Lift the label clear of short or foreshortened spans.
     const tilt = dx < 0 ? angle + Math.PI : angle;
-    const lift = length < 88 ? -17 : 0;
+    const lift = length < 155 ? -17 : 0;
     label.style.transform = `translate(${(a.x+b.x)/2}px,${(a.y+b.y)/2}px) translate(-50%,-50%) rotate(${tilt}rad) translateY(${lift}px)`;
   }
 
@@ -1222,22 +1454,52 @@ function start(buffer) {
 
   let queued = false;
   function draw() {
-    if (queued) return;
+    if (queued || disposed || contextLost) return;
     queued = true;
-    requestAnimationFrame(() => {
+    drawRaf = requestAnimationFrame(() => {
+      drawRaf = 0;
       queued = false;
+      if (disposed || contextLost) return;
       renderer.render(scene, camera);
+      drawGizmo();
       drawRuler();
     });
   }
+
+  function cleanup() {
+    if (disposed) return;
+    disposed = true;
+    queued = false;
+    if (drawRaf) { cancelAnimationFrame(drawRaf); drawRaf = 0; }
+    if (recolorRaf) { cancelAnimationFrame(recolorRaf); recolorRaf = 0; }
+    window.removeEventListener("resize", resize);
+    window.removeEventListener("keydown", onKeyDown);
+    renderer.domElement.removeEventListener("webglcontextlost", onContextLost, false);
+    renderer.domElement.removeEventListener("webglcontextrestored", onContextRestored, false);
+    controls.dispose();
+    for (const d of Object.values(hemis)) {
+      d.mesh.geometry.dispose();
+      d.mesh.material.dispose();
+    }
+    marker.geometry.dispose();
+    marker.material.dispose();
+    renderer.dispose();
+    if (typeof renderer.forceContextLoss === "function") {
+      try { renderer.forceContextLoss(); } catch (_) {}
+    }
+  }
+  window.addEventListener("pagehide", cleanup);
+  window.addEventListener("beforeunload", cleanup);
 
   // The all-participants page (derivatives/reports/viewer.html) shows this page in a frame. When
   // the participant is switched it asks the page on screen for its settings and hands them to the
   // next one, so the task, conditions, threshold and camera stay the same.
   function getState() {
-    return {task:isMyelin() ? "myelin" : (isRest() ? "rest" : task().title), a:selA.value, b:selB.value,
-      version:document.querySelector("input[name=version]:checked").value,
+    const checked = document.querySelector("input[name=version]:checked");
+    return {task:isMyelin() ? "myelin" : (isRest() ? "rest" : (task() ? task().title : null)), a:selA.value, b:selB.value,
+      version:checked ? checked.value : null,
       thr:$("thr").value, vmax:$("vmax").value, hatch:$("hatch").checked, L:$("showL").checked, R:$("showR").checked,
+      lesion:$("lesion") ? $("lesion").checked : null,
       camera:{position:camera.position.toArray(), up:camera.up.toArray(), target:controls.target.toArray()}};
   }
 
@@ -1254,7 +1516,13 @@ function start(buffer) {
         before = {a:s.a, b:s.b};
       }
     }
-    for (const r of document.querySelectorAll("input[name=version]")) r.checked = r.value === s.version;
+    const radios = [...document.querySelectorAll("input[name=version]")];
+    for (const r of radios) r.checked = r.value === s.version;
+    const checked = document.querySelector("input[name=version]:checked");
+    if (!checked || checked.disabled) {
+      const fallback = radios.find(r => !r.disabled) || radios[0];
+      if (fallback) fallback.checked = true;
+    }
     const sourceMode = ["rest", "myelin"].includes(s.task) ? s.task : "task";
     const destinationMode = scaleMode();
     setScaleMode(destinationMode);
@@ -1263,12 +1531,18 @@ function start(buffer) {
       $("vmax").value = s.vmax;
     }
     $("hatch").checked = s.hatch;
+    if ($("lesion") && typeof s.lesion === "boolean") $("lesion").checked = s.lesion;
     $("showL").checked = s.L;
     $("showR").checked = s.R;
     visibility();
-    camera.up.fromArray(s.camera.up);
+    camera.up.set(0, 0, 1);
     camera.position.fromArray(s.camera.position);
     controls.target.fromArray(s.camera.target);
+    const off = camera.position.clone().sub(controls.target);
+    const dist = off.length();
+    if (dist > 0 && Math.hypot(off.x, off.y) < 1e-6 * dist) {
+      camera.position.y += (off.z >= 0 ? -1e-3 : 1e-3) * dist;
+    }
     controls.update();
     recolor();
   }
@@ -1284,8 +1558,10 @@ function start(buffer) {
   selB.addEventListener("change", () => sideChanged(selB));
   $("swap").addEventListener("click", swap);
   for (const r of document.querySelectorAll("input[name=version]")) r.addEventListener("change", recolor);
-  $("thr").addEventListener("input", recolor);
-  $("vmax").addEventListener("input", recolor);
+  $("thr").addEventListener("input", scheduleRecolor);
+  $("vmax").addEventListener("input", scheduleRecolor);
+  $("thr").addEventListener("change", recolor);
+  $("vmax").addEventListener("change", recolor);
   $("showL").addEventListener("change", visibility);
   $("showR").addEventListener("change", visibility);
   $("hatch").addEventListener("change", recolor);
@@ -1309,7 +1585,8 @@ LESION_JS = {
         '<p class="note">Lesion: __SOURCE__ stroke lesion mask projected across the white-pial ribbon. Its '
         'purple cross-hatching differs from the gray hatching of no data or weak BOLD signal.</p>\n'),
     "__LESION_PAINT__": "paintLesion();\n    ",
-    "__LESION_PICK__": 'lines.push(`Lesion: <b>${(hemis[h].weak[i] & 8) ? "yes" : "no"}</b>`);\n    ',
+    "__LESION_PICK__": 'lines.push(`Lesion: <b>${(hemis[h].weak[i] & 8) ? "yes" : "no"}</b>`);\n      ',
+    "__LESION_MEDIAL_PICK__": 'lines.push("Lesion: n/a (medial wall)");\n      ',
     "__LESION_EVENTS__": '$("lesion").addEventListener("change", recolor);\n  ',
     "__LESION_FUNCTION__": """function paintLesion() {  // bit 3 of the flags: purple tint with stripes in the other diagonal
     if (!$("lesion").checked) return;
@@ -1330,7 +1607,8 @@ LESION_JS = {
 
 
 def main():
-    warnings.filterwarnings("ignore")
+    warnings.filterwarnings("ignore", category=FutureWarning, module=r"^(nilearn|nibabel|matplotlib)\b")
+    warnings.filterwarnings("ignore", category=DeprecationWarning, module=r"^(nilearn|nibabel|matplotlib)\b")
     subjects = [s.removeprefix("sub-") for s in sys.argv[1:]] or sorted(
         p.name[4:] for p in (fl.ROOT / "rawdata").glob("sub-*") if p.is_dir())
     for sub in subjects:

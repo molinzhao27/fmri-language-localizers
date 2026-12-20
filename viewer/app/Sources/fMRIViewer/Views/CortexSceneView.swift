@@ -270,8 +270,8 @@ final class CorticalSCNView: SCNView {
     }
 
     // Clamp zoom between close-up inspection and a distant overview.
-    private func zoom(_ factor: Double) {
-        let minDistance = snapshot?.camera?.focus == nil ? radius * 0.95 : 15
+    func zoom(_ factor: Double) {
+        let minDistance = snapshot?.camera?.focus == nil ? max(20, radius * 0.25) : 15
         orbitDistance = min(max(orbitDistance * factor, minDistance), 1600)
         applyCamera()
     }
@@ -336,17 +336,26 @@ final class CorticalSCNView: SCNView {
     // Screen-space hit test for TMS target pins, skipping pins occluded by the mesh.
     private func targetPin(at point: CGPoint, in snapshot: SceneSnapshot) -> TargetPlan? {
         guard snapshot.tmsMode, !markers.targetRoot.isHidden else { return nil }
+        let skinOnly = snapshot.surface == .skin
+        guard !skinOnly || !skinNode.isHidden else { return nil }
         let camera = projection
         var best: (target: TargetPlan, distance: CGFloat, depth: Double)?
         for target in snapshot.targets {
-            let anchor = target.markerRAS.vector
+            let anchor: SIMD3<Double>
+            if skinOnly {
+                guard target.pick.isOriented, target.pick.validDepthMM != nil,
+                      let scalp = target.pick.scalpRAS, scalp.isPoint else { continue }
+                anchor = scalp.vector
+            } else {
+                anchor = target.markerRAS.vector
+            }
             guard let p = camera.project(anchor), bounds.contains(p) else { continue }
             let distance = hypot(p.x - point.x, p.y - point.y)
             let active = target.id == snapshot.selectedTarget
             guard distance <= (active ? 13 : 11) else { continue }
             let depth = simd_distance(camera.origin, anchor)
             if let obstruction = snapshot.meshes.intersect(camera.ray(at: p), hemispheres: snapshot.hemispheres,
-                                                         skinOnly: false), obstruction.hit.t + (active ? 1.35 : 1.1) < depth {
+                                                         skinOnly: skinOnly), obstruction.hit.t + (active ? 1.35 : 1.1) < depth {
                 continue
             }
             if let best, distance > best.distance || (distance == best.distance && depth >= best.depth) { continue }
@@ -361,11 +370,11 @@ final class CorticalSCNView: SCNView {
               state.meshes?.id == snapshot.meshes.id, state.tmsMode == snapshot.tmsMode,
               state.measuring == snapshot.measuring, state.placingLandmark == snapshot.placingLandmark else { return }
         let placing = snapshot.placingLandmark != nil
-        guard placing ? !skinNode.isHidden : !cortexRootNode.isHidden else { return }
         if !placing, !snapshot.measuring, let target = targetPin(at: point, in: snapshot) {
-            state.selectTarget(target.id)
+            state.selectTarget(target.id, focusSurface: snapshot.surface != .skin)
             return
         }
+        guard placing ? !skinNode.isHidden : !cortexRootNode.isHidden else { return }
         guard let result = snapshot.meshes.intersect(projection.ray(at: point), hemispheres: snapshot.hemispheres,
                                                      skinOnly: placing) else { return }
         let hit = result.hit

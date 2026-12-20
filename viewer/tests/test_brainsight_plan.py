@@ -5,6 +5,7 @@ import errno
 import json
 import plistlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -645,3 +646,83 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(raw["summary"]["lesion_overrides"], ["DRAFT_01_L-precentral"])
         self.assertEqual(raw["summary"]["overrides"], [])
         self.assertTrue(raw["selection"][0]["allow_lesion_proximity"])
+
+    def test_reuse_landmarks_rejects_empty_and_preserves_auto_provenance(self):
+        from argparse import Namespace
+        from brainsight_demo import cmd_demo
+        from brainsight_head import DETECTOR_VERSION
+
+        # 1. Empty landmarks in a matching plan.json must be rejected by restore().
+        s = self.study()
+        empty_plan = self.root / "empty_landmarks.json"
+        empty_plan.write_text(json.dumps({"subject": "X", "t1_sha256": s.refhash, "landmarks": []}))
+        with self.assertRaisesRegex(ValueError, "incomplete, unverified or invalid"):
+            bp.restore(s, empty_plan)
+
+        # 2. Auto landmarks saved in a prior plan.json keep source="auto" and detector_version.
+        demo_dir = self.root / "demo_reuse"
+        info = cmd_demo(Namespace(out=str(demo_dir)))
+        deriv = Path(info["derivatives_root"])
+        demo_study = bp.Study("DEMO", deriv)
+        demo_study.select(bp.DEFAULT_MAP)
+        verified_auto = [dict(row, verified=True) for row in demo_study.head.proposals["landmarks"]]
+        self.assertTrue(all(row["source"] == "auto" for row in verified_auto))
+        item = demo_study.draft("L-precentral", 3.1, size=1)
+        prior_out = bp.export(demo_study, [item], verified_auto, self.root / "prior_auto", native=False)
+        prior_plan = prior_out / "plan.json"
+
+        restored = bp.restore(demo_study, prior_plan)
+        self.assertEqual(set(restored.keys()), set(bp.LANDMARKS))
+        for row in restored.values():
+            self.assertEqual(row["source"], "auto")
+            self.assertEqual(row["detector_version"], DETECTOR_VERSION)
+
+        reused_out = self.root / "reused_auto"
+        run = subprocess.run(
+            [sys.executable, bp.__file__, "DEMO", "--derivatives", str(deriv),
+             "--region", "L-precentral", "--size", "1", "--images-only",
+             "--reuse-landmarks", str(prior_plan), "--out", str(reused_out)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        reused = json.loads((reused_out / "plan.json").read_text())
+        self.assertEqual(len(reused["landmarks"]), 4)
+        for lm in reused["landmarks"]:
+            self.assertEqual(lm["source"], "auto")
+            self.assertEqual(lm["detector_version"], DETECTOR_VERSION)
+            self.assertTrue(lm["verified"] and lm["confirmed"])
+
+    def test_export_enforces_private_permissions_and_picker_window_guard(self):
+        import brainsight_picker as picker
+
+        s = self.study()
+        item = s.draft("L-precentral", 3.1, size=1)
+        out = bp.export(s, [item], [], self.root / "private_out", native=False)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o700)
+        for p in out.iterdir():
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600, p.name)
+        zip_path = out.with_suffix(".zip")
+        self.assertEqual(stat.S_IMODE(zip_path.stat().st_mode), 0o600)
+        with zipfile.ZipFile(zip_path) as zf:
+            for info in zf.infolist():
+                mode = (info.external_attr >> 16) & 0o777
+                self.assertEqual(mode, 0o600, info.filename)
+
+        # Verify write_checksums sets 0o700 on Relink.command and 0o600 on data files.
+        native_dir = self.root / "native_perms"
+        native_dir.mkdir(mode=0o755)
+        (native_dir / "DRAFT.bsproj").write_bytes(b"sqlite")
+        (native_dir / "DRAFT.bsproj").chmod(0o644)
+        (native_dir / "sub-X_T1w.nii").write_bytes(b"nifti")
+        (native_dir / "sub-X_T1w.nii").chmod(0o644)
+        bp.write_checksums(native_dir)
+        self.assertEqual(stat.S_IMODE(native_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((native_dir / "Relink.command").stat().st_mode), 0o700)
+        for name in ("DRAFT.bsproj", "sub-X_T1w.nii", "SHA256SUMS"):
+            self.assertEqual(stat.S_IMODE((native_dir / name).stat().st_mode), 0o600, name)
+
+        # Verify picker.render guards study.window <= 0 without division by zero.
+        s.window = 0.0
+        img, box = picker.render(s, [32, 32, 32], VIEWS[0], 128, 128)
+        self.assertEqual(img.size, (128, 128))
+        self.assertGreater(s.window, 0.0)

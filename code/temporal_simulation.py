@@ -1,6 +1,7 @@
 """Known-null and injected-signal checks using actual run designs, synthetic time series only."""
 
 import argparse
+from functools import lru_cache
 
 import firstlevel as fl
 import numpy as np
@@ -19,6 +20,7 @@ SCENARIOS = [
     "variable_blocks",
     "heterogeneous_AR",
     "unequal_blocks",
+    "unequal_blocks_hetero",
     "shared_condition",
     "shared_visit",
 ]
@@ -28,27 +30,50 @@ SEED = 379421
 INJECTION = 0.5
 
 
+@lru_cache(maxsize=64)
+def _ar1_cholesky(n, rho):
+    lag = np.abs(np.subtract.outer(np.arange(n), np.arange(n)))
+    return np.linalg.cholesky(rho**lag)
+
+
+@lru_cache(maxsize=64)
+def _mixed_cholesky(n):
+    lag = np.abs(np.subtract.outer(np.arange(n), np.arange(n)))
+    return np.linalg.cholesky(0.64 * np.eye(n) + 0.36 * 0.85**lag)
+
+
 # Generate synthetic time series for a given autocorrelation or block-variability scenario.
 def simulate(r, scenario, rng, n):
-    lag = np.abs(np.subtract.outer(np.arange(r.n), np.arange(r.n)))
     u = rng.standard_normal((r.n, n))
     if scenario == "white":
         return u
     if scenario == "mixed":
-        cov = 0.64 * np.eye(r.n) + 0.36 * 0.85**lag
-        return np.linalg.cholesky(cov) @ u
+        return _mixed_cholesky(r.n) @ u
     if scenario == "heterogeneous_AR":
         for j, rho in enumerate([0.1, 0.7]):
-            u[:, j::2] = np.linalg.cholesky(rho**lag) @ u[:, j::2]
+            u[:, j::2] = _ar1_cholesky(r.n, rho) @ u[:, j::2]
         return u
-    y = np.linalg.cholesky(0.4**lag) @ u
-    if scenario in ("variable_blocks", "unequal_blocks"):
+    y = _ar1_cholesky(r.n, 0.4) @ u
+    if scenario in ("variable_blocks", "unequal_blocks", "unequal_blocks_hetero"):
         noise = 0.5 * rng.standard_normal((r.b.shape[1], n))
-        if scenario == "unequal_blocks":
-            # Stress failure of a common block variance. Inflate response variation
-            # on blocks overlapping the first contrast's positive canonical column.
-            signal = r.x @ r.c[0]
-            noise[(r.b.T @ signal) / (r.b * r.b).sum(0) > 0.5] *= 3
+        if scenario in ("unequal_blocks", "unequal_blocks_hetero"):
+            # Stress failure of a common block variance. Normalize signal by r.c[0].max()
+            # so fractional contrasts (e.g. (a + b + c)/3 - (d + e)/2) still select positive blocks.
+            pos_scale = float(np.max(r.c[0]))
+            if pos_scale <= 0:
+                raise ValueError("Contrast has no positive weight for unequal_blocks scenario")
+            signal = (r.x @ r.c[0]) / pos_scale
+            selected = (r.b.T @ signal) / (r.b * r.b).sum(0) > 0.5
+            if not np.any(selected):
+                raise ValueError("No blocks selected in unequal_blocks scenario")
+            if scenario == "unequal_blocks":
+                noise[selected] *= 3
+            else:
+                # Spatially heterogeneous block-variance imbalance: complementary halves inflate
+                # opposite block subsets so a single pooled condition variance cannot match all sites.
+                noise[selected, 0::2] *= 3
+                if np.any(~selected):
+                    noise[~selected, 1::2] *= 3
         y += r.b @ noise
     if scenario == "shared_condition":
         # A run-specific shift shared by every block of one condition lies
@@ -75,15 +100,20 @@ def run(sub, task, n=N_TEST):
             y = simulate(r, scenario, rng, n)
             c = r.c[0]
             if scenario == "shared_visit":
-                # The same random deviation recurs in every run of one visit.
-                # A single-visit task cannot separate it from a stable response.
-                cols = np.flatnonzero(c)
-                if r.visit not in visit_effects:
-                    visit_effects[r.visit] = [rng.normal(0, 0.3, (len(cols), k)) for k in (N_TRAIN, n)]
-                for signals, shifts in zip((train, y), visit_effects[r.visit]):
-                    signals += r.x[:, cols] @ shifts
-            W, _ = tm.whitening(r.x, train, r.groups.values())
-            op = tm.operators(r.x, r.b, c, W)
+                # The same random deviation recurs in every run of one visit, keyed by
+                # (visit, column name) so differing column order across runs still aligns.
+                col_names = getattr(r, "x_cols", [str(i) for i in range(r.x.shape[1])])
+                for col in np.flatnonzero(c):
+                    key = (r.visit, col_names[col])
+                    if key not in visit_effects:
+                        visit_effects[key] = (
+                            rng.normal(0, 0.3, size=N_TRAIN),
+                            rng.normal(0, 0.3, size=n),
+                        )
+                    train += r.x[:, col, None] * visit_effects[key][0]
+                    y += r.x[:, col, None] * visit_effects[key][1]
+            W, _ = tm.whitening(r.x, train, r.groups.values(), tr=r.tr)
+            op = tm.operators(r.x, r.b, c, W, r.groups.values())
             fits.append(tm.fit(op, y))
             # The added signal is in the model space and leaves the residual scale unchanged.
             injected = y[:, :30] + (r.x @ c)[:, None] * INJECTION / (c @ c)

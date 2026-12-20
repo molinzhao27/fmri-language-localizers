@@ -69,18 +69,53 @@ def _pack(study, out_root):
     for p in study.inputs:
         _pack_from_deriv(p)
 
-    # 2. Cortical surfaces (pial, midthickness, white)
+    # 2. Cortical surfaces, sulcal shading, and cortex masks (pial, midthickness, white, sulc, cortex)
     for hemi in ("L", "R"):
-        for kind in ("pial", "midthickness", "white"):
+        for kind in ("pial", "midthickness", "white", "sulc", "cortex"):
             sp = sources.find_surface_file(deriv, study.subject, hemi, kind, study.anat_session)
             if sp is not None:
                 _pack_from_deriv(sp)
 
-    # 3. Firstlevel pooled volume z-maps + per-run z-maps
+    # 2b. Surface metrics (myelin, boldSignal, restSignal) and per-task coverage masks
+    for hemi in ("L", "R"):
+        for kind in ("myelin", "boldSignal", "restSignal"):
+            mp = sources.metric_path(study, hemi, kind)
+            if mp.is_file():
+                _pack_from_deriv(mp)
+
+    surface_dir = deriv / "surface" / sub
+    if surface_dir.is_dir():
+        for cov in sorted(surface_dir.glob(f"{sub}_task-*_desc-coverage.npz")):
+            if cov.is_file():
+                _pack_from_deriv(cov)
+
+    # 3. Firstlevel pooled volume z-maps + per-run z-maps + all task_versions maps & GLS runs.npz
     for key, p in sorted(study.maps.items()):
         _pack_from_deriv(p)
         for run in sources.run_files(p):
             _pack_from_deriv(run)
+
+    for key, versions in sorted(study.task_versions.items()):
+        for version, source in versions.items():
+            if isinstance(source, tuple):
+                for p in source:
+                    _pack_from_deriv(p)
+            else:
+                _pack_from_deriv(source)
+                for run in sources.run_files(source):
+                    _pack_from_deriv(run)
+                if version == "blockVolume":
+                    runs_npz = source.parent / "runs.npz"
+                    if runs_npz.is_file():
+                        _pack_from_deriv(runs_npz)
+
+    vol_root = deriv / "firstlevel" / sub / "temporal" / "volume"
+    if vol_root.is_dir():
+        for task_dir in sorted(vol_root.iterdir()):
+            if task_dir.is_dir():
+                runs_npz = task_dir / "runs.npz"
+                if runs_npz.is_file():
+                    _pack_from_deriv(runs_npz)
 
     # 4. Firstlevel surface z-maps (if present)
     for p_l, p_r in study.surface_maps.values():
@@ -119,6 +154,7 @@ def _pack(study, out_root):
             "Anatomy changed while packing. Reload.")
     manifest_path = out_root / "MANIFEST.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    manifest_path.chmod(0o600)
 
     return {
         "subject": study.subject,

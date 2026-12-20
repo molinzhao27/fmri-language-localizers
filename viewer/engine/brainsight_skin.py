@@ -90,10 +90,12 @@ def head_mask(t1, brain):
     if med <= 0:
         return Envelope(brain.copy(), 0., 0., False, ())
     # The mode of the low-intensity magnitude histogram estimates Rician sigma.
+    # Guard against background-zeroed T1 scans where exact zeros dominate air voxels.
     sample = t1[::2, ::2, ::2]
-    low = sample[(sample > 0) & (sample < .1 * med)]
+    bg = sample[sample < .1 * med]
+    low = bg[bg > 0]
     sigma = 0.
-    if low.size > 1000:
+    if low.size > 1000 and float(np.mean(bg == 0)) < .75:
         hist, bins = np.histogram(low, bins=100, range=(0., .1 * med))
         k = int(np.argmax(ndi.gaussian_filter1d(hist.astype(float), 1.5)))
         sigma = float(.5 * (bins[k] + bins[k + 1]))
@@ -125,7 +127,7 @@ def head_mask(t1, brain):
     # Close gaps at half resolution to build a solid inner core, then seal at full resolution.
     t2, b2 = _down2(tissue), _down2(b)
     env = _fill(ndi.binary_closing(t2, ball(4)))
-    core = ndi.binary_erosion(env, ball(2)) | ndi.binary_dilation(b2, ball(3))
+    core = ndi.binary_erosion(env, ball(2)) | (ndi.binary_dilation(b2, ball(3)) & env)
     core = core.repeat(2, 0).repeat(2, 1).repeat(2, 2)[tuple(slice(n) for n in tissue.shape)]
     sealed = ndi.binary_closing(tissue, B6) | core
     mask = np.zeros(brain.shape, bool)
@@ -153,17 +155,62 @@ def _ramp(u, a, b):
     return t * t * (3. - 2. * t)
 
 
+def _max_projection(mask, coeff, const):
+    """Exact maximum of coeff @ ijk + const over True voxels of a 3D binary mask."""
+    if not mask.any():
+        return None
+    box = bounds(mask, 0)
+    crop = mask[box]
+    lo = np.array([sl.start for sl in box], dtype=float)
+    axis = int(np.argmax(np.abs(coeff)))
+    moved = np.moveaxis(crop, axis, 0)
+    present = moved.any(axis=0)
+    if coeff[axis] >= 0.:
+        extreme = moved.shape[0] - 1 - moved[::-1].argmax(axis=0)
+    else:
+        extreme = moved.argmax(axis=0)
+    a, b = np.nonzero(present)
+    other = [k for k in range(3) if k != axis]
+    vals = (coeff[axis] * (extreme[a, b] + lo[axis])
+            + coeff[other[0]] * (a + lo[other[0]])
+            + coeff[other[1]] * (b + lo[other[1]])
+            + const)
+    return float(vals.max())
+
+
 def _nose_field(envelope, affine, t1, frame):
     """Blend measured local contrast into the anterior protrusion on the 1 mm RAS+ grid."""
     axes = np.stack((frame.x, *unpitched_axes(frame.x)))
     linear = axes @ affine[:3, :3]
     offset = axes @ (affine[:3, 3] - frame.origin)
     front = offset[1] + np.maximum(linear[1], 0.) @ (np.asarray(t1.shape) - 1)
-    if front <= 103.:
+    if front <= 0.:
+        return envelope.field
+
+    # Anchor the nose y-ramp relative to anterior brain extent (calibrated so a standard
+    # ~82 mm anterior adult brain matches [103, 117] mm while adapting to smaller/larger heads),
+    # and stay anterior to the midline forehead envelope.
+    brain_ant = _max_projection(envelope.brain, linear[1], offset[1])
+    y_start = 103. if brain_ant is None else brain_ant + 21.
+    fh_corners = np.array(list(product((-22., 22.), (0., front), (5., 55.))))
+    fh_vox = (fh_corners - offset) @ np.linalg.inv(linear).T
+    fh_lo = np.maximum(np.floor(fh_vox.min(0)).astype(int), 0)
+    fh_hi = np.minimum(np.ceil(fh_vox.max(0)).astype(int) + 1, t1.shape)
+    if np.all(fh_hi > fh_lo):
+        fh_reg = tuple(map(slice, fh_lo, fh_hi))
+        fi, fj, fk = np.ogrid[fh_reg]
+        fx = linear[0, 0] * fi + linear[0, 1] * fj + linear[0, 2] * fk + offset[0]
+        fz = linear[2, 0] * fi + linear[2, 1] * fj + linear[2, 2] * fk + offset[2]
+        forehead = envelope.mask[fh_reg] & (np.abs(fx) <= 22.) & (fz >= 5.) & (fz <= 55.)
+        fh_ant = _max_projection(forehead, linear[1], offset[1] + float(linear[1] @ fh_lo))
+        if fh_ant is not None:
+            y_start = max(y_start, fh_ant + 12.)
+    y_end = y_start + 14.
+    if front <= y_start:
         return envelope.field
 
     # Only filter the nonzero support plus four voxels for the Gaussian and local maximum.
-    corners = np.array(list(product((-22., 22.), (103., front), (-120., 25.))))
+    corners = np.array(list(product((-22., 22.), (y_start, front), (-120., 25.))))
     vox = (corners - offset) @ np.linalg.inv(linear).T
     lo = np.maximum(np.floor(vox.min(0)).astype(int) - 4, 0)
     hi = np.minimum(np.ceil(vox.max(0)).astype(int) + 5, t1.shape)
@@ -174,7 +221,7 @@ def _nose_field(envelope, affine, t1, frame):
     x, y, z = (a * i + b * j + c * k + d for (a, b, c), d in zip(linear, offset))
     # The wider facial ramps (y 65..90 and |x| 30..50) are identically one
     # wherever the two narrower nose ramps are nonzero.
-    weight = (_ramp(y, 103., 117.) * (1. - _ramp(np.abs(x), 10., 22.)) *
+    weight = (_ramp(y, y_start, y_end) * (1. - _ramp(np.abs(x), 10., 22.)) *
               (1. - _ramp(z, 5., 25.)) * _ramp(z, -120., -95.)).astype(np.float32)
     image = np.maximum(t1[region], 0.) / envelope.brain_median
     signal = ndi.gaussian_filter(image, .45, mode="constant")
@@ -359,6 +406,8 @@ def surface_nets(envelope, affine, t1=None, frame=None):
     for coefficient in (.5, -.53) * 6:
         verts += coefficient * (w @ verts - verts)
     verts = ((verts + origin) @ affine[:3, :3].T + affine[:3, 3]).astype(np.float32)
+    if np.linalg.det(affine[:3, :3]) < 0.:
+        faces = faces[:, [0, 2, 1]]
     # Compute area-weighted vertex normals from triangle cross products.
     a, b, c = (verts[ix] for ix in faces.T)
     fn = np.cross(b - a, c - a)

@@ -84,7 +84,19 @@ def _uuid():
 
 
 def _open_readonly(path):
-    conn = sqlite3.connect(Path(path).absolute().as_uri() + '?mode=ro', uri=True)
+    path = Path(path).absolute()
+    uri = path.as_uri()
+    conn = None
+    try:
+        conn = sqlite3.connect(uri + '?mode=ro', uri=True)
+        conn.execute('PRAGMA schema_version').fetchone()
+    except sqlite3.OperationalError:
+        if conn is not None:
+            conn.close()
+        wal = path.with_name(path.name + '-wal')
+        if wal.exists() or wal.is_symlink():
+            raise
+        conn = sqlite3.connect(uri + '?mode=ro&immutable=1', uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -411,7 +423,17 @@ def _bookmarks(paths, existing=None):
         result = [base64.b64decode(line, validate=True) for line in command.stdout.splitlines()]
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         action = 'resolve the draft image bookmarks in this bundle' if existing else 'create native image bookmarks'
-        raise RuntimeError(f'Could not {action} using macOS Foundation') from exc
+        detail = ''
+        raw_err = getattr(exc, 'stderr', None)
+        if isinstance(raw_err, bytes):
+            raw_err = raw_err.decode('utf-8', errors='replace')
+        if isinstance(raw_err, str):
+            text = raw_err.strip()
+            if text:
+                if len(text) > 300:
+                    text = text[:300] + '...'
+                detail = f': {text}'
+        raise RuntimeError(f'Could not {action} using macOS Foundation{detail}') from exc
     _require(len(result) == len(paths) and all(bookmark.startswith(b'book') for bookmark in result),
              'Foundation did not return all image bookmarks')
     return dict(zip(paths, result))
@@ -447,12 +469,21 @@ def _image(folder, name, hashes, *, allow_gz=False):
     _require(np.isfinite(image.affine).all() and
              np.allclose(image.affine[:3, :3], np.eye(3), rtol=0, atol=GRID_ATOL),
              f'Expected an axis-aligned 1 mm RAS+ grid: {name}')
+    slope = getattr(image.dataobj, 'slope', 1.0)
+    inter = getattr(image.dataobj, 'inter', 0.0)
+    _require(np.isfinite(slope) and np.isfinite(inter) and slope == 1.0 and inter == 0.0,
+             f'Expected unscaled NIfTI intensities (scl_slope/scl_inter): {name}')
     return path, image
 
 
 def _data(image, filename):
+    slope = getattr(image.dataobj, 'slope', 1.0)
+    inter = getattr(image.dataobj, 'inter', 0.0)
+    _require(np.isfinite(slope) and np.isfinite(inter) and slope == 1.0 and inter == 0.0,
+             f'Expected unscaled NIfTI intensities (scl_slope/scl_inter): {filename}')
     data = np.asanyarray(image.dataobj)
-    _require(data.dtype.kind in 'uif' and np.isfinite(data).all(), f'Invalid image values: {filename}')
+    _require(data.dtype == image.get_data_dtype() and data.dtype.kind in 'uif' and np.isfinite(data).all(),
+             f'Invalid image values: {filename}')
     return data
 
 
@@ -548,12 +579,14 @@ def _annotation(entry):
 def _check_contact(entry, name, ras, axes, annotation):
     method = entry.get('trajectory_method')
     scalp, depth = entry.get('scalp_ras'), entry.get('depth_mm')
+    version = entry.get('trajectory_version')
     if annotation == 'marker':
-        _require(method in (None, 'unoriented_marker') and scalp is None and depth is None,
+        _require(method in (None, 'unoriented_marker') and scalp is None and depth is None and version is None,
                  f'Unexpected trajectory on marker {name}')
         return
     _require(method in (None, 'scalp_normal', 'brain_normal'), f'Invalid trajectory method for {name}')
-    exact = entry.get('trajectory_version') == 'skin_ray_v2'
+    _require(version in (None, 'skin_ray_v2'), f'Invalid trajectory version for {name}')
+    exact = version == 'skin_ray_v2'
     if depth is not None or (exact and scalp is not None):
         depth = _number(depth, f'depth for {name}')
         _require(depth > 0., f'Invalid depth for {name}')
@@ -845,8 +878,9 @@ def _verify_model(db):
 
 
 def _filtered_metadata(info):
-    # Discard all MNI-specific frames, tabs and selected views.
-    return {k: v for k, v in info.items() if not k.startswith('com.') or k in (VERSION_KEY, BUILD_KEY)}
+    # Discard MNI-specific frames, tabs, selected views, and template store UUID.
+    return {k: v for k, v in info.items()
+            if k != 'NSStoreUUID' and (not k.startswith('com.') or k in (VERSION_KEY, BUILD_KEY))}
 
 
 class _Store:
@@ -855,6 +889,8 @@ class _Store:
     def __init__(self, db, template):
         self.db = db
         metadata, info = _metadata(template)
+        db.execute('PRAGMA journal_mode=DELETE')
+        db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA auto_vacuum=INCREMENTAL')
         for sql, in template.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL "
                                      "AND type IN ('table', 'index') ORDER BY type DESC"):
@@ -1003,6 +1039,7 @@ def _write_surface(store, mesh, plan):
                       TYPE=2, ALGORITHMVERSION=0, SHOULDBLEND=int(not skin), CLOSEATBOXEDGES=0,
                       KEEPONLYLARGEST=0, SMOOTHNESS1=.5, DEFAULTPROPERTY1=store.next_pk.get('ZACTORPROPERTY', 1),
                       MESH=_mesh_archive(mesh, plan))
+    store.date += 1e-3
     store.actor('SurfaceProperty', DEFAULTSURFACE=pk, **{'47_DEFAULTSURFACE': store.entity('Isosurface')},
                 COLOUR=_colour_archive(SKIN_COLOUR if skin else CORTEX_COLOUR))
     return pk, identifier, mesh.name
@@ -1072,6 +1109,7 @@ def _write_store(db, template, plan, bookmarks, meshes=()):
                          NAME=f'{grid.name} ({x + 1},{y + 1})', CREATIONDATE=store.date, PARENT=parent,
                          **{'58_PARENT': store.entity('RectangularGrid')},
                          POSITION=_transform(_translation(offset)), TRANSFORM=_transform(adjustment))
+            store.date += 1e-3
     for index, (name, ras) in enumerate(plan.landmarks.items()):
         prop = store.next_pk.get('ZACTORPROPERTY', 1)
         # Distinct monotonic timestamps give Brainsight's Registration list deterministic order.
@@ -1095,6 +1133,7 @@ def _write_target(store, entity, name, matrix, *, trajectory=False, **grid_field
                       POSITION=_transform(matrix), DEFAULTPROPERTY=prop, CREATIONDATE=store.date,
                       MARKERSHAPE=0, TRAJECTORYSHAPE=2 if trajectory else 0, CHAMBERSHAPE=0, SIZE2D=3., SIZE3D=3.,
                       COLOUR=_colour_archive((.1, 1., .4)), **grid_fields)
+    store.date += 1e-3
     store.actor('TargetProperty', DEFAULTTARGETACTOR=pk, **{'63_DEFAULTTARGETACTOR': store.entity(entity)})
     return pk
 
@@ -1437,6 +1476,7 @@ def _check_store(project, plan, bookmarks=None):
     with closing(_open_readonly(project)) as db:
         _check([row[0] for row in db.execute('PRAGMA integrity_check')] == ['ok'], 'SQLite integrity check failed')
         metadata, info = _verify_model(db)
+        _check(info.get('NSStoreUUID') in (None, metadata['Z_UUID']), 'store UUID mismatch')
         _check(_filtered_metadata(info) == info, 'stale template metadata')
         rows, ent = _partitions(db, plan, metadata['Z_UUID'])
         stored = _check_images(db, plan, rows, ent, bookmarks)
@@ -1464,6 +1504,8 @@ def validate(folder: Path, project: str = DRAFT) -> dict:
 
 def _publish_exclusive(src: Path, dst: Path) -> None:
     """Publish src to dst without overwriting dst, falling back when hard links are unsupported."""
+    with open(src, 'rb') as inp:
+        os.fsync(inp.fileno())
     try:
         os.link(src, dst)
         return
@@ -1512,6 +1554,7 @@ def build(folder: Path, *, meshes=()) -> Path:
         with closing(_open_readonly(TEMPLATE)) as template, closing(sqlite3.connect(staging)) as db, db:
             _verify_model(template)
             _write_store(db, template, plan, bookmarks, meshes)
+        staging.chmod(0o600)
         _check_store(staging, plan, bookmarks)
         _publish_exclusive(staging, output)  # Publish once, and never overwrite an existing draft.
     return output

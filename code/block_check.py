@@ -15,6 +15,7 @@ from nilearn.glm.first_level import make_first_level_design_matrix, run_glm
 from nilearn.glm.contrasts import compute_contrast, expression_to_contrast_vector
 
 import firstlevel as fl
+import lesion_seg
 from native_regions import regions
 import surface_glm as sg
 from validate import OUT, session_of
@@ -51,32 +52,55 @@ CONTRASTS = {
 
 # Fit separate per-block betas in native production ROIs and compute visit-level sign p-values.
 def check(sub):
-    runs = fl.runs_for(sub, "production")
+    runs = fl.usable_runs(sub, "production")
     if not runs:
         return
     spec = fl.TASKS["production"]
     out = OUT / f"sub-{sub}"
     out.mkdir(parents=True, exist_ok=True)
+    deriv = fl.derivatives_dir()
     blocks = []
     for h in "LR":
         masks, area = regions(sub, h)
-        cortex = nib.load(fl.anat_file(sub, f"hemi-{h}_desc-cortex_mask.label.gii")).darrays[0].data > 0
-        valid = cortex.copy()
-        matrices = []
+        cortex_path = fl.anat_file(sub, f"hemi-{h}_desc-cortex_mask.label.gii")
+        if cortex_path is None:
+            raise FileNotFoundError(f"Missing cortical mask for sub-{sub} hemi-{h}")
+        cortex = nib.load(cortex_path).darrays[0].data > 0
+        lesion = lesion_seg.active_surface_lesion_mask(deriv, sub, h)
+        if lesion is not None and len(lesion) != len(cortex):
+            raise ValueError(f"Lesion projection for sub-{sub} hemi-{h} does not match the surface")
+        not_lesion = ~lesion if lesion is not None else np.ones(len(cortex), dtype=bool)
+        valid = cortex & not_lesion
+        matrices, run_confs = [], []
         for b in runs:
-            raw = np.stack([d.data for d in nib.load(sg.surface_run(b, h)).darrays], axis=1)
-            avg = raw.mean(1)
-            ok = cortex & (avg > 0.1 * np.median(avg[cortex & (avg > 0)]))
+            surf_path = sg.surface_run(b, h)
+            if surf_path is None:
+                raise FileNotFoundError(f"Missing fsnative BOLD for {b.name} hemi-{h}")
+            raw = np.stack([d.data for d in nib.load(surf_path).darrays], axis=1).astype(np.float64)
+            stem = b.name.split("_space-")[0]
+            conf, _ = fl.confounds_for(b.parent / f"{stem}_desc-confounds_timeseries.tsv")
+            steady = fl.steady_state_mask(conf, raw.shape[1])
+            finite = np.isfinite(raw).all(1)
+            avg = np.full(len(raw), np.nan, dtype=np.float64)
+            if finite.any():
+                avg[finite] = raw[finite][:, steady].mean(1)
+            ref = cortex & not_lesion & finite & (avg > 0)
+            if not ref.any():
+                raise ValueError(f"No positive cortical reference vertices for {stem} hemi-{h}")
+            ok = cortex & not_lesion & finite & (avg > 0.1 * np.median(avg[ref]))
             valid &= ok
-            matrices.append(100 * (raw / np.where(ok, avg, 1)[:, None] - 1))
+            matrices.append(100.0 * (raw / np.where(ok, avg, 1.0)[:, None] - 1.0))
+            run_confs.append(conf)
         keys = list(masks)
         # Area-weight cortical vertices within each ROI, restricted to vertices valid in all runs.
         weights = np.array([masks[k] * area * valid for k in keys])
         if np.any(weights.sum(1) == 0):
             raise ValueError(f"No usable cortex for {sub} {h} in a production ROI")
         weights /= weights.sum(1)[:, None]
-        for b, raw in zip(runs, matrices):
+        for b, raw, conf in zip(runs, matrices, run_confs):
             y = (weights[:, valid] @ raw[valid]).T
+            if len(conf) != len(y):
+                raise ValueError(f"Confounds length ({len(conf)}) != BOLD frames ({len(y)}) for {b.name}")
             tr, sr = fl.timing(b)
             ev = fl.task_events(b, spec["conditions"], model_presses=True)
             ix = ev.trial_type.isin(spec["labels"])
@@ -85,7 +109,6 @@ def check(sub):
             names = [f"b{i:02d}" for i in range(len(ids))]
             ev.loc[ix, "trial_type"] = names
             stem = b.name.split("_space-")[0]
-            conf, _ = fl.confounds_for(b.parent / f"{stem}_desc-confounds_timeseries.tsv")
             x = make_first_level_design_matrix(
                 (np.arange(len(y)) + sr) * tr,
                 ev,
@@ -97,7 +120,7 @@ def check(sub):
             )
             if np.linalg.matrix_rank(x.to_numpy()) != x.shape[1]:
                 raise ValueError(f"Block design rank failure for {stem}")
-            labs, res = run_glm(y, x.to_numpy(), noise_model=fl.NOISE_MODEL)
+            labs, res = run_glm(y, x.to_numpy(), noise_model=fl.NOISE_MODEL, random_state=0)
             for i, (name, condition) in enumerate(zip(names, ids)):
                 con = compute_contrast(labs, res, expression_to_contrast_vector(name, list(x.columns)))
                 for key, beta, var in zip(keys, con.effect.ravel(), con.variance.ravel()):

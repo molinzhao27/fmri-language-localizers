@@ -194,6 +194,26 @@ def freesurfer_roots(deriv):
             deriv.parent / "sourcedata/freesurfer", deriv / "freesurfer", deriv.parent / "freesurfer")
 
 
+def _freesurfer_matches_verts(fs_dir, exact, side, expected):
+    """Verify an unsuffixed FreeSurfer fallback agrees in vertex count with the chosen session."""
+    if expected is None:
+        return True
+    try:
+        white = fs_dir / "surf" / f"{side}.white"
+        if white.is_file() and len(nib.freesurfer.read_geometry(white)[0]) != expected:
+            return False
+        name = exact.name
+        if name.endswith(".annot"):
+            return len(nib.freesurfer.read_annot(str(exact))[0]) == expected
+        if name.endswith((".sulc", ".curv", ".thickness")):
+            return len(nib.freesurfer.read_morph_data(str(exact))) == expected
+        if name.endswith((".white", ".pial", ".inflated", ".sphere")):
+            return len(nib.freesurfer.read_geometry(str(exact))[0]) == expected
+        return white.is_file()
+    except (ValueError, OSError):
+        return False
+
+
 # Search candidate FreeSurfer roots for a subject file, disambiguating sessions by vertex count.
 def find_freesurfer_file(deriv, subject, rel_subpath, anat_session=None, n_verts=None):
     sub = "sub-" + subject
@@ -206,8 +226,18 @@ def find_freesurfer_file(deriv, subject, rel_subpath, anat_session=None, n_verts
             names = [sub]
         for name in names:
             exact = root / name / rel_subpath
-            if exact.is_file():
-                return exact
+            if not exact.is_file():
+                continue
+            if anat_session and name == sub:
+                side = Path(rel_subpath).name[:2]
+                expected = n_verts
+                if expected is None and side in ("lh", "rh"):
+                    pial = find_surface_file(deriv, subject, side[0].upper(), "pial", anat_session)
+                    if pial:
+                        expected = len(nib.load(pial).agg_data("pointset"))
+                if not _freesurfer_matches_verts(root / name, exact, side, expected):
+                    continue
+            return exact
         if anat_session:
             continue  # Do not silently use a different session.
         candidates = [d for d in sorted(root.glob(f"{sub}_ses-*"))
@@ -240,10 +270,10 @@ def fingerprint(paths):
             st = os.stat(path)
             if stat_mod.S_ISDIR(st.st_mode):
                 names = tuple(sorted(entry.name for entry in os.scandir(path) if not entry.name.startswith(".")))
-                result[path] = (st.st_ino, names)
+                result[path] = (st.st_dev, st.st_ino, names)
             else:
-                result[path] = (st.st_ino, st.st_size, st.st_mtime_ns)
-        except FileNotFoundError:
+                result[path] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        except (FileNotFoundError, NotADirectoryError):
             result[path] = None
     return result
 

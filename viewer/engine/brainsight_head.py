@@ -41,16 +41,25 @@ def _center(mask):
         j for j in range(3) if j != k))) for k in range(3)])
 
 
-# Fit the mid-sagittal symmetry plane and head frame (X right, Y anterior, Z superior) from the brain boundary.
-def symmetry_frame(brain, affine):
-    box = bounds(brain, 12)
+def _fit_symmetry_mask(mask, affine, *, sample_selector=None, anchor_mask=None):
+    """Fit a mid-sagittal symmetry plane on a 3D binary mask in scanner RAS."""
+    box = bounds(mask, 12)
     lo = np.array([sl.start for sl in box])
-    b = brain[box]
+    b = mask[box]
     boundary = b & ~ndi.binary_erosion(b, B6)
-    points = np.argwhere(boundary).astype(float)
-    require(len(points) >= 100, "Insufficient brain boundary for a symmetry plane")
-    center = _center(b)
-    pv = points[::7] - center
+    linear = np.asarray(affine[:3, :3], dtype=float)
+    voxel_sizes = np.linalg.norm(linear, axis=0)
+    inv_voxel_sizes = 1. / voxel_sizes
+    if sample_selector is not None:
+        selected = boundary & sample_selector(box)
+        points = np.argwhere(selected).astype(float)
+        require(len(points) >= 100, "Insufficient boundary for a symmetry plane")
+        center = points.mean(axis=0)
+    else:
+        points = np.argwhere(boundary).astype(float)
+        require(len(points) >= 100, "Insufficient brain boundary for a symmetry plane")
+        center = _center(b)
+    pv = (points[::7] - center) * voxel_sizes
 
     def normal(theta, phi):
         t, f = np.deg2rad([theta, phi])
@@ -61,28 +70,51 @@ def symmetry_frame(brain, affine):
         if max(abs(theta), abs(phi)) > 30 or abs(offset) > 12:
             return 64.
         n = normal(theta, phi)
-        # Reflect boundary points across candidate plane and measure squared distance to the opposite side.
-        q = pv - 2 * (pv @ n - offset)[:, None] * n + center
+        # Reflect boundary points across candidate plane in physical mm and measure distance to the opposite side.
+        q = (pv - 2 * (pv @ n - offset)[:, None] * n) * inv_voxel_sizes + center
         d = ndi.map_coordinates(dist, q.T, order=1, mode="constant", cval=8.)
         return float(np.mean(np.minimum(d, 8.)**2))
 
-    if np.array_equal(b, b[::-1]) and abs(center[0] * 2 - b.shape[0] + 1) < 1e-6:
-        x, offset, rms = normal(0., 0.), 0., 0.
+    ortho_x = (abs(linear[:, 0] @ linear[:, 1]) <= 1e-4 * voxel_sizes[0] * voxel_sizes[1]
+               and abs(linear[:, 0] @ linear[:, 2]) <= 1e-4 * voxel_sizes[0] * voxel_sizes[2])
+    if (sample_selector is None and ortho_x and np.array_equal(b, b[::-1])
+            and abs(center[0] * 2 - b.shape[0] + 1) < 1e-6):
+        n_scaled, offset, rms = normal(0., 0.), 0., 0.
     else:
         # Coarse grid search over yaw/roll followed by Powell refinement.
-        dist = ndi.distance_transform_edt(~boundary).astype(np.float32)
+        dist = ndi.distance_transform_edt(~boundary, sampling=voxel_sizes).astype(np.float32)
         angles = range(-20, 21, 4)
         _, t, f = min((cost((t, f, 0.)), t, f) for t in angles for f in angles)
         result = optimize.minimize(cost, [t, f, 0.], method="Powell",
                                    options={"xtol": 1e-4, "ftol": 1e-5, "maxiter": 20})
-        x = normal(*result.x[:2])
+        n_scaled = normal(*result.x[:2])
         offset, rms = result.x[2], float(np.sqrt(result.fun))
-    origin = affine[:3, :3] @ (center + lo + offset * x) + affine[:3, 3]
-    x = affine[:3, :3] @ x
+
+    origin = linear @ (center + lo + offset * n_scaled * inv_voxel_sizes) + affine[:3, 3]
+    # Transport the voxel-space plane normal covector via inv(A).T.
+    x = np.linalg.inv(linear).T @ (n_scaled * voxel_sizes)
     x /= np.linalg.norm(x)
+    if x[0] < 0.:
+        x = -x
     y, z = unpitched_axes(x)
+
+    if anchor_mask is not None:
+        a_box = bounds(anchor_mask, 1)
+        a_lo = np.array([sl.start for sl in a_box])
+        a_b = anchor_mask[a_box]
+        a_center = _center(a_b)
+        anchor_ras = linear @ (a_center + a_lo) + affine[:3, 3]
+        # Keep A-P and S-I anchored to the brain while locking lateral origin onto the fitted plane.
+        origin = anchor_ras - ((anchor_ras - origin) @ x) * x
+        a_boundary = a_b & ~ndi.binary_erosion(a_b, B6)
+        a_points = np.argwhere(a_boundary).astype(float)
+        pitch_vecs = ((a_points - a_center) @ linear.T if len(a_points) >= 100
+                      else (points - center) @ linear.T)
+    else:
+        pitch_vecs = (points - center) @ linear.T
+
     # Only use a distinguishable in-plane long axis. A circular section has no pitch information.
-    coords = (points - center) @ np.stack([y, z], axis=1)
+    coords = pitch_vecs @ np.stack([y, z], axis=1)
     eigen, directions = np.linalg.eigh(coords.T @ coords)
     if eigen[1] > 1.12 * eigen[0]:
         axis = directions[:, 1]
@@ -95,13 +127,61 @@ def symmetry_frame(brain, affine):
     return Frame(origin, x, y, z, rms)
 
 
-def _profile(head):
-    """Outermost interpolated 0.5 crossings in the mid-sagittal plane."""
+def _fit_superior_scalp_symmetry(scalp_mask, anchor_mask, affine):
+    """Fit mid-sagittal symmetry on the superior cranial vault above the brain centroid."""
+    a_box = bounds(anchor_mask, 0)
+    a_lo = np.array([sl.start for sl in a_box])
+    a_center = _center(anchor_mask[a_box])
+    z_cut = float(affine[2, :3] @ (a_center + a_lo) + affine[2, 3])
+
+    def superior_selector(box):
+        i, j, k = np.ogrid[box]
+        ras_z = affine[2, 0] * i + affine[2, 1] * j + affine[2, 2] * k + affine[2, 3]
+        return ras_z >= z_cut
+
+    return _fit_symmetry_mask(scalp_mask, affine, sample_selector=superior_selector, anchor_mask=anchor_mask)
+
+
+# Fit the mid-sagittal symmetry plane and head frame (X right, Y anterior, Z superior) from the brain boundary.
+def symmetry_frame(brain, affine, *, lesion_mask=None, scalp_mask=None):
+    lesion_bool = None
+    if lesion_mask is not None:
+        cand_mask = np.asarray(lesion_mask) > 0
+        if cand_mask.shape == brain.shape and np.any(cand_mask & ~brain):
+            lesion_bool = cand_mask
+    best = None
+    anchor = brain
+    try:
+        best = _fit_symmetry_mask(brain, affine)
+    except ValueError:
+        if lesion_bool is None:
+            raise
+    if lesion_bool is not None:
+        combined = brain | lesion_bool
+        try:
+            cand = _fit_symmetry_mask(combined, affine)
+        except ValueError:
+            cand = None
+        if cand is not None and (best is None or cand.rms < best.rms):
+            best = cand
+            anchor = combined
+    if best is None:
+        raise ValueError("Insufficient brain boundary for a symmetry plane")
+    if best.rms > MAX_MSP_RMS and scalp_mask is not None:
+        try:
+            cand = _fit_superior_scalp_symmetry(scalp_mask, anchor, affine)
+        except ValueError:
+            cand = None
+        if cand is not None and cand.rms < MAX_MSP_RMS and cand.rms < best.rms:
+            best = cand
+    return best
+
+
+def _outer_radii(head, directions, max_radius=180.):
+    """Outermost interpolated 0.5 crossings of the head envelope along given unit directions."""
     f = head.frame
     field, lo = head.envelope.field
-    theta = np.deg2rad(np.arange(-110, 110.01, .5))
-    radii = np.arange(30., 180., .25)
-    directions = np.cos(theta)[:, None] * f.y + np.sin(theta)[:, None] * f.z
+    radii = np.arange(30., max_radius, .25)
     inv = head.study.inv_affine
     o = inv[:3, :3] @ f.origin + inv[:3, 3]
     rays = directions @ inv[:3, :3].T
@@ -114,6 +194,15 @@ def _profile(head):
     i = np.arange(len(k))
     a, b = sampled[i, k], sampled[i, k + 1]
     r = radii[k] + .25 * np.clip((a - .5) / np.maximum(a - b, 1e-6), 0., 1.)
+    return r, good, o, rays
+
+
+def _profile(head):
+    """Outermost interpolated 0.5 crossings in the mid-sagittal plane."""
+    f = head.frame
+    theta = np.deg2rad(np.arange(-110, 110.01, .5))
+    directions = np.cos(theta)[:, None] * f.y + np.sin(theta)[:, None] * f.z
+    r, good, o, rays = _outer_radii(head, directions)
     vox = o + rays * r[:, None]
     clipped = (np.minimum(vox, np.array(head.study.ref.shape) - 1 - vox) < 2).any(axis=1)
     for dim, side, edge in head.envelope.cuts:
@@ -122,6 +211,7 @@ def _profile(head):
         clipped |= head.study.source_margin_mm(f.origin + r[:, None] * directions, padding=True) < 2.
     if not good.any():
         raise ValueError("no_facial_profile")
+    i = np.arange(len(r))
     r = np.interp(i, i[good], r[good])
     return theta, directions, r, clipped | ~good
 
@@ -134,14 +224,15 @@ def _hull_depth(chain):
     return np.min(-(chain @ hull.equations[:, :2].T + hull.equations[:, 2]), axis=1)
 
 
-def _zero_air(head, points, directions):
+def _zero_air(head, points, directions, *, with_count=False):
     """Fraction of exact-zero samples in the 15 mm of air immediately beyond a profile."""
     inv = head.study.inv_affine
     q = points[:, None] + np.arange(3., 15.1)[:, None] * directions[:, None]
     vox = q.reshape(-1, 3) @ inv[:3, :3].T + inv[:3, 3]
     air = ndi.map_coordinates(head.study.t1, vox.T, order=0, cval=np.nan)
     finite = air[np.isfinite(air)]
-    return float(np.mean(finite == 0)) if len(finite) else 0.
+    frac = float(np.mean(finite == 0)) if len(finite) else 0.
+    return (frac, int(len(finite))) if with_count else frac
 
 
 # Locate nasion and nose tip on the mid-sagittal profile, rejecting clipped or defaced scans.
@@ -179,15 +270,31 @@ def facial_points(head):
         if clipped[max(0, tip - 10):nasion + 6].any():
             return None, "fov_clipped", qc
         if depth[saddle] < 3. or not 30. <= arc[saddle] <= 70.:
+            if uv[tip, 0] - uv[nasion, 0] < 12.:
+                return None, "defaced_or_flat_profile", qc
             return None, "no_nasion_saddle", qc
         # Against Rician background a strip of exact zeros is evidence of a removed face.
         sector = np.arange(tip - 4, nasion + 4)
         directions = dirs[sector]
         front = _zero_air(head, f.origin + r[sector, None] * directions, directions)
         rear_dirs = directions - 2 * (directions @ f.y)[:, None] * f.y
-        rear = _zero_air(head, f.origin + 93 * rear_dirs, rear_dirs)
+        rear_r, rear_good, _, _ = _outer_radii(head, rear_dirs, max_radius=220.)
+        if rear_good.any():
+            rear_pts = f.origin + rear_r[rear_good, None] * rear_dirs[rear_good]
+            rear, rear_count = _zero_air(head, rear_pts, rear_dirs[rear_good], with_count=True)
+        else:
+            box = bounds(head.envelope.mask, 0)
+            corners = np.array([[a, b, c]
+                                for a in (box[0].start, box[0].stop - 1)
+                                for b in (box[1].start, box[1].stop - 1)
+                                for c in (box[2].start, box[2].stop - 1)], dtype=float)
+            aff = head.study.ref.affine
+            ras_corners = corners @ aff[:3, :3].T + aff[:3, 3]
+            posterior_extent = float(np.max((f.origin - ras_corners) @ f.y))
+            fallback_r = max(125., posterior_extent + 3.)
+            rear, rear_count = _zero_air(head, f.origin + fallback_r * rear_dirs, rear_dirs, with_count=True)
         qc.update(anterior_zero_fraction=front, posterior_zero_fraction=rear)
-        if front > .7 and rear < .1 and head.envelope.sigma_bg > 0:
+        if front > .7 and rear < .1 and rear_count > 0 and head.envelope.sigma_bg > 0:
             return None, "defaced", qc
         # Subnasale is the deepest concavity immediately below the nose tip.
         lower = np.flatnonzero((deg >= deg[tip] - 50) & (deg <= deg[tip]))[::-1]
@@ -231,7 +338,22 @@ class Head:
 
     @cached_property
     def frame(self):
-        return symmetry_frame(self.study.brain, self.study.ref.affine)
+        lesion = getattr(self.study, "lesion", None)
+        lesion_mask = lesion.mask if lesion is not None else None
+        frame = symmetry_frame(self.study.brain, self.study.ref.affine, lesion_mask=lesion_mask)
+        if frame.rms > MAX_MSP_RMS and self.envelope.full:
+            anchor = self.study.brain
+            if lesion_mask is not None:
+                lesion_bool = np.asarray(lesion_mask) > 0
+                if lesion_bool.shape == anchor.shape and np.any(lesion_bool & ~anchor):
+                    anchor = anchor | lesion_bool
+            try:
+                cand = _fit_superior_scalp_symmetry(self.envelope.mask, anchor, self.study.ref.affine)
+            except ValueError:
+                cand = None
+            if cand is not None and cand.rms < MAX_MSP_RMS and cand.rms < frame.rms:
+                frame = cand
+        return frame
 
     @cached_property
     def face(self):
@@ -462,7 +584,7 @@ def _skin_offset(mesh, point, normal):
     # triangles on this ray rather than projecting a neighbouring fold onto it.
     nearby = np.zeros(len(mesh.verts), bool)
     nearby[mesh.tree.query_ball_point(point, 8.)] = True
-    faces = mesh.faces[nearby[mesh.faces[:, 0]]]
+    faces = mesh.faces[nearby[mesh.faces].any(axis=1)]
     triangle = mesh.verts[faces] - point
     # Signed areas projected perpendicular to the ray give barycentric weights.
     areas = np.cross(triangle[:, [1, 2, 0]], triangle[:, [2, 0, 1]]) @ normal

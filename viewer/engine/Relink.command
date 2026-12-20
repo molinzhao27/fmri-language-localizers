@@ -12,14 +12,15 @@ if [[ -e LOCAL-DRAFT.bsproj || -L LOCAL-DRAFT.bsproj ]]; then
 fi
 # Verify every transferred file against SHA256SUMS before touching the database.
 shasum -a 256 -c SHA256SUMS
-if ! xcode-select -p >/dev/null 2>&1; then
+if ! xcode-select -p >/dev/null 2>&1 || ! swift --version >/dev/null 2>&1; then
     echo "No Swift tools here. Use Brainsight 2.6b and locate the matching .nii files manually."
     exit 1
 fi
 # Stage a temporary SQLite copy and rewrite only ZFILEREFERENCE.ZBOOKMARK via Foundation.
 tmp=$(mktemp -d .relink.XXXXXXXX)
-trap 'rm -f "$tmp/local.sqlite" "$tmp/relink.swift" "$tmp/refs" "$tmp/update.sql"; rmdir "$tmp"' EXIT
+trap 'rm -rf "$tmp"' EXIT
 cp DRAFT.bsproj "$tmp/local.sqlite"
+chmod 600 "$tmp/local.sqlite"
 sqlite3 -batch -bail "$tmp/local.sqlite" 'SELECT Z_PK,ZLASTKNOWNDISPLAYNAME FROM ZFILEREFERENCE ORDER BY Z_PK' > "$tmp/refs"
 cat > "$tmp/relink.swift" <<'SWIFT'
 import Foundation
@@ -58,8 +59,13 @@ if ! swift "$tmp/relink.swift" < "$tmp/refs" > "$tmp/update.sql"; then
     echo "Failed to build local file bookmarks. Confirm all .nii files are present and unmodified." >&2
     exit 1
 fi
-sqlite3 -batch -bail "$tmp/local.sqlite" < "$tmp/update.sql"
-[[ "$(sqlite3 -batch -bail "$tmp/local.sqlite" 'PRAGMA integrity_check')" == ok ]]
+printf 'PRAGMA wal_checkpoint(TRUNCATE);\nPRAGMA journal_mode=DELETE;\n' >> "$tmp/update.sql"
+sqlite3 -batch -bail "$tmp/local.sqlite" < "$tmp/update.sql" >/dev/null
+rm -f "$tmp/local.sqlite-wal" "$tmp/local.sqlite-shm" "$tmp/local.sqlite-journal"
+if [[ "$(sqlite3 -batch -bail "$tmp/local.sqlite" 'PRAGMA integrity_check')" != ok ]]; then
+    echo "Relinked SQLite database failed PRAGMA integrity_check." >&2
+    exit 1
+fi
 # Both system calls publish a complete file and refuse an existing destination,
 # even if another process creates it between the initial check and publication.
 if ! swift -e '

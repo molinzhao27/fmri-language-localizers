@@ -150,7 +150,7 @@ def load_lesion(study):
         warnings.append(f"Small lesion (<{10 if very_small else 20} cm³). Review mask boundaries.")
     warnings.append(
         "Review lesion and periventricular margins on T1. Voxel-center distances can overstate surface "
-        "clearance by ~0.5 mm; the 5 mm flag does not establish safety."
+        "clearance by up to ~0.9 mm (1 mm voxel corner); the 5 mm flag does not establish safety."
     )
     return Lesion(paths, mask, study.ref.affine, info, warnings)
 
@@ -171,9 +171,33 @@ class Lesion:
         return ndi.distance_transform_edt(self.mask == 0, sampling=nib.affines.voxel_sizes(self.affine))
 
     @cached_property
+    def inv_affine(self):
+        return np.linalg.inv(self.affine)
+
+    @cached_property
     def boundary(self):
         edge = self.mask.astype(bool) & ~ndi.binary_erosion(self.mask)
         return cKDTree(apply_affine(self.affine, np.argwhere(edge)))
+
+    def ray_distance(self, target_ras, scalp_ras):
+        """Minimum distance in mm along [target_ras, scalp_ras] (0.5 mm step) to the lesion."""
+        if self.distances is None or target_ras is None or scalp_ras is None:
+            return None
+        p0 = np.asarray(target_ras, dtype=float)
+        p1 = np.asarray(scalp_ras, dtype=float)
+        delta = p1 - p0
+        length = float(np.linalg.norm(delta))
+        if length <= 1e-12:
+            pts = p0[None, :]
+        else:
+            steps = max(1, int(np.ceil(length / 0.5)))
+            ts = np.linspace(0.0, 1.0, steps + 1)
+            pts = p0[None, :] + ts[:, None] * delta[None, :]
+        ijk = np.rint(apply_affine(self.inv_affine, pts)).astype(int)
+        in_bounds = np.all((ijk >= 0) & (ijk < np.asarray(self.mask.shape)), axis=1)
+        if np.any(in_bounds) and np.any(self.mask[tuple(ijk[in_bounds].T)] > 0):
+            return 0.0
+        return float(np.min(self.boundary.query(pts)[0]))
 
     def sample(self, ras, voxel):
         inside = bool(self.mask[voxel])
@@ -187,14 +211,26 @@ class Lesion:
         return dict(in_lesion=inside, distance_to_lesion_mm=distance)
 
 
-def proximity_warnings(target, nodes):
+def proximity_warnings(target, nodes, lesion=None):
     warnings = []
     for point in (target, *nodes):
         if point is not target and point["i"] == point["j"] == 0:
             continue
+        label = "Target" if point is target else f"Grid node ({point['i']},{point['j']})"
         distance = point.get("distance_to_lesion_mm")
         if distance is not None and distance <= 5.:
-            label = "Target" if point is target else f"Grid node ({point['i']},{point['j']})"
             text = "inside lesion" if point["in_lesion"] else f"within 5 mm of lesion ({distance:.2f} mm)"
             warnings.append(f"{label} {text}.")
+        scalp_ras = point.get("scalp_ras")
+        if scalp_ras is not None:
+            ray_dist = point.get("ray_distance_to_lesion_mm")
+            if ray_dist is None and lesion is not None and point.get("ras") is not None:
+                ray_dist = lesion.ray_distance(point["ras"], scalp_ras)
+            if ray_dist is not None and ray_dist <= 2.0:
+                if ray_dist == 0.0:
+                    warnings.append(f"{label} trajectory ray intersects lesion cavity.")
+                else:
+                    warnings.append(
+                        f"{label} trajectory ray passes within 2 mm of lesion ({ray_dist:.2f} mm)."
+                    )
     return warnings

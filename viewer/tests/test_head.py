@@ -540,3 +540,121 @@ class AnatomicalTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "nose_orientation"):
                     plan.export(self.study, [{"not": "read"}], swapped, out, False)
                 self.assertFalse(out.exists())
+
+    def test_unilateral_lesion_symmetry_frame_and_anisotropic_normal_transport(self):
+        from types import SimpleNamespace
+        # Carve a large unilateral left-hemisphere MCA stroke cavity out of brain_mask so brain-only
+        # symmetry fails MAX_MSP_RMS.
+        rx, ry, rz = [q.astype(np.float32) + float(o) for q, o in
+                      zip(np.ogrid[tuple(slice(d) for d in demo.SHAPE)], demo.OFFSET)]
+        cavity_region = (rx < -10.) & (ry > -35.) & (rz > -25.) & self.study.brain
+        carved_brain = self.study.brain & ~cavity_region
+        raw_frame = head.symmetry_frame(carved_brain, self.study.ref.affine)
+        self.assertGreater(raw_frame.rms, head.MAX_MSP_RMS)
+
+        # 1) With study.lesion filling the cavity, symmetry_frame recovers the true midline.
+        s_lesion = self.variant(self.study.t1, carved_brain)
+        s_lesion.lesion = SimpleNamespace(mask=cavity_region.astype(np.uint8))
+        self.assertLessEqual(s_lesion.head.frame.rms, 1.0)
+        np.testing.assert_allclose(s_lesion.head.frame.x, [1., 0., 0.], atol=1e-2)
+        self.check_errors(s_lesion, self.truth, self.canals)
+
+        # 2) Without a lesion mask, Head.frame falls back to the superior cranial scalp envelope.
+        s_scalp = self.variant(self.study.t1, carved_brain)
+        s_scalp.lesion = None
+        self.assertLess(s_scalp.head.frame.rms, head.MAX_MSP_RMS)
+        self.assertGreater(float(s_scalp.head.frame.x @ np.array([1., 0., 0.])), np.cos(np.deg2rad(3.)))
+        self.check_errors(s_scalp, self.truth, self.canals, nose=3.5, notch=4.)
+
+        # 3) Anisotropic 2x1x1 mm affine: plane normal must transport via inv(A).T, not A @ x.
+        aniso_aff = np.diag([2., 1., 1., 1.])
+        aniso_aff[:3, 3] = [-80., -90., -80.]
+        ix, iy, iz = np.ogrid[0:81, 0:181, 0:161]
+        X = 2. * ix - 80.
+        Y = 1. * iy - 90.
+        Z = 1. * iz - 80.
+        yaw = np.deg2rad(12.)
+        u = np.cos(yaw) * X + np.sin(yaw) * Y
+        v = -np.sin(yaw) * X + np.cos(yaw) * Y
+        aniso_brain = (u / 48.)**2 + (v / 66.)**2 + (Z / 52.)**2 <= 1.
+        aniso_frame = head.symmetry_frame(aniso_brain, aniso_aff)
+        expected_x = np.array([np.cos(yaw), np.sin(yaw), 0.])
+        angle_err = np.rad2deg(np.arccos(np.clip(float(aniso_frame.x @ expected_x), -1., 1.)))
+        self.assertLess(angle_err, 2.0, f"Anisotropic normal transport error {angle_err:.2f} deg")
+        self.assertLess(aniso_frame.rms, 1.5)
+
+    def test_background_zeroed_adult_occiput_not_falsely_defaced_and_thin_scalp_preserved(self):
+        # Extend the phantom posteriorly to y=-115 mm (far past the old 93 mm rear probe)
+        # inside a volume reaching y=-140 mm, with background air exact-zero and dark skull voxels.
+        shape = (192, 270, 232)
+        offset = np.array([-96., -140., -112.])
+        rx, ry, rz = [q.astype(np.float32) + float(o) for q, o in
+                      zip(np.ogrid[tuple(slice(d) for d in shape)], offset)]
+        x = np.abs(rx)
+        # Larger adult head reaching y=-115 mm posteriorly (center shifted -11 mm, semi-axis 104 mm).
+        cranium = (rx / 72.)**2 + ((ry + 11.) / 104.)**2 + ((rz - 5.) / 88.)**2 <= 1.
+        face = (rx / 58.)**2 + ((ry - 20.) / 80.)**2 + ((rz + 40.) / 62.)**2 <= 1.
+        hmask = cranium | (face & (rz < 9.))
+        hmask |= (rx / 22.)**2 + ((ry - 86.) / 8.)**2 + ((rz - 24.) / 10.)**2 <= 1.
+        t = np.clip((12. - rz) / 34., 0., 1.)
+        ridge = 86. + 28. * t**1.3
+        width = 5. + 9. * t
+        hmask |= (x <= width) & (ry >= 60.) & (ry <= ridge - 4. * (x / width)**2) & (rz <= 12.) & (rz >= -22.)
+        hmask |= (rx / 12.)**2 + ((ry - 104.) / 10.)**2 + ((rz + 22.) / 7.)**2 <= 1.
+        hmask &= ~((x < 9.) & (ry > 85. + 0.22 * (rz - 12.)**2) & (rz > 8.) & (rz < 17.))
+        brain_r2 = (rx / 58.)**2 + ((ry + 5.) / 76.)**2 + ((rz - 5.) / 58.)**2
+        brain = (brain_r2 <= 1.) & (x >= 1.5)
+        t1 = np.zeros(shape, np.float32)
+        t1[hmask] = 110.
+        # Dark skull voxels in (0, 0.1 * med) on a background-zeroed T1.
+        t1[hmask & ~brain & (brain_r2 <= 1.22)] = 10.
+        t1[brain] = 200.
+
+        study = self.variant(t1, brain)
+        affine = np.eye(4)
+        affine[:3, 3] = offset
+        study.ref = nib.Nifti1Image(t1, affine)
+        study.inv_affine = np.linalg.inv(affine)
+        # 1) Rician sigma guard must see background-zeroed air and set sigma_bg == 0.
+        self.assertEqual(study.head.envelope.sigma_bg, 0.)
+        # 2) Even if sigma_bg were nonzero, dynamic posterior boundary probing must land in rear air
+        # (outside y=-115 mm occiput), never falsely flagging "defaced".
+        study.head.envelope.sigma_bg = 2.0
+        pts, reason, qc = head.facial_points(study.head)
+        self.assertIsNone(reason, qc)
+        self.assertIsNotNone(pts)
+        self.assertGreater(qc["posterior_zero_fraction"], .9)
+
+        # 3) Thin temporal scalp / craniectomy: head_mask must not inflate 6 mm past true skin.
+        sx, sy, sz = np.ogrid[-40:41, -40:41, -40:41]
+        r2 = sx**2 + sy**2 + sz**2
+        thin_brain = r2 <= 25.**2
+        thin_scalp = (r2 <= 32.**2) & (sx <= 27.)  # Only 2 mm scalp on the +X side (x=25..27)
+        thin_t1 = np.where(thin_brain, 100., np.where(thin_scalp, 70., 0.)).astype(np.float32)
+        env = skin.head_mask(thin_t1, thin_brain)
+        self.assertTrue(env.full)
+        # At center (y=0, z=0), scalp ends at x=+27 (index 67); old ball(3) dilation reached x=+31 (index 71).
+        self.assertFalse(env.mask[69, 40, 40])
+        self.assertTrue(env.mask[66, 40, 40])
+
+    def test_reflected_surface_nets_winding_and_skin_offset_non_vertex0(self):
+        mask = np.zeros((36, 36, 36), bool)
+        mask[8:28, 8:28, 8:28] = True
+        env = skin.Envelope(mask, 1., 0., True, ())
+        reflected = np.diag([-1., 1., 1., 1.])
+        reflected[:3, 3] = [18., -18., -18.]
+        mesh = skin.surface_nets(env, reflected)
+        p0, p1, p2 = (mesh.verts[ix].astype(float) for ix in mesh.faces.T)
+        signed_vol = float(np.einsum("ij,ij->", p0, np.cross(p1, p2)) / 6.)
+        self.assertGreater(signed_vol, 0.)
+        center = mesh.verts.mean(axis=0)
+        self.assertGreater(float(np.mean(np.sum((mesh.verts - center) * mesh.normals, axis=1))), 0.9)
+
+        # _skin_offset must find a triangle even when vertex 0 is >8 mm from the query point.
+        verts = np.array([[-15., 0., 2.], [1., -1., 2.], [1., 1., 2.]], dtype=np.float32)
+        normals = np.tile([0., 0., 1.], (3, 1)).astype(np.float32)
+        faces = np.array([[0, 1, 2]], dtype=np.int32)
+        tri_mesh = skin.Skin(verts, normals, faces)
+        offset = head._skin_offset(tri_mesh, np.array([0., 0., 0.]), np.array([0., 0., 1.]))
+        self.assertIsNotNone(offset)
+        self.assertAlmostEqual(float(offset), 2.0, places=6)

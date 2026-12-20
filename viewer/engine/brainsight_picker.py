@@ -4,7 +4,7 @@ from datetime import datetime
 from functools import partial
 
 import numpy as np
-from brainsight_plan import LABELS, LANDMARKS, NAMES, export, grid_points, require
+from brainsight_plan import LABELS, LANDMARKS, NAMES, export, grid_samples, overlay_keys, require
 from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import binary_erosion
 
@@ -50,8 +50,10 @@ def render(study, point, view, width, height, region=None, threshold=3.1, zoom=1
         index[z] = point[z]
         return a[tuple(index)].T[::-1]
 
-    if not hasattr(study, "window"):
-        study.window = np.percentile(study.t1[study.brain], 99.8) * 1.1
+    if not hasattr(study, "window") or study.window <= 0:
+        study.window = float(np.percentile(study.t1[study.brain], 99.8) * 1.1)
+        if study.window <= 0:
+            study.window = max(float(study.t1.max()), 1.0)
     gray = np.clip(cut(study.t1) * 255 / study.window, 0, 255).astype(np.uint8)
     rgb = np.repeat(gray[:, :, None], 3, axis=2)
     if region:
@@ -166,7 +168,7 @@ def run(study, args, marks):
     ).pack(side="left")
     ttk.Label(head, text="RESEARCH DRAFT     •     Native T1     •     No coil poses").pack(side="right")
     options = line(1)
-    choices = [*study.maps, *("rest/" + seed for seed in study.rest_seeds)]
+    choices = overlay_keys(study)
     key = choose(options, choices, study.key, 43, lambda e: jump())
     parcel = choose(
         options,
@@ -282,11 +284,7 @@ def run(study, args, marks):
             "Already in draft",
         )
         n = (
-            sum(
-                study.labels[study.voxel(p)] == LABELS[item["region"]]
-                and float(study.z[study.voxel(p)]) >= item["threshold"]
-                for _, _, p in grid_points(item)
-            )
+            sum(sample["in_roi"] for sample in grid_samples(study, item))
             if item["size"] > 1
             else 1
         )
@@ -314,14 +312,15 @@ def run(study, args, marks):
     def mark():
         require(mode.get(), "Select Anatomy only and locate the landmark on the full-head MRI")
         require(not study.brain[tuple(point)], "Point inside brain mask")
-        marks[landmark.get()] = study.ras(point)
+        marks[landmark.get()] = {"ras": study.ras(point), "source": "manual", "detector_version": None}
         landmark.current((landmark.current() + 1) % 4)
         draw()
 
     def recall():
         require(landmark.get() in marks, "This landmark has not been placed")
         mode.set(True)
-        point[:] = study.voxel(marks[landmark.get()])
+        entry = marks[landmark.get()]
+        point[:] = study.voxel(entry["ras"] if isinstance(entry, dict) else entry)
         draw()
 
     button(controls, "Record", mark)
@@ -339,7 +338,18 @@ def run(study, args, marks):
             if marks and not messagebox.askyesno("Verify landmarks",
                     "Have you checked all four points against the individual full-head MRI?", parent=root):
                 return
-            confirmed = [{"name": k, "ras": v, "verified": True, "source": "manual"} for k, v in marks.items()]
+            confirmed = [
+                {
+                    "name": k,
+                    "ras": v["ras"],
+                    "verified": True,
+                    "source": v.get("source", "manual"),
+                    **({"detector_version": v["detector_version"]} if v.get("detector_version") is not None else {}),
+                }
+                if isinstance(v, dict)
+                else {"name": k, "ras": v, "verified": True, "source": "manual"}
+                for k, v in marks.items()
+            ]
             export(study, items, confirmed, out, not args.images_only)
         finally:
             study.select(current)

@@ -98,16 +98,27 @@ def _compute_depth_mm(study, ijk, normal, head_mask=None):
     steps = np.arange(.5, 100.5, .5)
     voxels = np.rint(ijk + steps[:, None] * (n / np.linalg.norm(n))).astype(int)
     valid = np.all((voxels >= 0) & (voxels < np.array(study.ref.shape)), axis=1)
-    exits = np.flatnonzero(~head_mask[tuple(voxels[valid].T)])
+    valid_voxels = voxels[valid]
+    valid_steps = steps[valid]
+    exits = np.flatnonzero(~head_mask[tuple(valid_voxels.T)])
     if not len(exits):
         return None
     first = int(exits[0])
     if use_anatomy:
         from brainsight_head import _edge_distance
         # A zero-padded crop can look like an exit even inside the working array.
-        if _edge_distance(study.head, study.ras(voxels[first])) <= 1.:
+        if _edge_distance(study.head, study.ras(valid_voxels[first])) <= 1.:
             return None
-    return float(steps[first])
+    return float(valid_steps[first])
+
+
+def _patch_weights(d2):
+    """Coil-scale 18 mm Gaussian weights multiplied by a C^2 taper vanishing smoothly at 28 mm."""
+    r = np.sqrt(d2)
+    t = np.clip((r - 18.) / 10., 0., 1.)
+    u = 1. - t
+    window = (u**3) * (1. + 3. * t + 6. * t * t)
+    return np.exp(-d2 / (2. * 18.**2)) * window
 
 
 def _skin_patch(mesh, c, n0):
@@ -116,7 +127,7 @@ def _skin_patch(mesh, c, n0):
     ids = ids[mesh.normals.take(ids, axis=0) @ n0 > .25]
     delta = mesh.tree.data.take(ids, axis=0) - c
     d2 = np.einsum("ij,ij->i", delta, delta)
-    return ids, np.exp(-d2 / (2. * 18.**2))
+    return ids, _patch_weights(d2)
 
 
 class _SkinPatch:
@@ -152,7 +163,7 @@ class _SkinPatch:
             self.sampled = _skin_patch(self.mesh, c, n0)
         else:
             inside = d2 <= 28.**2
-            self.sampled = self.ids[inside], np.exp(-d2[inside] / (2. * 18.**2))
+            self.sampled = self.ids[inside], _patch_weights(d2[inside])
         self.last = c
         return self.sampled
 
@@ -166,7 +177,10 @@ def _skin_normal(mesh, c, n0):
         ids, weights = _skin_patch(mesh, c, n0)
     if not len(ids):
         return None
-    return _unit(weights @ mesh.normals.take(ids, axis=0))
+    vec = weights @ mesh.normals.take(ids, axis=0)
+    if np.linalg.norm(vec) < 1e-12:
+        return None
+    return _unit(vec)
 
 
 def _contact(study, point, n0):
@@ -247,11 +261,17 @@ def _ray_hits(mesh, p, z):
     hits = []
     for k in np.argsort(depths, kind="stable"):
         t = float(depths[k])
-        if t <= 0. or (hits and t - hits[-1][0] <= 1e-6):
-            continue  # Shared edges and corners count as one crossing.
+        if t <= 0.:
+            continue
         face = int(faces[k])
         a, b, c = mesh.tree.data[mesh.faces[face]]
-        hits.append((t, float(_unit(_cross(b - a, c - a)) @ z), face))
+        cosine = float(_unit(_cross(b - a, c - a)) @ z)
+        if hits and t - hits[-1][0] <= 1e-6:
+            # Shared edges and corners count as one crossing; keep the maximum outward cosine.
+            if cosine > hits[-1][1]:
+                hits[-1] = (hits[-1][0], cosine, face)
+            continue
+        hits.append((t, cosine, face))
     return hits
 
 
@@ -326,6 +346,7 @@ def _solve_contact(study, p, n0):
     patch, z = seed
     mesh = head.mesh
     best = None
+    best_normal = None
     for _ in range(24):
         hits = _ray_hits(mesh, p, z)
         if not hits or hits[0][1] <= 0.:
@@ -336,13 +357,38 @@ def _solve_contact(study, p, n0):
         if normal is None:
             break
         tilt = _angle_deg(z, normal)
-        # A sharp patch cutoff can cycle. Keep the direction that produced this
-        # hit together with that hit, even when the next iteration is worse.
+        # Keep the direction that produced this hit together with that hit,
+        # even when a later iteration is worse.
         if best is None or (tilt, t) < best[:2]:
             best = (tilt, t, z, c, hits)
+            best_normal = normal
         if tilt <= .005:
             break
         z = normal
+    # If undamped Picard stalled or oscillated above the convergence gate,
+    # retry with damped half-steps from the best valid ray found so far.
+    if best is not None and best[0] > .05 and best_normal is not None:
+        mid = .5 * best[2] + .5 * best_normal
+        if np.linalg.norm(mid) >= 1e-12:
+            z = _unit(mid)
+            for _ in range(24):
+                hits = _ray_hits(mesh, p, z)
+                if not hits or hits[0][1] <= 0.:
+                    break
+                t = hits[0][0]
+                c = p + t * z
+                normal = _skin_normal(patch, c, n0)
+                if normal is None:
+                    break
+                tilt = _angle_deg(z, normal)
+                if (tilt, t) < best[:2]:
+                    best = (tilt, t, z, c, hits)
+                if tilt <= .005:
+                    break
+                mid = .5 * z + .5 * normal
+                if np.linalg.norm(mid) < 1e-12:
+                    break
+                z = _unit(mid)
     if best is None:
         return fallback("No outward Skin intersection with a usable normal was found.")
     tilt, t, z, c, hits = best
@@ -375,9 +421,13 @@ def _solve_contact(study, p, n0):
         warnings.append("Steep scalp angle (>30°). Review coil access near the ear or face.")
     if rise > 2.:
         warnings.append(DISK_WARNING.format(rise))
-    return z, dict(trajectory_method="scalp_normal", contact_status="ok", scalp_ras=c.tolist(),
-                   depth_mm=t, tilt_deg=tilt, angle_from_brain_deg=deviation,
-                   min_skin_distance_mm=minimum, disk_rise_mm=rise, contact_warnings=warnings)
+    pose = dict(trajectory_method="scalp_normal", contact_status="ok", scalp_ras=c.tolist(),
+                depth_mm=t, tilt_deg=tilt, angle_from_brain_deg=deviation,
+                min_skin_distance_mm=minimum, disk_rise_mm=rise, contact_warnings=warnings)
+    lesion = getattr(study, "lesion", None)
+    if lesion is not None:
+        pose["ray_distance_to_lesion_mm"] = lesion.ray_distance(p, c)
+    return z, pose
 
 
 def optimize_trajectory(study, p_target, coil_angle=0., base_axes=None, *, normal=None,
@@ -425,8 +475,11 @@ class CorticalEnvelope:
         mask = np.pad(study.brain[region], pad)
         dilated = ndi.distance_transform_edt(~mask) <= 8.
         closed = ndi.distance_transform_edt(dilated) > 8.
-        field = ndi.distance_transform_edt(~closed).astype(np.float32)
-        field -= ndi.distance_transform_edt(closed)
+        field = np.where(
+            closed,
+            0.5 - ndi.distance_transform_edt(closed),
+            ndi.distance_transform_edt(~closed) - 0.5,
+        ).astype(np.float32)
         ndi.gaussian_filter(field, 2., output=field)
         self.field = field
         self.origin = study.ref.affine[:3, 3] + [s.start - pad for s in region]
@@ -559,6 +612,6 @@ def curved_grid_nodes(study, p_center, center_axes, size, spacing, *, curved=Tru
         if residuals is not None:
             pose["envelope_residual_mm"] = float(0. if i == j == 0 else residuals[k])
         nodes.append(dict(pose, i=i, j=j, ras=p.tolist()))
-    if trajectory and spacing in (6., 10.):
+    if trajectory and size > 1:
         _warn_grid_steps(nodes)
     return nodes

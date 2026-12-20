@@ -22,23 +22,37 @@ import warnings
 from itertools import combinations
 from pathlib import Path
 
+import lesion_seg
 import motor_events
 import nibabel as nib
 import numpy as np
 import pandas as pd
+import shift_events
 from nibabel.affines import apply_affine
 
 ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parent.parent)
 FMRIPREP = ROOT / "derivatives" / "fmriprep"
 EVENTS = ROOT / "derivatives" / "events"
 OUT = ROOT / "derivatives" / "firstlevel"
+_DEFAULT_FMRIPREP = FMRIPREP
+_DEFAULT_OUT = OUT
 
 SMOOTHING_FWHM = 5.0
 HIGH_PASS_S = 128  # default cutoff period; a task can set its own ("high_pass_s") to suit its block timing
 HRF_MODEL = "spm + derivative"  # temporal derivative absorbs small (~1-2 s) HRF latency shifts across regions/patients
 NOISE_MODEL = "ar1"
 FD_SPIKE_MM = 0.9
+MAX_CENSORED_PCT = 30.0
 Z_THRESHOLD = 3.1  # nominal one-sided Gaussian display threshold, empirically uncalibrated
+
+
+def derivatives_dir():
+    """Active derivatives root (tracks patched OUT / FMRIPREP / ROOT in tests)."""
+    if OUT != _DEFAULT_OUT:
+        return OUT.parent
+    if FMRIPREP != _DEFAULT_FMRIPREP:
+        return FMRIPREP.parent
+    return ROOT / "derivatives"
 
 # Conditions not listed are left unmodelled and form the implicit baseline.
 # "contrasts" are the named maps that get a row in the summary table, figures and per-run maps.
@@ -167,9 +181,10 @@ CONFOUNDS += [f"a_comp_cor_{i:02d}" for i in range(5)]
 def blocks(events, conditions):
     """Merge consecutive trials of one condition into a block (onset, duration, trial_type)."""
     label = {raw: cond for cond, raws in conditions.items() for raw in raws}
-    ev = events.assign(cond=events["trial_type"].map(label)).sort_values("onset")
-    ev = ev.assign(end=ev["onset"] + ev["duration"], block=(ev["cond"] != ev["cond"].shift()).cumsum())
-    ev = ev.dropna(subset=["cond"])
+    ev = events.assign(cond=events["trial_type"].map(label)).sort_values("onset").reset_index(drop=True)
+    ev = ev.assign(end=ev["onset"] + ev["duration"])
+    gap = (ev["onset"] - ev["end"].shift()) > 2.0
+    ev = ev.assign(block=((ev["cond"] != ev["cond"].shift()) | gap).cumsum()).dropna(subset=["cond"])
     out = ev.groupby("block").agg(onset=("onset", "first"), end=("end", "last"), trial_type=("cond", "first"))
     return out.assign(duration=out["end"] - out["onset"])[["onset", "duration", "trial_type"]].reset_index(drop=True)
 
@@ -181,31 +196,56 @@ def instruction_screens(events):
     a fixation period, and logs no row for it. The converter sets each row's duration to the gap
     to the next row, so the screen is the tail of the row before the block: a last trial that is
     longer than the run's other trials, or the end of a fixation row."""
-    ev = events.sort_values("onset").reset_index(drop=True)
+    attrs = dict(events.attrs)
+    ev = events.sort_values("onset", kind="mergesort").reset_index(drop=True)
     fix = ev["trial_type"].isin(["fix", "fixation"])
+    if not (~fix).any():
+        ev.attrs.update(attrs)
+        return ev
     following = ev["trial_type"].shift(-1)
     before_block = following.notna() & (following != ev["trial_type"]) & ~following.isin(["fix", "fixation"])
-    trial = float(ev.loc[~fix, "duration"].round(1).mode().iloc[0])
+    modes = (
+        ev.loc[~fix]
+        .groupby("trial_type")["duration"]
+        .transform(lambda s: float(s.round(1).mode().iloc[0]) if not s.dropna().empty else np.nan)
+    )
+    trial = pd.Series(np.nan, index=ev.index, dtype=float)
+    trial.loc[~fix] = modes
     extra = ev["duration"] - trial
-    after_trial = before_block & ~fix & (extra > 0.5)
-    screens = [pd.DataFrame({"onset": ev.loc[after_trial, "onset"] + trial,
-                             "duration": extra[after_trial], "trial_type": "instruction"})]
-    ev.loc[after_trial, "duration"] = trial
+    after_trial = before_block & ~fix & extra.notna() & (extra > 0.5)
+    screens = []
+    if after_trial.any():
+        screens.append(pd.DataFrame({
+            "onset": ev.loc[after_trial, "onset"] + trial[after_trial],
+            "duration": extra[after_trial],
+            "trial_type": "instruction",
+        }))
+        ev.loc[after_trial, "duration"] = trial[after_trial]
     after_fix = before_block & fix
-    if after_trial.any() and after_fix.any():
-        screen = float(extra[after_trial].round(1).mode().iloc[0])  # the same screen follows a fixation period
-        ev.loc[after_fix, "duration"] -= screen
-        screens.append(pd.DataFrame({"onset": ev.loc[after_fix, "onset"] + ev.loc[after_fix, "duration"],
-                                     "duration": screen, "trial_type": "instruction"}))
-    return pd.concat([ev, *screens], ignore_index=True).sort_values("onset").reset_index(drop=True)
+    if after_fix.any():
+        screen = float(extra[after_trial].round(1).mode().iloc[0]) if after_trial.any() else 2.0
+        fix_dur = ev.loc[after_fix, "duration"]
+        clamped = np.minimum(screen, np.maximum(fix_dur, 0.0))
+        keep_fix = clamped > 0
+        if keep_fix.any():
+            idx = fix_dur.index[keep_fix]
+            c_dur = clamped.loc[idx]
+            ev.loc[idx, "duration"] = ev.loc[idx, "duration"] - c_dur
+            screens.append(pd.DataFrame({
+                "onset": ev.loc[idx, "onset"] + ev.loc[idx, "duration"],
+                "duration": c_dur,
+                "trial_type": "instruction",
+            }))
+    out = pd.concat([ev, *screens], ignore_index=True).sort_values("onset", kind="mergesort").reset_index(drop=True) if screens else ev
+    out.attrs.update(attrs)
+    return out
 
 
 def press_events(events):
     return motor_events.design_events(events)
 
 
-def task_events(bold, conditions, model_presses=False):
-    ev = events_for(bold)
+def _task_events_from_raw(ev, conditions, model_presses=False):
     if "instruction" in conditions:
         ev = instruction_screens(ev)
     out = blocks(ev, conditions)
@@ -216,16 +256,42 @@ def task_events(bold, conditions, model_presses=False):
     return out
 
 
+def task_events(bold, conditions, model_presses=False):
+    return _task_events_from_raw(events_for(bold), conditions, model_presses=model_presses)
+
+
 def acompcor_columns(tsv, conf, n=5):
-    """First `n` aCompCor columns from fMRIPrep's combined WM+CSF mask, falling back to 00..04."""
+    """First `n` retained aCompCor columns from fMRIPrep's combined WM+CSF mask.
+
+    Falls back to a_comp_cor_00.. only when no JSON sidecar exists.
+    """
     sidecar = Path(tsv).with_suffix(".json")
     if sidecar.exists():
         meta = json.loads(sidecar.read_text())
-        combined = [k for k in meta if re.fullmatch(r"a_comp_cor_\d+", k) and k in conf
-                    and meta[k].get("Mask") == "combined" and meta[k].get("Retained", True)]
-        if combined:
-            return sorted(combined, key=lambda k: int(k.rsplit("_", 1)[1]))[:n]
+        combined = [
+            k for k in meta
+            if re.fullmatch(r"a_comp_cor_\d+", k)
+            and k in conf
+            and isinstance(meta[k], dict)
+            and meta[k].get("Mask") == "combined"
+            and meta[k].get("Retained", True)
+        ]
+        return sorted(combined, key=lambda k: int(k.rsplit("_", 1)[1]))[:n]
     return [f"a_comp_cor_{i:02d}" for i in range(n) if f"a_comp_cor_{i:02d}" in conf]
+
+
+def steady_state_mask(conf, n_frames=None):
+    """Boolean mask of steady-state frames (excluding non_steady_state_outlier* columns)."""
+    n = len(conf) if n_frames is None else int(n_frames)
+    if len(conf) != n:
+        raise ValueError(f"Confounds length {len(conf)} does not match {n} BOLD frames")
+    nss = [c for c in conf.columns if c.startswith("non_steady_state_outlier")]
+    if not nss:
+        return np.ones(n, dtype=bool)
+    steady = ~(conf[nss].fillna(0).to_numpy(dtype=float) != 0).any(axis=1)
+    if not steady.any():
+        raise ValueError("All frames are marked as non-steady-state outliers")
+    return steady
 
 
 # Build nuisance regressors: motion, aCompCor, non-steady-state, and FD spike sticks
@@ -236,7 +302,7 @@ def confounds_for(tsv):
     keep = conf[motion + acompcor_columns(tsv, conf)].fillna(0)
     outliers = [c for c in conf if c.startswith("non_steady_state_outlier")]
     fd = conf["framewise_displacement"].fillna(0).to_numpy()
-    covered = conf[outliers].to_numpy().any(axis=1) if outliers else np.zeros(len(fd), bool)
+    covered = (conf[outliers].fillna(0).to_numpy(dtype=float) != 0).any(axis=1) if outliers else np.zeros(len(fd), bool)
     spikes = pd.DataFrame({f"fd_spike_{i:03d}": (np.arange(len(fd)) == i).astype(float)
                            for i in np.flatnonzero((fd > FD_SPIKE_MM) & ~covered)})
     return pd.concat([keep, conf[outliers], spikes], axis=1), int((fd > FD_SPIKE_MM).sum())
@@ -245,6 +311,34 @@ def confounds_for(tsv):
 def runs_for(sub, task):
     # Any session/acq/run entities (BIDS lets a single run omit run-).
     return sorted(FMRIPREP.glob(f"sub-{sub}/**/func/sub-{sub}_*task-{task}_*space-T1w_desc-preproc_bold.nii.gz"))
+
+
+def filter_usable_runs(sub, task, cache=None):
+    """Split a subject's runs for `task` into (kept_bolds, dropped_reasons).
+
+    Each dropped entry is `(bold, sorted_missing_conditions)`. If `cache` (a dict) is provided,
+    maps each `bold` to `(raw_events, task_events_df)` to avoid re-reading events downstream.
+    """
+    spec = TASKS[task]
+    needed = contrast_conditions(spec)
+    model_presses = spec.get("model_presses", False)
+    kept, dropped = [], []
+    for bold in runs_for(sub, task):
+        raw_ev = events_for(bold)
+        tev = _task_events_from_raw(raw_ev, spec["conditions"], model_presses=model_presses)
+        if cache is not None:
+            cache[bold] = (raw_ev, tev)
+        missing = sorted(needed - set(tev["trial_type"]))
+        if missing:
+            dropped.append((bold, missing))
+        else:
+            kept.append(bold)
+    return kept, dropped
+
+
+def usable_runs(sub, task):
+    """Canonical filtered list of runs for `sub` and `task` containing all required contrast conditions."""
+    return filter_usable_runs(sub, task)[0]
 
 
 def run_labels(bolds):
@@ -296,13 +390,28 @@ def events_for(bold):
 
 def timing(bold):
     """(TR, slice_time_ref); fMRIPrep's slice-timing correction aligns every slice to StartTime."""
-    meta = json.loads(bold.with_suffix("").with_suffix(".json").read_text())
+    meta = json.loads(Path(bold).with_suffix("").with_suffix(".json").read_text())
     tr = float(meta["RepetitionTime"])
-    return tr, float(meta.get("StartTime", 0.0)) / tr
+    if not meta.get("SliceTimingCorrected"):
+        warnings.warn(
+            f"{Path(bold).name}: SliceTimingCorrected is missing or False; defaulting slice_time_ref to 0.5",
+            UserWarning,
+            stacklevel=2,
+        )
+        return tr, 0.5
+    start = meta.get("StartTime")
+    if start is None:
+        warnings.warn(
+            f"{Path(bold).name}: StartTime is missing or null; defaulting slice_time_ref to 0.5",
+            UserWarning,
+            stacklevel=2,
+        )
+        return tr, 0.5
+    return tr, float(start) / tr
 
 
 def anat_file(sub, suffix):
-    hits = [p for p in FMRIPREP.glob(f"sub-{sub}/**/anat/sub-{sub}*{suffix}") if "space-" not in p.name]
+    hits = sorted(p for p in FMRIPREP.glob(f"sub-{sub}/**/anat/sub-{sub}*{suffix}") if "space-" not in p.name)
     return hits[0] if hits else None
 
 
@@ -333,24 +442,18 @@ def check_design(subjects):
         for task, spec in TASKS.items():
             for bold in sorted(raw.glob(f"sub-{sub}/**/func/sub-{sub}_*task-{task}_*bold.nii.gz")):
                 img = nib.load(bold)
-                tr = float(img.header.get_zooms()[3])
-                sidecar = bold.with_suffix("").with_suffix(".json")
-                slice_ref = 0.0
-                if sidecar.exists():
-                    meta = json.loads(sidecar.read_text())
-                    if "SliceTiming" in meta and meta["SliceTiming"]:
-                        slice_ref = float(np.median(meta["SliceTiming"])) / tr
+                meta = shift_events.bids_metadata(bold, raw)
+                tr = float(meta["RepetitionTime"]) if meta.get("RepetitionTime") is not None else float(img.header.get_zooms()[3])
+                slice_timing = meta.get("SliceTiming")
+                if slice_timing:
+                    slice_ref = 0.5 * (float(min(slice_timing)) + float(max(slice_timing))) / tr
+                else:
+                    slice_ref = 0.5
                 frame_times = (np.arange(img.shape[3]) + slice_ref) * tr
                 rel = bold.parent.relative_to(raw)
                 raw_ev = pd.read_csv(EVENTS / rel / bold.name.replace("_bold.nii.gz", "_events.tsv"), sep="\t")
                 raw_ev = motor_events.attach(raw_ev, raw / rel / bold.name.replace("_bold.nii.gz", "_events.tsv"))
-                if "instruction" in spec["conditions"]:
-                    raw_ev = instruction_screens(raw_ev)
-                ev = blocks(raw_ev, spec["conditions"])
-                if spec.get("model_presses"):
-                    presses = press_events(raw_ev)
-                    if len(presses):
-                        ev = pd.concat([ev, presses], ignore_index=True)
+                ev = _task_events_from_raw(raw_ev, spec["conditions"], model_presses=spec.get("model_presses", False))
                 dm = make_first_level_design_matrix(frame_times, ev, hrf_model=HRF_MODEL, drift_model="cosine",
                                                     high_pass=high_pass(spec))
                 summary = ev.groupby("trial_type").agg(n=("onset", "size"), mean_s=("duration", "mean"))
@@ -372,21 +475,32 @@ def roi_masks(dseg, affine):
     ventral = []
     for hemi in (1000, 2000):
         gyrus = dseg == hemi + PRECENTRAL
-        ventral.append(gyrus & (height < np.median(height[gyrus])))
+        ventral.append(gyrus & (height < np.median(height[gyrus])) if gyrus.any() else np.zeros_like(gyrus))
     masks["ventral_precentral"] = tuple(ventral)
     return masks
 
 
-def laterality(zmap, masks, brain):
-    """LI = (L - R) / (L + R) over suprathreshold voxels in each ROI; peaks are within the brain mask."""
+def laterality(zmap, masks, brain, lesion=None):
+    """LI = (L - R) / (L + R) over suprathreshold voxels in each ROI; peaks are within the brain mask.
+
+    When `lesion` is provided, excludes lesion voxels from activation metrics and adds
+    `lesion_pct_L_*` / `lesion_pct_R_*` overlap columns per ROI.
+    """
     out = {}
     for name, (left, right) in masks.items():
-        left, right = left & brain, right & brain
-        nl, nr = int((zmap[left] > Z_THRESHOLD).sum()), int((zmap[right] > Z_THRESHOLD).sum())
+        left_b, right_b = left & brain, right & brain
+        if lesion is not None:
+            left_ok, right_ok = left_b & ~lesion, right_b & ~lesion
+        else:
+            left_ok, right_ok = left_b, right_b
+        nl, nr = int((zmap[left_ok] > Z_THRESHOLD).sum()), int((zmap[right_ok] > Z_THRESHOLD).sum())
         out[f"LI_{name}"] = round((nl - nr) / (nl + nr), 2) if nl + nr >= 10 else np.nan
-        for side, n, roi in (("L", nl, left), ("R", nr, right)):
+        for side, n, roi, roi_b in (("L", nl, left_ok, left_b), ("R", nr, right_ok, right_b)):
             out[f"nvox_{side}_{name}"] = n
             out[f"peakz_{side}_{name}"] = round(float(zmap[roi].max()), 2) if roi.any() else np.nan
+            if lesion is not None:
+                pct = lesion_seg.lesion_overlap_pct(roi_b, lesion)
+                out[f"lesion_pct_{side}_{name}"] = round(pct, 1) if np.isfinite(pct) else np.nan
     return out
 
 
@@ -412,12 +526,22 @@ def sagittal_slices(dseg_file):
     plus one near the midline for the supplementary motor area."""
     img = nib.load(dseg_file)
     data = np.asarray(img.dataobj)
-    x_of = lambda label: apply_affine(img.affine, np.argwhere(data == label))[:, 0]
+
+    def x_of(label):
+        pts = np.argwhere(data == label)
+        return apply_affine(img.affine, pts)[:, 0] if len(pts) else np.array([], dtype=float)
+
     left, right = x_of(1000 + PRECENTRAL), x_of(2000 + PRECENTRAL)
-    outward = 1 if right.mean() > left.mean() else -1  # +1 when right is +x (RAS)
+    if not len(right):
+        return []
+    if len(left):
+        outward = 1 if right.mean() > left.mean() else -1  # +1 when right is +x (RAS)
+        midline = (left.mean() + right.mean()) / 2
+    else:
+        outward = 1 if right.mean() >= 0 else -1
+        midline = 0.0
     lateral_end = np.percentile(right, 98 if outward > 0 else 2)
     medial_end = np.percentile(right, 40 if outward > 0 else 60)
-    midline = (left.mean() + right.mean()) / 2
     sma = midline + 5 * outward
     return [round(float(x), 1) for x in np.linspace(lateral_end, medial_end, 6)] + [round(float(sma), 1)]
 
@@ -436,37 +560,172 @@ def sagittal_figure(zmap_img, t1w, precentral_img, cuts, path, title):
     plt.close(fig)
 
 
+def _write_json_atomic(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, indent=2) + "\n")
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def write_dataset_description(out_root=None):
+    out_root = Path(OUT if out_root is None else out_root)
+    _write_json_atomic(out_root / "dataset_description.json", {
+        "Name": "Native-space first-level task GLMs",
+        "BIDSVersion": "1.9.0",
+        "DatasetType": "derivative",
+        "GeneratedBy": [{
+            "Name": "code/firstlevel.py",
+            "Description": (
+                f"Single-subject native T1w-space task GLMs ({HRF_MODEL}, {NOISE_MODEL}, "
+                f"{SMOOTHING_FWHM:g} mm FWHM smoothed and unsmoothed)"
+            ),
+        }],
+        "SourceDatasets": [{"URL": "bids::derivatives/fmriprep"}, {"URL": "bids::derivatives/events"}],
+    })
+
+
+def load_bold_lesion_mask(sub, ref_mask):
+    """Resample the subject's active volumetric lesion mask to `ref_mask`'s grid, or None if absent."""
+    from nilearn.image import resample_to_img
+
+    deriv = derivatives_dir()
+    active = lesion_seg.active_lesion_mask(deriv, sub)
+    if active is None:
+        return None
+    lesion_img = nib.load(active.path)
+    lesion_seg.assert_binary_mask(lesion_img.dataobj, str(active.path))
+    affine = np.asarray(lesion_img.affine, float)
+    try:
+        rev = lesion_seg.metrics_path(deriv, sub, "reviewed")
+        auto = lesion_seg.metrics_path(deriv, sub, "nnunet")
+        prov = json.loads(rev.read_text()) if (active.source == "reviewed" and rev.is_file()) else (
+            json.loads(auto.read_text()) if auto.is_file() else {}
+        )
+        t1w = (
+            lesion_seg.resolve(prov["input_t1w"])
+            if prov.get("input_t1w")
+            else lesion_seg.default_t1w(sub, ROOT / "rawdata")
+        )
+        xfm = lesion_seg.find_orig_to_t1w_xfm(deriv, sub, t1w)
+        if xfm is not None:
+            affine = np.linalg.inv(lesion_seg.itk_affine_ras(xfm)) @ affine
+    except FileNotFoundError:
+        pass
+    lesion_t1w = nib.Nifti1Image((np.asarray(lesion_img.dataobj) > 0).astype(np.uint8), affine)
+    if lesion_t1w.shape == ref_mask.shape and np.allclose(lesion_t1w.affine, ref_mask.affine, atol=1e-3):
+        return np.asarray(lesion_t1w.dataobj) > 0
+    resampled = resample_to_img(
+        lesion_t1w, ref_mask, interpolation="nearest", force_resample=True, copy_header=True
+    )
+    return np.asarray(resampled.dataobj) > 0
+
+
+def _smooth_excluding_lesion(bold_path, lesion_mask, fwhm, ref_mask):
+    """Normalized 3D Gaussian smoothing excluding lesion voxels to prevent cavity bleed."""
+    from nilearn.image import resample_to_img
+    from scipy.ndimage import gaussian_filter
+
+    img = nib.load(bold_path)
+    if img.shape[:3] != ref_mask.shape or not np.allclose(img.affine, ref_mask.affine, atol=1e-3):
+        img = resample_to_img(img, ref_mask, force_resample=True, copy_header=True)
+    data = np.array(img.get_fdata(dtype=np.float32), copy=True)
+    keep = ~lesion_mask
+    zooms = np.sqrt((img.affine[:3, :3] ** 2).sum(0))
+    sigma = np.asarray(fwhm, dtype=float) / (np.sqrt(8.0 * np.log(2.0)) * zooms)
+    weight = gaussian_filter(keep.astype(np.float32), sigma=sigma, mode="constant", cval=0.0)
+    inv_w = np.where(keep & (weight > 1e-6), 1.0 / np.maximum(weight, 1e-6), 0.0).astype(np.float32)
+    for t in range(data.shape[3]):
+        vol = data[..., t]
+        vol[lesion_mask] = 0.0
+        data[..., t] = gaussian_filter(vol, sigma=sigma, mode="constant", cval=0.0) * inv_w
+    return nib.Nifti1Image(data, img.affine, img.header)
+
+
+class _VolumeGLM:
+    """Single-pass multi-run native-space GLM exposing fixed-effects and per-run contrasts."""
+
+    def __init__(self, masker, labels, results, design_matrices):
+        self.masker_ = masker
+        self.labels_ = labels
+        self.results_ = results
+        self.design_matrices_ = design_matrices
+
+    def run_contrast(self, run_idx, expr):
+        from nilearn.glm.contrasts import compute_contrast, expression_to_contrast_vector
+
+        cvec = expression_to_contrast_vector(expr, self.design_matrices_[run_idx].columns.tolist())
+        return compute_contrast(self.labels_[run_idx], self.results_[run_idx], cvec)
+
+    def compute_contrast(self, expr, output_type="z_score"):
+        from nilearn.glm.contrasts import compute_fixed_effect_contrast, expression_to_contrast_vector
+
+        cvecs = [expression_to_contrast_vector(expr, dm.columns.tolist()) for dm in self.design_matrices_]
+        con = compute_fixed_effect_contrast(self.labels_, self.results_, cvecs)
+        img = self.masker_.inverse_transform(getattr(con, output_type)())
+        img.header["descrip"] = f"{output_type} of contrast {expr}"
+        return img
+
+
+def fit_volume_glm(bolds, design_matrices, mask_img, smoothing_fwhm, lesion_mask=None, steady_masks=None):
+    """Fit each run once with steady-state mean scaling and optional lesion-aware smoothing."""
+    from nilearn.glm.first_level import run_glm
+    from nilearn.glm.regression import SimpleRegressionResults
+    from nilearn.maskers import NiftiMasker
+
+    use_lesion_smooth = lesion_mask is not None and lesion_mask.any() and smoothing_fwhm is not None
+    masker = NiftiMasker(mask_img=mask_img, smoothing_fwhm=None if use_lesion_smooth else smoothing_fwhm).fit()
+    labels_list, results_list = [], []
+    if steady_masks is None:
+        steady_masks = [None] * len(bolds)
+    for bold, dm, steady in zip(bolds, design_matrices, steady_masks):
+        src = _smooth_excluding_lesion(bold, lesion_mask, smoothing_fwhm, mask_img) if use_lesion_smooth else str(bold)
+        Y = masker.transform(src)
+        del src
+        if Y.shape[0] != len(dm):
+            raise ValueError(f"BOLD frames ({Y.shape[0]}) != design rows ({len(dm)}) for {bold.name}")
+        ref_y = Y[steady] if steady is not None else Y
+        mean = np.maximum(ref_y.mean(axis=0), 1.0)
+        Y = 100.0 * (Y / mean - 1.0)
+        labels, results = run_glm(Y, dm.to_numpy(), noise_model=NOISE_MODEL, random_state=0)
+        labels_list.append(labels)
+        results_list.append({k: SimpleRegressionResults(v) for k, v in results.items()})
+        del Y
+    return _VolumeGLM(masker, labels_list, results_list, design_matrices)
+
+
 # Fit smoothed and unsmoothed T1w-space GLMs for every task a subject completed
 def fit_subject(sub):
-    from nilearn.glm.first_level import FirstLevelModel
+    from nilearn.glm.first_level import make_first_level_design_matrix
     from nilearn.image import resample_to_img
     from nilearn.masking import intersect_masks
 
+    write_dataset_description(OUT)
     out = OUT / f"sub-{sub}"
     (out / "figures").mkdir(parents=True, exist_ok=True)
     t1w = anat_file(sub, "desc-preproc_T1w.nii.gz")
     dseg_file = anat_file(sub, "desc-aparcaseg_dseg.nii.gz")
-    rows, zmaps, grid_masks, qc = [], {}, {}, []
+    rows, zmaps, grid_masks, qc, dof_records = [], {}, {}, [], {}
     estimates = out / "estimates"
     estimates.mkdir(exist_ok=True)
+    cuts, precentral_img = [], None
     if dseg_file is not None:
-        from nilearn.image import math_img
-
         cuts = sagittal_slices(dseg_file)
-        precentral_img = math_img(f"img == {2000 + PRECENTRAL}", img=str(dseg_file))
+        if cuts:
+            from nilearn.image import math_img
+
+            precentral_img = math_img(f"img == {2000 + PRECENTRAL}", img=str(dseg_file))
 
     for task, spec in TASKS.items():
-        bolds = runs_for(sub, task)
-        needed = contrast_conditions(spec)
         model_presses = spec.get("model_presses", False)
-        kept = []
-        for bold in bolds:
-            missing = needed - set(task_events(bold, spec["conditions"], model_presses=model_presses)["trial_type"])
-            if missing:
-                print(f"sub-{sub} {task}: leaving out {bold.name} (no {', '.join(sorted(missing))} events)", flush=True)
-            else:
-                kept.append(bold)
-        bolds = kept
+        run_cache = {}
+        bolds, dropped = filter_usable_runs(sub, task, cache=run_cache)
+        for bold, missing in dropped:
+            print(f"sub-{sub} {task}: leaving out {bold.name} (no {', '.join(missing)} events)", flush=True)
         if not bolds:
             continue
         timings = [timing(b) for b in bolds]
@@ -481,50 +740,74 @@ def fit_subject(sub):
                          for m in masks_raw]
         mask = intersect_masks(masks_aligned, threshold=1)
         brain = np.asarray(mask.dataobj) > 0
-        events, confounds, spikes = [], [], []
-        for bold in bolds:
-            events.append(task_events(bold, spec["conditions"], model_presses=model_presses))
+        lesion_bold = load_bold_lesion_mask(sub, ref_mask)
+        if lesion_bold is not None:
+            fit_brain = brain & ~lesion_bold
+            if not fit_brain.any():
+                raise ValueError(f"sub-{sub} {task}: no non-lesion brain voxels available")
+            glm_mask = nib.Nifti1Image(fit_brain.astype(np.uint8), mask.affine, mask.header)
+        else:
+            fit_brain = brain
+            glm_mask = mask
+
+        dms, steady_masks, spikes = [], [], []
+        for bold, (t_r, sr) in zip(bolds, timings):
+            trials, ev = run_cache[bold]
             tsv = Path(str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv")
-            conf, n = confounds_for(tsv)
-            confounds.append(conf)
-            spikes.append(n)
-            trials = events_for(bold)
+            conf, n_spikes = confounds_for(tsv)
+            spikes.append(n_spikes)
+            n_vols = int(nib.load(bold).shape[3])
+            steady = steady_state_mask(conf, n_vols)
+            steady_masks.append(steady)
+            dm = make_first_level_design_matrix(
+                t_r * (np.arange(n_vols) + sr),
+                ev,
+                hrf_model=HRF_MODEL,
+                drift_model="cosine",
+                high_pass=high_pass(spec),
+                add_regs=conf.to_numpy(),
+                add_reg_names=list(conf.columns),
+            )
+            rank = int(np.linalg.matrix_rank(dm.to_numpy()))
+            if rank != dm.shape[1]:
+                raise ValueError(f"sub-{sub} {bold.name}: rank-deficient design matrix ({rank}/{dm.shape[1]})")
+            residual_df = int(dm.shape[0] - dm.shape[1])
+            if residual_df <= 0:
+                raise ValueError(f"sub-{sub} {bold.name}: non-positive residual degrees of freedom ({residual_df})")
+            dms.append(dm)
+            censor_cols = [c for c in conf.columns if c.startswith(("non_steady_state_outlier", "fd_spike_"))]
+            n_censored = (
+                int((conf[censor_cols].fillna(0).to_numpy(dtype=float) != 0).any(axis=1).sum())
+                if censor_cols
+                else 0
+            )
+            censored_pct = round(100.0 * n_censored / n_vols, 1) if n_vols else 0.0
+            high_motion = censored_pct > MAX_CENSORED_PCT
+            if high_motion:
+                warnings.warn(
+                    f"sub-{sub} {bold.name}: {censored_pct:.1f}% frames censored (>{MAX_CENSORED_PCT:g}%; "
+                    f"{n_spikes} FD spikes, residual_df={residual_df})",
+                    UserWarning,
+                    stacklevel=2,
+                )
             n_keys = len(press_events(trials)) if model_presses else 0
             src = trials.attrs.get("motor_source", "trial RT" if model_presses else "n/a")
-            qc.append(dict(run=bold.name.split("_space-")[0], motor_source=src, presses=n_keys,
-                           status="WARN" if model_presses and not n_keys else "OK",
-                           spikes=n, start_time_s=round(np.prod(timing(bold)),4),
-                           aCompCor=",".join(c for c in conf if c.startswith("a_comp_cor"))))
+            qc.append(dict(
+                run=bold.name.split("_space-")[0],
+                motor_source=src,
+                presses=n_keys,
+                status="WARN" if (model_presses and not n_keys) or high_motion else "OK",
+                spikes=n_spikes,
+                censored_pct=censored_pct,
+                residual_df=residual_df,
+                start_time_s=round(t_r * sr, 4),
+                aCompCor=",".join(c for c in conf if c.startswith("a_comp_cor")),
+            ))
 
-        # Build explicit per-run design matrices when runs have different slice-timing references
-        t_r, slice_ref = timings[0]
-        mixed_slice_ref = (max(sr for _, sr in timings) - min(sr for _, sr in timings)) > 0.01
-
-        def model(smoothing=SMOOTHING_FWHM, sr=slice_ref):
-            return FirstLevelModel(t_r=t_r, slice_time_ref=sr, hrf_model=HRF_MODEL,
-                                   drift_model="cosine", high_pass=high_pass(spec), mask_img=mask,
-                                   smoothing_fwhm=smoothing, noise_model=NOISE_MODEL, minimize_memory=True,
-                                   n_jobs=1)
-
-        def fit(smoothing=SMOOTHING_FWHM, per_run=True):
-            if mixed_slice_ref:
-                from nilearn.glm.first_level import make_first_level_design_matrix
-                dms = [make_first_level_design_matrix(
-                           tr * (np.arange(nib.load(b).shape[3]) + sr), e, hrf_model=HRF_MODEL,
-                           drift_model="cosine", high_pass=high_pass(spec),
-                           add_regs=c.to_numpy(), add_reg_names=list(c.columns))
-                       for b, (tr, sr), e, c in zip(bolds, timings, events, confounds)]
-                joint = model(smoothing).fit([str(b) for b in bolds], design_matrices=dms)
-                runs = [model(smoothing, sr).fit(str(b), design_matrices=dm)
-                        for b, (_, sr), dm in zip(bolds, timings, dms)] if per_run and len(bolds) > 1 else []
-                return joint, runs
-            joint = model(smoothing).fit([str(b) for b in bolds], events=events, confounds=confounds)
-            runs = [model(smoothing).fit(str(b), events=e, confounds=c) for b, e, c in zip(bolds, events, confounds)
-                    ] if per_run and len(bolds) > 1 else []
-            return joint, runs
-
-        glm, per_run = fit()
-        unsmoothed, _ = fit(None, per_run=False)  # for the surface maps
+        # Single-pass fits: extract per-run contrasts directly from glm.labels_[i] / glm.results_[i]
+        glm = fit_volume_glm(bolds, dms, glm_mask, SMOOTHING_FWHM, lesion_mask=lesion_bold, steady_masks=steady_masks)
+        unsmoothed = fit_volume_glm(bolds, dms, glm_mask, None, lesion_mask=None, steady_masks=steady_masks)
+        labels = run_labels(bolds)
 
         for name, expr in spec["contrasts"].items():
             z = glm.compute_contrast(expr, output_type="z_score")
@@ -545,25 +828,30 @@ def fit_subject(sub):
             zdata = z.get_fdata()
             zmaps[(task, name)] = z
             row = {"subject": sub, "task": task, "contrast": name, "runs": len(bolds),
-                   "fd_spikes": sum(spikes), "nvox_z>3.1": int((zdata > Z_THRESHOLD).sum()),
-                   "peak_z": round(float(zdata.max()), 2),
+                   "fd_spikes": sum(spikes), "nvox_z>3.1": int((zdata[fit_brain] > Z_THRESHOLD).sum()),
+                   "peak_z": round(float(zdata[fit_brain].max()), 2) if fit_brain.any() else np.nan,
                    "highpass_se_inflation": max(se_inflation(dm, expr) for dm in glm.design_matrices_)}
             if masks is not None:
-                row.update(laterality(zdata, masks, brain))
-            # Save per-run effect sizes and variances for downstream GLS and visit checks
-            for label, m in zip(run_labels(bolds), per_run or [glm]):
-                for kind in ("effect_size", "effect_variance"):
-                    m.compute_contrast(expr, output_type=kind).to_filename(
-                        estimates / f"{stem}_{label}_{kind}.nii.gz")
-            if per_run:
-                run_maps = [m.compute_contrast(expr, output_type="z_score") for m in per_run]
-                for label, rz in zip(run_labels(bolds), run_maps):
+                row.update(laterality(zdata, masks, brain, lesion=lesion_bold))
+            # Extract per-run effect sizes, variances, dof, and z-maps directly without refitting
+            run_maps = []
+            for i, label in enumerate(labels):
+                con = glm.run_contrast(i, expr)
+                glm.masker_.inverse_transform(con.effect_size()).to_filename(
+                    estimates / f"{stem}_{label}_effect_size.nii.gz")
+                glm.masker_.inverse_transform(con.effect_variance()).to_filename(
+                    estimates / f"{stem}_{label}_effect_variance.nii.gz")
+                dof_records[f"{stem}_{label}"] = float(con.dof)
+                if len(bolds) > 1:
+                    rz = glm.masker_.inverse_transform(con.z_score())
                     rz.to_filename(out / f"{stem}_{label}_stat-z.nii.gz")
-                pairs = [dice(a, b) for a, b in combinations(run_maps, 2)]
-                row["run_dice"] = round(float(np.nanmean(pairs)), 2) if pairs else np.nan
+                    run_maps.append(rz)
+            if len(run_maps) > 1:
+                run_pairs = [dice(a, b) for a, b in combinations(run_maps, 2)]
+                row["run_dice"] = round(float(np.nanmean(run_pairs)), 2) if run_pairs else np.nan
             figure(z, str(t1w) if t1w else None, out / "figures" / f"{stem}.png",
                    f"sub-{sub} {task}: {name}")
-            if dseg_file is not None:
+            if precentral_img is not None and cuts:
                 sagittal_figure(z, str(t1w) if t1w else None, precentral_img, cuts,
                                 out / "figures" / f"{stem}_view-sagittal.png",
                                 f"sub-{sub} {task}: {name} (right hemisphere; cyan = precentral gyrus)")
@@ -576,6 +864,7 @@ def fit_subject(sub):
                     out / f"{stem}_desc-unsmoothed_stat-z.nii.gz")
         print(f"sub-{sub} {task}: {len(bolds)} run(s) done", flush=True)
 
+    _write_json_atomic(estimates / "dof.json", dof_records)
     pd.DataFrame(qc).to_csv(out / f"sub-{sub}_run_qc.tsv", sep="\t", index=False)
     summary = pd.DataFrame(rows)
     overlap = []
@@ -601,16 +890,24 @@ def main():
         check_design(subjects)
         return
 
-    from concurrent.futures import ProcessPoolExecutor
+    if not subjects:
+        print("no subjects found", flush=True)
+        return
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    with ProcessPoolExecutor(max_workers=len(subjects)) as pool:
-        list(pool.map(fit_subject, subjects))
-    # Group tables cover every subject analysed so far, not only this invocation's.
-    for name, pattern in [("summary.tsv", "sub-*/sub-*_summary.tsv"), ("task_overlap.tsv", "sub-*/sub-*_task-overlap.tsv")]:
-        tables = [pd.read_csv(f, sep="\t") for f in sorted(OUT.glob(pattern)) if f.stat().st_size > 3]
-        if tables:
-            pd.concat(tables).to_csv(OUT / name, sep="\t", index=False)
+    from concurrent.futures import ProcessPoolExecutor
+    import group_tables
+
+    write_dataset_description(OUT)
+    max_workers = min(len(subjects), max(1, (os.cpu_count() or 2) // 2))
+    if max_workers == 1:
+        for sub in subjects:
+            fit_subject(sub)
+    else:
+        with ProcessPoolExecutor(max_workers=max_workers) as pool:
+            list(pool.map(fit_subject, subjects))
+    # Rebuild cohort tables atomically under flock via group_tables.refresh().
+    deriv = derivatives_dir()
+    group_tables.refresh(deriv.parent if deriv.name == "derivatives" else ROOT)
     print(f"done: {OUT / 'summary.tsv'}")
 
 

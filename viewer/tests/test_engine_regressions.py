@@ -257,6 +257,148 @@ class GyrusAlignment(unittest.TestCase):
             self.assertEqual(score, 0.)
             self.assertIn("ambiguous", " ".join(warnings))
 
+    def test_handle_polarity_posterior_temporo_occipital_stability(self):
+        # Sweep z smoothly across the posterior temporo-occipital singularity pref || z
+        # on both hemispheres. Handle direction must never flip 180° inside the cone.
+        study = SimpleNamespace(head=SimpleNamespace(frame=SimpleNamespace(x=np.array([1., 0., 0.]))))
+        for h, side in (("L", -1.), ("R", 1.)):
+            z0 = np.array([.25 * side, -1., -.25])
+            z0 /= np.linalg.norm(z0)
+            handles = []
+            for dr in (-0.06, -0.02, 0.0, 0.02, 0.06):
+                for ds in (-0.06, 0.0, 0.06):
+                    z = z0 + np.array([dr, 0., ds])
+                    z /= np.linalg.norm(z)
+                    # Tangent handle with an inferior component (orthogonal to z).
+                    raw = np.array([0., 0., -1.]) - ((-1. * z[2]) * z)
+                    raw /= np.linalg.norm(raw)
+                    warnings = []
+                    # Supply alternating initial signs to confirm determinism too.
+                    seed = raw if (len(handles) % 2 == 0) else -raw
+                    resolved, score = cortex._handle_polarity(study, h, z, seed, warnings)
+                    self.assertLess(score, .10)
+                    self.assertIn("ambiguous", " ".join(warnings))
+                    handles.append(resolved)
+            for other in handles[1:]:
+                self.assertGreater(float(handles[0] @ other), 0.95, "180° flip across singularity")
+
+    def test_exact_signed_volume_normals_on_nonconvex_shell(self):
+        # Build a closed thick C-shaped bowl whose vertex centroid lies OUTSIDE the shell
+        # so the centroid-dot heuristic gives a negative mean even for outward normals.
+        # Parametric thick spherical cap: polar angle phi in [0, 0.65*pi], outer R=20, inner R=17.
+        n_phi, n_th = 16, 24
+        phis = np.linspace(0., 0.72 * np.pi, n_phi)
+        ths = np.linspace(0., 2. * np.pi, n_th, endpoint=False)
+        verts, faces = [], []
+
+        def add_ring(r, phi):
+            start = len(verts)
+            for th in ths:
+                verts.append([r * np.sin(phi) * np.cos(th), r * np.sin(phi) * np.sin(th), r * np.cos(phi)])
+            return start
+
+        # North pole outer (0) and inner (1)
+        verts.append([0., 0., 20.])
+        verts.append([0., 0., 17.])
+        outer_rings = [add_ring(20., p) for p in phis[1:]]
+        inner_rings = [add_ring(17., p) for p in phis[1:]]
+        # Outer cap from north pole
+        for j in range(n_th):
+            jn = (j + 1) % n_th
+            faces.append([0, outer_rings[0] + j, outer_rings[0] + jn])
+        for r0, r1 in zip(outer_rings[:-1], outer_rings[1:]):
+            for j in range(n_th):
+                jn = (j + 1) % n_th
+                faces.append([r0 + j, r1 + j, r1 + jn])
+                faces.append([r0 + j, r1 + jn, r0 + jn])
+        # Rim connecting outer bottom ring to inner bottom ring
+        ob, ib = outer_rings[-1], inner_rings[-1]
+        for j in range(n_th):
+            jn = (j + 1) % n_th
+            faces.append([ob + j, ib + j, ib + jn])
+            faces.append([ob + j, ib + jn, ob + jn])
+        # Inner surface (reversed winding relative to outer)
+        for r0, r1 in zip(inner_rings[:-1], inner_rings[1:]):
+            for j in range(n_th):
+                jn = (j + 1) % n_th
+                faces.append([r0 + j, r1 + jn, r1 + j])
+                faces.append([r0 + j, r0 + jn, r1 + jn])
+        for j in range(n_th):
+            jn = (j + 1) % n_th
+            faces.append([1, inner_rings[0] + jn, inner_rings[0] + j])
+
+        verts = np.asarray(verts, dtype=np.float64)
+        # Shift inner-wall density / elongate rim lip inward so centroid dot is negative on outward normals.
+        outward_faces = np.asarray(faces, dtype=np.int32)
+        fn = np.cross(verts[outward_faces[:, 1]] - verts[outward_faces[:, 0]],
+                      verts[outward_faces[:, 2]] - verts[outward_faces[:, 0]])
+        center = verts.mean(axis=0)
+        if np.einsum("ij,ij->i", verts[outward_faces[:, 0]] - center, fn).sum() < 0.:
+            outward_faces = outward_faces[:, [0, 2, 1]]
+        # Verify exact signed volume is positive for outward_faces.
+        normals_out, faces_out = cortex._compute_vertex_normals(verts, outward_faces)
+        np.testing.assert_array_equal(faces_out, outward_faces)
+        # Reversing winding must flip back to positive signed volume.
+        inward_faces = outward_faces[:, [0, 2, 1]]
+        normals_fixed, faces_fixed = cortex._compute_vertex_normals(verts, inward_faces)
+        np.testing.assert_array_equal(faces_fixed, outward_faces)
+        np.testing.assert_allclose(normals_fixed, normals_out, atol=1e-6)
+        # Also verify a heavily indented non-convex box where centroid dot heuristic fails.
+        # Construct a closed flat-bottomed concave U-prism where >55% of vertices face inward toward centroid.
+        u_outer = np.array([[0, 0], [10, 0], [10, 10], [8, 10], [8, 2], [2, 2], [2, 10], [0, 10]], float)
+        # Subdivide the concave inner well heavily so most vertices sit inside the concave pocket.
+        inner_wall = np.vstack([
+            np.column_stack([np.full(20, 8.), np.linspace(10., 2., 20, endpoint=False)]),
+            np.column_stack([np.linspace(8., 2., 20, endpoint=False), np.full(20, 2.)]),
+            np.column_stack([np.full(20, 2.), np.linspace(2., 10., 20, endpoint=False)]),
+        ])
+        poly = np.vstack([[[0., 10.], [0., 0.], [10., 0.], [10., 10.]], inner_wall])
+        m = len(poly)
+        pv = np.vstack([np.column_stack([poly, np.zeros(m)]), np.column_stack([poly, np.full(m, 4.)])])
+        pf = []
+        # Side walls
+        for k in range(m):
+            kn = (k + 1) % m
+            pf.append([k, kn, m + kn])
+            pf.append([k, m + kn, m + k])
+        # Ear-clipping triangulation of the non-convex U polygon via fan from interior point? No, decompose U into 3 rectangles!
+        # Better: triangulate using explicit non-overlapping triangles on the U boundary:
+        # Bottom strip y in [0,2], left arm x in [0,2], right arm x in [8,10].
+        # Indices: 0=(0,10), 1=(0,0), 2=(10,0), 3=(10,10), 4..23=right inner (8,10..2), 24..43=bottom inner (8..2,2), 44..63=left inner (2,2..10).
+        for top, flip in ((0, True), (m, False)):
+            # Right arm: vertices 3=(10,10), 2=(10,0), 4..24 (24 is (8,2))
+            for k in range(4, 24):
+                tri = [top + 3, top + k + 1, top + k] if flip else [top + 3, top + k, top + k + 1]
+                pf.append(tri)
+            tri = [top + 3, top + 2, top + 24] if flip else [top + 3, top + 24, top + 2]
+            pf.append(tri)
+            # Bottom bar: 2=(10,0), 1=(0,0), 24..44 (44 is (2,2))
+            for k in range(24, 44):
+                tri = [top + 2, top + k + 1, top + k] if flip else [top + 2, top + k, top + k + 1]
+                pf.append(tri)
+            tri = [top + 2, top + 1, top + 44] if flip else [top + 2, top + 44, top + 1]
+            pf.append(tri)
+            # Left arm: 1=(0,0), 0=(0,10), 44..63 -> 0
+            for k in range(44, 63):
+                tri = [top + 1, top + k + 1, top + k] if flip else [top + 1, top + k, top + k + 1]
+                pf.append(tri)
+            tri = [top + 1, top + 0, top + 63] if flip else [top + 1, top + 63, top + 0]
+            pf.append(tri)
+        pf = np.asarray(pf, dtype=np.int32)
+        pfn = np.cross(pv[pf[:, 1]] - pv[pf[:, 0]], pv[pf[:, 2]] - pv[pf[:, 0]])
+        pc = pv.mean(axis=0)
+        if np.einsum("ij,ij->i", pv[pf[:, 0]] - pc, pfn).sum() < 0.:
+            pf = pf[:, [0, 2, 1]]
+        vn_true, _ = cortex._area_weighted_normals(pv, pf)
+        # Confirm centroid-dot heuristic WOULD FAIL here (negative mean despite outward winding!).
+        self.assertLess(float(np.mean(np.sum((pv - pc) * vn_true, axis=1))), 0.0)
+        # Exact signed-volume check MUST preserve outward winding and fix inward winding.
+        vn_out, f_out = cortex._compute_vertex_normals(pv, pf)
+        np.testing.assert_array_equal(f_out, pf)
+        vn_fix, f_fix = cortex._compute_vertex_normals(pv, pf[:, [0, 2, 1]])
+        np.testing.assert_array_equal(f_fix, pf)
+        np.testing.assert_allclose(vn_fix, vn_out, atol=1e-6)
+
 
 class EngineRegressions(unittest.TestCase):
     @classmethod
@@ -805,7 +947,7 @@ class EngineRegressions(unittest.TestCase):
         manifest = json.loads(Path(report["manifest"]).read_text())
         names = {e["path"] for e in manifest["files"]}
         self.assertEqual(manifest["models"][TASK], "temporal_gls")
-        self.assertFalse(any("sub-DEMO_task-production" in n for n in names))
+        self.assertTrue(any("temporal/volume/production/sprod_gt_evsem_stat-z.nii.gz" in n for n in names))
         self.assertTrue(any("lh.aparc.annot" in n for n in names))
         self.assertTrue(any("rh.sulc" in n for n in names))
         self.assertTrue(any("_seed_masks.npz" in n for n in names))
@@ -1003,6 +1145,37 @@ class EngineRegressions(unittest.TestCase):
             "allow_below_threshold": True,
         }])
         self.assertEqual(raw["targets"][0]["ras"], ras_center)
+
+    def test_sub_mm_cras_gifti_transform_applied_and_template_xform_ignored(self):
+        root = self.copy_data()
+        orig_mesh = cortex.hemisphere(self.study, "L")
+        shift = np.array([0.6, -0.4, 0.3], dtype=np.float32)
+        cras = np.eye(4)
+        cras[:3, 3] = shift
+        # Shift vertices by -shift and store +shift in coordsys.xform with NIFTI_XFORM_SCANNER_ANAT (1).
+        for kind in ("pial", "midthickness"):
+            p = sources.find_surface_file(root, "DEMO", "L", kind, "ses-01")
+            gii = nib.load(p)
+            gii.darrays[0].data[:] -= shift
+            gii.darrays[0].coordsys.dataspace = 0
+            gii.darrays[0].coordsys.xformspace = 1
+            gii.darrays[0].coordsys.xform = cras
+            nib.save(gii, p)
+        loaded = cortex.hemisphere(plan.Study("DEMO", root, "ses-01"), "L")
+        np.testing.assert_allclose(loaded.verts, orig_mesh.verts, atol=1e-4)
+        np.testing.assert_allclose(loaded.mid, orig_mesh.mid, atol=1e-4)
+
+        # A template-space xform (xformspace=4, MNI152) on already-aligned vertices must not be applied.
+        root2 = shutil.copytree(self.root, self.tmp / (self._testMethodName + "_template"))
+        for kind in ("pial", "midthickness"):
+            p = sources.find_surface_file(root2, "DEMO", "L", kind, "ses-01")
+            gii = nib.load(p)
+            gii.darrays[0].coordsys.dataspace = 1
+            gii.darrays[0].coordsys.xformspace = 4
+            gii.darrays[0].coordsys.xform = cras
+            nib.save(gii, p)
+        loaded2 = cortex.hemisphere(plan.Study("DEMO", root2, "ses-01"), "L")
+        np.testing.assert_allclose(loaded2.verts, orig_mesh.verts, atol=1e-4)
 
 
 class VolumeSamplingRegressions(unittest.TestCase):

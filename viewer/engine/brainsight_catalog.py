@@ -66,12 +66,14 @@ def task_menu(versions):
             continue
         maps = grouped[task]
         if task in TASKS:
-            title, names = TASKS[task]
+            title, canonical_names = TASKS[task]
+            names = dict(canonical_names)
             # Syllable filenames use "sequence" and "unit" for repeat_*.
             candidates = [(a, b, f"{a.removeprefix('repeat_')}_gt_{b.removeprefix('repeat_')}")
                           for a, b in combinations(names, 2)]
+            short_to_key = {k.removeprefix("repeat_"): k for k in names}
         else:
-            title, names, candidates = task.replace("_", " ").title(), {}, []
+            title, names, candidates, short_to_key = task.replace("_", " ").title(), {}, [], {}
             for contrast in sorted(maps):
                 a, sep, b = contrast.partition("_gt_")
                 if sep and a and b:
@@ -79,11 +81,25 @@ def task_menu(versions):
                     candidates.append((a, b, contrast))
         pairs = []
         used = set()
+        matched = set()
         for a, b, contrast in candidates:
             if contrast in maps:
                 key = maps[contrast]
                 pairs.append(dict(a=a, b=b, contrast=contrast, map_key=key, versions=list(versions[key])))
                 used.update((a, b))
+                matched.add(contrast)
+        # Preserve any non-canonical or reversed contrasts discovered on known tasks.
+        if task in TASKS:
+            for contrast in sorted(maps.keys() - matched):
+                a, sep, b = contrast.partition("_gt_")
+                if sep and a and b:
+                    a = short_to_key.get(a, a)
+                    b = short_to_key.get(b, b)
+                    for cond in (a, b):
+                        names.setdefault(cond, cond.replace("_", " "))
+                    key = maps[contrast]
+                    pairs.append(dict(a=a, b=b, contrast=contrast, map_key=key, versions=list(versions[key])))
+                    used.update((a, b))
         if pairs:
             result.append(dict(id=task, title=title, levels=[[k, v] for k, v in names.items() if k in used],
                                first=[pairs[0]["a"], pairs[0]["b"]], pairs=pairs))

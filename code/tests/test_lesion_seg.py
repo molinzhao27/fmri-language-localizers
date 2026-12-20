@@ -120,8 +120,23 @@ class NnunetReplica(LesionTestCase):
         self.assertEqual(ls.check_models(res, strip), [])
         self.assertTrue(ls.check_models(res, strip, acute=True))
         ckpt = base / "nnUNetTrainer__nnUNetPlans__3d_fullres/fold_0/checkpoint_final.pth"
+        # Partial SHA256SUMS missing required model files must be rejected.
         (res / "SHA256SUMS").write_text(f"{hashlib.sha256(b'w').hexdigest()}  {ckpt.relative_to(res)}\n")
+        self.assertTrue(any("not listed in" in p for p in ls.check_models(res, strip)))
+        # Complete SHA256SUMS + synthstrip.sha256 passes.
+        lines = [
+            f"{ls.sha256(p)}  {p.relative_to(res)}"
+            for p in sorted(base.rglob("*"))
+            if p.is_file()
+        ]
+        (res / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+        strip_sums = strip.parent / "synthstrip.sha256"
+        strip_sums.write_text(f"{hashlib.sha256(b's').hexdigest()}  ../{strip.name}\n")
         self.assertEqual(ls.check_models(res, strip), [])
+        strip_sums.write_text(f"{'0' * 64}  {strip.name}\n")
+        self.assertTrue(any("SHA-256 mismatch" in p for p in ls.check_models(res, strip)))
+        self.assertEqual(ls.check_models(res, strip, require_synthstrip=False), [])
+        strip_sums.unlink()
         ckpt.write_bytes(b"tampered")
         self.assertTrue(any("SHA-256 mismatch" in p for p in ls.check_models(res, strip)))
         (base / "nnUNetTrainer__nnUNetPlans__3d_fullres_resenc/plans.json").write_text('{"configurations": {}}')
@@ -185,6 +200,207 @@ class NnunetReplica(LesionTestCase):
         self.assertEqual(plan["inputs"], [str(self.t1w)])
         self.assertTrue(plan["model_problems"])
 
+    def test_preflight_sform_qform_and_nii_gzip_staging(self):
+        # Matching sform and qform (both codes > 0) passes pre-flight validation.
+        good = self.root / "good.nii.gz"
+        img = nib.Nifti1Image(np.zeros((6, 6, 6), np.float32), self.affine)
+        img.set_sform(self.affine, code=1)
+        img.set_qform(self.affine, code=1)
+        nib.save(img, good)
+        loaded = ls.validate_input_nifti(good)
+        self.assertEqual(loaded.shape, (6, 6, 6))
+
+        # Mismatched sform and qform when both codes > 0 must fail closed.
+        bad_sq = self.root / "bad_sq.nii.gz"
+        img_sq = nib.Nifti1Image(np.zeros((6, 6, 6), np.float32), self.affine)
+        shifted = self.affine.copy()
+        shifted[0, 3] += 1.0
+        img_sq.set_sform(self.affine, code=1)
+        img_sq.set_qform(shifted, code=1)
+        nib.save(img_sq, bad_sq)
+        with self.assertRaisesRegex(ValueError, "sform/qform"):
+            ls.validate_input_nifti(bad_sq)
+
+        # Singular affine must fail closed.
+        singular = self.root / "singular.nii.gz"
+        sing_hdr = nib.Nifti1Header()
+        sing_aff = np.array([[1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+        sing_hdr.set_sform(sing_aff, code=1)
+        sing_hdr.set_qform(self.affine, code=0)
+        nib.save(nib.Nifti1Image(np.zeros((6, 6, 6), np.float32), None, sing_hdr), singular)
+        with self.assertRaisesRegex(ValueError, "Singular"):
+            ls.validate_input_nifti(singular)
+
+        # Uncompressed .nii must be gzip-compressed when staged as *_0000.nii.gz.
+        raw_nii = self.root / "raw.nii"
+        nib.save(img, raw_nii)
+        staged_gz = self.root / "case_0000.nii.gz"
+        ls._stage_nifti_gz(raw_nii, staged_gz)
+        self.assertEqual(staged_gz.read_bytes()[:2], b"\x1f\x8b")
+        np.testing.assert_allclose(nib.load(staged_gz).affine, self.affine, atol=1e-4)
+
+    def test_single_case_workers_cpu_omp_no_brain_mask_and_cuda_probe(self):
+        with patch("sys.stdout") as out:
+            ls.run("X", device="cpu", threads=8, dry_run=True, results=self.root / "none", brain_mask=False)
+        plan = json.loads("".join(c.args[0] for c in out.write.call_args_list))
+        self.assertEqual(plan["env"]["OMP_NUM_THREADS"], "8")
+        self.assertFalse(plan["brain_mask"])
+        pred_cmd = plan["commands"][0]
+        self.assertEqual(pred_cmd[pred_cmd.index("-npp") + 1], "2")
+        self.assertEqual(pred_cmd[pred_cmd.index("-nps") + 1], "2")
+        self.assertFalse(any("SynthStrip" in p for p in plan["model_problems"]))
+
+        with patch("sys.stdout") as out:
+            ls.run("X", device="cuda", threads=8, dry_run=True, results=self.root / "none")
+        cuda_plan = json.loads("".join(c.args[0] for c in out.write.call_args_list))
+        self.assertEqual(cuda_plan["env"]["OMP_NUM_THREADS"], "2")
+
+        # CUDA probe failure in pick_device("auto") falls back cleanly to cpu.
+        class _BrokenCuda:
+            @staticmethod
+            def is_available():
+                return True
+
+        class _FakeTorch:
+            cuda = _BrokenCuda()
+
+            @staticmethod
+            def zeros(*_args, **_kwargs):
+                raise RuntimeError("no kernel image is available for execution on the device")
+
+        with patch.dict("sys.modules", {"torch": _FakeTorch()}), patch("sys.stderr"):
+            self.assertEqual(ls.pick_device("auto"), "cpu")
+
+    def test_run_atomic_staging_header_preservation_and_clip_warning(self):
+        # Build minimal fake model tree.
+        res = self.root / "results"
+        base = res / "Dataset013_ATLASv2"
+        for config in ls.CONFIGS:
+            folder = base / f"nnUNetTrainer__nnUNetPlans__{config}"
+            for f in ls.FOLDS:
+                (folder / f"fold_{f}").mkdir(parents=True)
+                (folder / f"fold_{f}" / "checkpoint_final.pth").write_bytes(b"w")
+            (folder / "dataset.json").write_text("{}")
+            (folder / "plans.json").write_text(json.dumps({"configurations": {c: {} for c in ls.CONFIGS}}))
+        (base / "ensembles" / ENS).mkdir(parents=True)
+        (base / "ensembles" / ENS / "postprocessing.pkl").write_bytes(b"pp")
+        (base / "ensembles" / ENS / "plans.json").write_text("{}")
+        strip = self.root / "synthstrip.1.pt"
+        strip.write_bytes(b"s")
+
+        # Save input T1w with explicit spatial units so header copying is observable.
+        ref_hdr = nib.Nifti1Header()
+        ref_hdr.set_xyzt_units("mm", "sec")
+        ref_img = nib.Nifti1Image(
+            np.random.default_rng(2).random(self.shape).astype(np.float32) * 100 + 50,
+            self.affine, ref_hdr,
+        )
+        nib.save(ref_img, self.t1w)
+
+        pred = np.zeros(self.shape, np.uint8)
+        pred[2:6, 5:9, 5:9] = 1  # 64 voxels
+        prob_fg = np.where(pred > 0, 0.9, 0.05).astype(np.float32)
+        probs_zyx = np.stack([1.0 - prob_fg.transpose(2, 1, 0), prob_fg.transpose(2, 1, 0)], axis=0)
+        # Matching sitk_stuff for self.affine (diag(1, 1, 1), RAS origin -> LPS origin = (-ox, -oy, oz)).
+        stuff = {
+            "spacing": (1.0, 1.0, 1.0),
+            "origin": (-float(self.affine[0, 3]), -float(self.affine[1, 3]), float(self.affine[2, 3])),
+            "direction": (-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0),
+        }
+
+        def fake_subproc(argv, check=True, env=None):
+            out_dir = Path(argv[argv.index("-o") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if argv[0] == "nnUNetv2_predict":
+                np.savez_compressed(out_dir / "sub-X.npz", probabilities=probs_zyx)
+                (out_dir / "sub-X.pkl").write_bytes(pickle.dumps({"sitk_stuff": stuff}))
+            elif argv[0] == "nnUNetv2_apply_postprocessing":
+                nib.save(nib.Nifti1Image(pred, self.affine), out_dir / "sub-X.nii.gz")
+
+        def fake_synthstrip(image, folder, model, threads):
+            # Brain mask removes half (50% > 25%) of the predicted lesion voxels!
+            brain = np.zeros(self.shape, np.uint8)
+            brain[4:-1, 1:-1, 1:-1] = 1
+            out = Path(folder) / "T1_brain_mask.nii.gz"
+            nib.save(nib.Nifti1Image(brain, self.affine), out)
+            return out
+
+        work = self.root / "work_run"
+        with patch("lesion_seg.subprocess.run", side_effect=fake_subproc), \
+                patch("lesion_seg.synthstrip_brain", side_effect=fake_synthstrip), \
+                patch("sys.stdout"), patch("sys.stderr") as err:
+            rec = ls.run("X", device="cpu", threads=4, deriv=self.deriv, results=res, synthstrip=strip, work=work)
+        self.assertIn("brain_mask_clipped_gt25pct", rec["caution_flags"])
+        err_text = "".join(c.args[0] for c in err.write.call_args_list)
+        self.assertIn(">25%", err_text)
+        # Verify reference.header spatial units copied to probseg and synthstrip outputs, and no .tmp files left.
+        self.assertEqual(nib.load(ls.probseg_path(self.deriv, "X")).header.get_xyzt_units(), ("mm", "sec"))
+        self.assertEqual(nib.load(ls.mask_path(self.deriv, "X", "synthstrip")).header.get_xyzt_units(), ("mm", "sec"))
+        self.assertFalse(list(ls.lesion_dir(self.deriv, "X").rglob("*.tmp-*")))
+
+        # --no-brain-mask skips SynthStrip and preserves all 64 voxels.
+        with patch("lesion_seg.subprocess.run", side_effect=fake_subproc), \
+                patch("lesion_seg.synthstrip_brain", side_effect=AssertionError("should not run")), \
+                patch("sys.stdout"):
+            rec_nb = ls.run("X", device="cpu", threads=4, deriv=self.deriv, results=res,
+                            synthstrip=self.root / "absent.pt", work=work, brain_mask=False)
+        self.assertFalse(rec_nb["brain_masked"])
+        self.assertEqual(rec_nb["voxel_count"], 64)
+        self.assertIsNone(rec_nb["brain_mask_voxels_removed"])
+        self.assertNotIn("brain_mask_clipped_gt25pct", rec_nb["caution_flags"])
+
+    def test_run_lesion_seg_sh_launcher_hardening(self):
+        import os
+        import stat
+        import subprocess
+
+        script = Path(__file__).resolve().parent.parent / "run_lesion_seg.sh"
+        bin_dir = self.root / "fakebin"
+        bin_dir.mkdir()
+        log = self.root / "apptainer_args.txt"
+        appt = bin_dir / "apptainer"
+        appt.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > {str(log)!r}\n")
+        appt.chmod(appt.stat().st_mode | stat.S_IXUSR)
+        nvsmi = bin_dir / "nvidia-smi"
+        nvsmi.write_text("#!/usr/bin/env bash\nexit 1\n")
+        nvsmi.chmod(nvsmi.stat().st_mode | stat.S_IXUSR)
+
+        proj = self.root / "proj"
+        models = proj / "models" / "nnunet_lesion"
+        (models / "results").mkdir(parents=True)
+        (models / "synthstrip.1.pt").write_bytes(b"s")
+        (proj / "containers").mkdir(parents=True)
+        (proj / "containers" / "nnunet-lesion.sif").write_bytes(b"sif")
+        ext_dir = self.root / "ext_scans"
+        ext_dir.mkdir()
+        ext_t1 = ext_dir / "custom_T1w.nii.gz"
+        ext_t1.write_bytes(b"t1")
+
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "PROJECT": str(proj),
+            "SOFTWARE": str(proj),
+        }
+        # 1. --device cuda must fail fast when nvidia-smi fails.
+        fail = subprocess.run(["bash", str(script), "X", "--device", "cuda"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(fail.returncode, 0)
+        self.assertIn("nvidia-smi", fail.stderr)
+
+        # 2. --device cpu with external --t1w works on Bash 3.2 (empty gpu array), deduplicates model :ro bind,
+        #    and binds external --t1w parent dir :ro.
+        ok = subprocess.run(
+            ["bash", str(script), "X", "--device", "cpu", "--t1w", str(ext_t1)],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        argv = log.read_text().splitlines()
+        self.assertNotIn("--nv", argv)
+        real_models = str(models.resolve())
+        real_ext = str(ext_dir.resolve())
+        self.assertEqual(argv.count(f"{real_models}:{real_models}:ro"), 1)
+        self.assertIn(f"{real_ext}:{real_ext}:ro", argv)
+
 
 class Metrics(LesionTestCase):
     def test_volume_hemispheres_components_and_flags(self):
@@ -214,6 +430,98 @@ class Metrics(LesionTestCase):
         mid[5:20, 5:20, 5:12] = 1  # 1575 * 8 = 12.6 cm3: small but not very small
         self.assertEqual(ls.compute_lesion_metrics(mid, affine)["caution_flags"], ["small_lesion_lt20cm3"])
         self.assertIn("no_lesion_detected", ls.compute_lesion_metrics(np.zeros(shape), affine)["caution_flags"])
+
+    def test_brain_centroid_laterality_split_and_offset_flag(self):
+        shape = (40, 20, 20)
+        affine = centered(shape, 1.0)  # i in [0..39] -> x in [-19.5 .. +19.5]
+        # Shift brain mask to the right so brain centroid x_mid = +6.0 mm (|x_mid| > 5 mm).
+        # i in [18..33] has mean i = 25.5 -> x_mid = 25.5 - 19.5 = +6.0 mm.
+        brain = np.zeros(shape, np.uint8)
+        brain[18:34, 4:16, 4:16] = 1
+        lesion = np.zeros(shape, np.uint8)
+        # Lesion at i = 21..23 (x = +1.5..+3.5 mm): positive in scanner RAS, but LEFT of brain centroid (+6.0 mm)!
+        lesion[21:24, 8:12, 8:12] = 1  # 48 voxels = 0.048 cm3
+        no_bm = ls.compute_lesion_metrics(lesion, affine)
+        self.assertEqual(no_bm["hemisphere_basis"], "scanner_ras_x")
+        self.assertEqual(no_bm["hemisphere_x_mid_mm"], 0.0)
+        self.assertAlmostEqual(no_bm["hemisphere_cm3"]["right"], 0.048)
+        self.assertEqual(no_bm["hemisphere_cm3"]["left"], 0.0)
+        self.assertNotIn("midsagittal_offset_gt5mm", no_bm["caution_flags"])
+
+        with_bm = ls.compute_lesion_metrics(lesion, affine, brain_mask=brain)
+        self.assertEqual(with_bm["hemisphere_basis"], "brain_centroid_ras_x")
+        self.assertAlmostEqual(with_bm["hemisphere_x_mid_mm"], 6.0, places=3)
+        self.assertAlmostEqual(with_bm["hemisphere_cm3"]["left"], 0.048)
+        self.assertEqual(with_bm["hemisphere_cm3"]["right"], 0.0)
+        self.assertIn("midsagittal_offset_gt5mm", with_bm["caution_flags"])
+
+        # Centered brain mask (x_mid == 0.0) uses brain_centroid_ras_x without flagging offset.
+        centered_brain = np.zeros(shape, np.uint8)
+        centered_brain[10:30, 4:16, 4:16] = 1  # mean i = 19.5 -> x_mid = 0.0
+        centered_res = ls.compute_lesion_metrics(lesion, affine, brain_mask=centered_brain)
+        self.assertEqual(centered_res["hemisphere_basis"], "brain_centroid_ras_x")
+        self.assertAlmostEqual(centered_res["hemisphere_x_mid_mm"], 0.0, places=3)
+        self.assertNotIn("midsagittal_offset_gt5mm", centered_res["caution_flags"])
+
+    def test_reviewed_from_sha256_and_input_t1w_preserved_across_reruns(self):
+        auto1 = self.nnunet_outputs()
+        h1 = ls.sha256(auto1)
+        orig_t1w_rel = ls.project_relative(self.t1w)
+        self.lesion_mask("reviewed", (slice(3, 11), slice(5, 13), slice(5, 13)))
+        with patch("sys.stdout"):
+            rev1 = ls.metrics("X", self.deriv)
+        self.assertEqual(rev1["reviewed_from_sha256"], h1)
+        self.assertEqual(rev1["input_t1w"], orig_t1w_rel)
+
+        # Simulate a newer automated nnU-Net rerun on a different T1w producing a new nnunet mask hash H2.
+        t1w_new = save(np.full(self.shape, 77.0, np.float32),
+                       self.raw / "sub-X/ses-02/anat/sub-X_ses-02_T1w.nii.gz", self.affine)
+        auto2 = self.lesion_mask("nnunet", (slice(1, 5), slice(1, 5), slice(1, 5)))
+        h2 = ls.sha256(auto2)
+        self.assertNotEqual(h1, h2)
+        ls.write_metrics(self.deriv, "X", "nnunet", auto2, t1w_new, ls.probseg_path(self.deriv, "X"),
+                         ls.brain_volume(self.deriv, "X"), 2, True)
+        with patch("sys.stdout"):
+            rev2 = ls.metrics("X", self.deriv)
+        # reviewed_from_sha256 and input_t1w MUST remain from the original review, not the newer rerun!
+        self.assertEqual(rev2["reviewed_from_sha256"], h1)
+        self.assertEqual(rev2["input_t1w"], orig_t1w_rel)
+
+    def test_qc_png_bitmap_markers_and_probseg_contour(self):
+        import struct
+        import zlib
+
+        def decode_png_rgb(raw_bytes):
+            w, h = struct.unpack(">II", raw_bytes[16:24])
+            pos = 8
+            idat = bytearray()
+            while pos < len(raw_bytes):
+                length = struct.unpack(">I", raw_bytes[pos:pos + 4])[0]
+                tag = raw_bytes[pos + 4:pos + 8]
+                if tag == b"IDAT":
+                    idat.extend(raw_bytes[pos + 8:pos + 8 + length])
+                pos += 12 + length
+            buf = zlib.decompress(bytes(idat))
+            stride = 1 + w * 3
+            rows = np.frombuffer(buf, np.uint8).reshape(h, stride)[:, 1:]
+            return rows.reshape(h, w, 3)
+
+        mask = self.lesion_mask(region=(slice(6, 10), slice(8, 12), slice(8, 12)))
+        prob = np.zeros(self.shape, np.float32)
+        prob[4:12, 6:14, 6:14] = 0.35  # wider >= 0.2 sub-threshold margin around binary mask
+        prob[6:10, 8:12, 8:12] = 0.90
+        prob_path = save(prob, self.root / "prob.nii.gz", self.affine, np.float32)
+        with patch.dict("sys.modules", {"PIL": None}):
+            out = ls.render_lesion_qc_png(self.t1w, mask, self.root / "qc_fallback.png",
+                                          panel_px=120, probseg=prob_path)
+        rgb = decode_png_rgb(out.read_bytes())
+        # Verify bitmap yellow (255, 255, 0) L/R orientation markers are painted in the top band of panels.
+        top_band = rgb[30:55, :, :]
+        yellow_px = ((top_band[..., 0] == 255) & (top_band[..., 1] == 255) & (top_band[..., 2] == 0)).sum()
+        self.assertGreater(int(yellow_px), 50)
+        # Verify cyan (0, 217, 255) sub-threshold probseg >= 0.2 contour pixels are painted.
+        cyan_px = ((rgb[..., 0] == 0) & (rgb[..., 1] == 217) & (rgb[..., 2] == 255)).sum()
+        self.assertGreater(int(cyan_px), 10)
 
     def test_metrics_record_contract(self):
         (self.deriv / "mriqc/sub-X/ses-01/anat").mkdir(parents=True)
@@ -480,6 +788,162 @@ class Surface(LesionTestCase):
                        "Parameters: 1 0 0 0 1 0 0 0 1 2 3 4\nFixedParameters: 0 0 0\n")
         m = ls.itk_affine_ras(xfm)  # LPS translation (2, 3, 4) is RAS (-2, -3, 4)
         np.testing.assert_allclose(m @ [1, 1, 1, 1], [-1, -2, 5, 1])
+
+        # Reject multi-transform ITK files.
+        multi = self.root / "multi.txt"
+        multi.write_text(
+            "#Insight Transform File V1.0\n"
+            "#Transform 0\nTransform: AffineTransform_double_3_3\n"
+            "Parameters: 1 0 0 0 1 0 0 0 1 0 0 0\nFixedParameters: 0 0 0\n"
+            "#Transform 1\nTransform: AffineTransform_double_3_3\n"
+            "Parameters: 1 0 0 0 1 0 0 0 1 1 2 3\nFixedParameters: 0 0 0\n"
+        )
+        with self.assertRaisesRegex(ValueError, "single ITK affine"):
+            ls.itk_affine_ras(multi)
+
+        # Reject unsupported transform class.
+        euler = self.root / "euler.txt"
+        euler.write_text(
+            "#Insight Transform File V1.0\n#Transform 0\nTransform: Euler3DTransform_double_3_3\n"
+            "Parameters: 1 0 0 0 1 0 0 0 1 0 0 0\nFixedParameters: 0 0 0\n"
+        )
+        with self.assertRaisesRegex(ValueError, "Unsupported ITK transform class"):
+            ls.itk_affine_ras(euler)
+
+        # Reject wrong FixedParameters length.
+        bad_fixed = self.root / "bad_fixed.txt"
+        bad_fixed.write_text(
+            "#Insight Transform File V1.0\n#Transform 0\nTransform: AffineTransform_double_3_3\n"
+            "Parameters: 1 0 0 0 1 0 0 0 1 0 0 0\nFixedParameters: 0 0\n"
+        )
+        with self.assertRaisesRegex(ValueError, "FixedParameters"):
+            ls.itk_affine_ras(bad_fixed)
+
+        # Reject singular affine matrix.
+        singular = self.root / "singular.txt"
+        singular.write_text(
+            "#Insight Transform File V1.0\n#Transform 0\nTransform: AffineTransform_double_3_3\n"
+            "Parameters: 1 0 0 0 0 0 0 0 1 0 0 0\nFixedParameters: 0 0 0\n"
+        )
+        with self.assertRaisesRegex(ValueError, "Singular"):
+            ls.itk_affine_ras(singular)
+
+    def test_ribbon_integrity_qc_subcortical_undercutting_and_gifti_validation(self):
+        mask = np.zeros((20, 20, 20), np.uint8)
+        mask[5:15, 5:15, 5:8] = 1  # z in {5, 6, 7}
+        affine = np.eye(4)
+        # v0: normal cortical lesion (white z=6, pial z=10 -> 2/5 fractions hit at z=6, 7; thickness=4.0 mm)
+        # v1: collapsed ribbon inside lesion (white z=6, pial z=6.2 -> thickness=0.2 mm < 0.5 mm)
+        # v2: cavity-bridging ribbon inside lesion (white z=6, pial z=14 -> thickness=8.0 mm > 6.0 mm)
+        # v3: subcortical undercutting (white z=9, pial z=11 -> ribbon_mask=0, inward 3.0mm lands at z=6 -> mask=1!)
+        # v4: subcortical undercutting at 1.5 mm (white z=8.5, pial z=10.5 -> ribbon_mask=0, inward 1.5mm -> z=7 -> mask=1!)
+        # v5: collapsed vertex FAR from lesion (white z=18, pial z=18 -> thickness=0.0, MUST NOT be counted!)
+        white = np.array([
+            [10.0, 10.0, 6.0],
+            [10.0, 10.0, 6.0],
+            [10.0, 10.0, 6.0],
+            [10.0, 10.0, 9.0],
+            [10.0, 10.0, 8.5],
+            [10.0, 10.0, 18.0],
+        ], float)
+        pial = np.array([
+            [10.0, 10.0, 10.0],
+            [10.0, 10.0, 6.2],
+            [10.0, 10.0, 14.0],
+            [10.0, 10.0, 11.0],
+            [10.0, 10.0, 10.5],
+            [10.0, 10.0, 18.0],
+        ], float)
+        details = ls.project_lesion_to_surface(mask, affine, white, pial, return_details=True)
+        np.testing.assert_array_equal(details["mask"], [1, 1, 1, 0, 0, 0])
+        np.testing.assert_allclose(details["fraction"], [0.4, 1.0, 0.2, 0.0, 0.0, 0.0], atol=1e-6)
+        self.assertEqual(details["ribbon_collapsed_vertices"], 1)
+        self.assertEqual(details["ribbon_bridging_vertices"], 1)
+        self.assertEqual(details["subcortical_undercutting_vertices"], 2)
+
+        # End-to-end project() writes binary mask + companion depth-fraction GIFTI with QC metadata.
+        region = (slice(0, 10), slice(10, 16), slice(9, 17))
+        self.nnunet_outputs(region=region)
+        anat = self.deriv / "fmriprep/sub-X/ses-01/anat"
+        anat.mkdir(parents=True)
+        faces = np.array([[0, 1, 2], [0, 2, 3]], np.int32)
+        # Left hemi: v0 collapsed in lesion, v1 bridging in lesion, v2 undercut (2 mm above lesion z=6.5), v3 normal outside.
+        # Note self.shape=(20,24,22), centered origin=(-9.5, -11.5, -10.5) so z slice 9..16 -> RAS z in [-1.5..+5.5].
+        l_white = np.array([[-5.0, 0.0, 0.0], [-5.0, 2.0, 0.0], [-5.0, 2.0, 7.0], [-5.0, -9.0, -9.0]], np.float32)
+        l_pial = np.array([[-5.0, 0.0, 0.2], [-5.0, 2.0, 8.0], [-5.0, 2.0, 9.0], [-5.0, -9.0, -7.0]], np.float32)
+        r_white = np.array([[5.0, 0.0, 0.0], [5.0, 2.0, 0.0], [5.0, 2.0, 3.0], [5.0, -9.0, -9.0]], np.float32)
+        r_pial = r_white + np.float32([0.0, 0.0, 1.5])
+        for h, w_arr, p_arr in (("L", l_white, l_pial), ("R", r_white, r_pial)):
+            for kind, coords in (("white", w_arr), ("pial", p_arr)):
+                img = nib.gifti.GiftiImage(darrays=[
+                    nib.gifti.GiftiDataArray(coords, "NIFTI_INTENT_POINTSET"),
+                    nib.gifti.GiftiDataArray(faces, "NIFTI_INTENT_TRIANGLE"),
+                ])
+                nib.save(img, anat / f"sub-X_ses-01_hemi-{h}_{kind}.surf.gii")
+        with patch("sys.stdout"):
+            counts = ls.project("X", self.deriv)
+        self.assertEqual(counts, {"L": 2, "R": 0})
+        gii_l = nib.load(ls.surface_path(self.deriv, "X", "L"))
+        meta_l = ls._gifti_meta(gii_l)
+        self.assertEqual(meta_l["RibbonCollapsedVertices"], "1")
+        self.assertEqual(meta_l["RibbonBridgingVertices"], "1")
+        self.assertEqual(meta_l["SubcorticalUndercuttingVertices"], "1")
+        frac_path = ls.surface_fraction_path(self.deriv, "X", "L")
+        self.assertTrue(frac_path.is_file())
+        frac_gii = nib.load(frac_path)
+        self.assertEqual(frac_gii.darrays[0].data.dtype, np.float32)
+        self.assertEqual(ls._gifti_meta(frac_gii)["RibbonCollapsedVertices"], "1")
+        self.assertTrue(np.all((frac_gii.darrays[0].data >= 0.0) & (frac_gii.darrays[0].data <= 1.0)))
+        self.assertAlmostEqual(float(frac_gii.darrays[0].data[0]), 1.0, places=5)
+        self.assertGreater(float(frac_gii.darrays[0].data[1]), 0.0)
+        self.assertLess(float(frac_gii.darrays[0].data[1]), 1.0)
+        self.assertAlmostEqual(float(frac_gii.darrays[0].data[2]), 0.0, places=5)
+
+        # Reject surface GIFTI with non-identity coordsys.xform or missing POINTSET intent.
+        bad_xform = anat / "sub-X_ses-01_hemi-L_white.surf.gii"
+        cs = nib.gifti.GiftiCoordSystem(dataspace=3, xformspace=3, xform=np.diag([1.0, 1.0, 1.0, 1.0]) + np.array(
+            [[0, 0, 0, 5.0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+        ))
+        nib.save(
+            nib.gifti.GiftiImage(darrays=[
+                nib.gifti.GiftiDataArray(l_white, "NIFTI_INTENT_POINTSET", coordsys=cs),
+                nib.gifti.GiftiDataArray(faces, "NIFTI_INTENT_TRIANGLE"),
+            ]),
+            bad_xform,
+        )
+        with self.assertRaisesRegex(ValueError, "non-identity"):
+            ls.project("X", self.deriv)
+
+        nib.save(
+            nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(faces, "NIFTI_INTENT_TRIANGLE")]),
+            bad_xform,
+        )
+        with self.assertRaisesRegex(ValueError, "NIFTI_INTENT_POINTSET"):
+            ls.project("X", self.deriv)
+
+    def test_orig_to_t1w_transform_sha256_staleness_rejected(self):
+        region = (slice(0, 10), slice(10, 16), slice(9, 17))
+        self.nnunet_outputs(region=region)
+        self.write_surfaces()
+        xfm = self.deriv / "fmriprep/sub-X/ses-01/anat/sub-X_ses-01_from-orig_to-T1w_mode-image_xfm.txt"
+        xfm_v1 = ("#Insight Transform File V1.0\n#Transform 0\nTransform: AffineTransform_double_3_3\n"
+                  "Parameters: 1 0 0 0 1 0 0 0 1 0 0 0\nFixedParameters: 0 0 0\n")
+        xfm.write_text(xfm_v1)
+        with patch("sys.stdout"):
+            ls.project("X", self.deriv)
+        gii = nib.load(ls.surface_path(self.deriv, "X", "L"))
+        self.assertEqual(ls._gifti_meta(gii)["OrigToT1wTransformSHA256"], ls.sha256(xfm))
+        # Fresh transform passes.
+        ls.active_surface_lesion_mask(self.deriv, "X", "L")
+        # Modified transform must fail closed.
+        xfm.write_text("#Insight Transform File V1.0\n#Transform 0\nTransform: AffineTransform_double_3_3\n"
+                       "Parameters: 1 0 0 0 1 0 0 0 1 1 0 0\nFixedParameters: 0 0 0\n")
+        with self.assertRaisesRegex(ValueError, "orig->T1w transform changed"):
+            ls.active_surface_lesion_mask(self.deriv, "X", "L")
+        # Missing transform must also fail closed.
+        xfm.unlink()
+        with self.assertRaisesRegex(ValueError, "Missing orig->T1w transform"):
+            ls.active_surface_lesion_mask(self.deriv, "X", "L")
 
     def write_surfaces(self):
         anat = self.deriv / "fmriprep/sub-X/ses-01/anat"

@@ -7,14 +7,21 @@ import numpy as np
 import pandas as pd
 
 
+def _responded(series):
+    """True for any valid non-zero numeric response key (stripping trailing '!')."""
+    resp = pd.to_numeric(series.astype(str).str.rstrip("!"), errors="coerce")
+    return resp.notna() & (resp != 0)
+
+
 # Fallback button-press times from scored events.tsv rows (onset + RT)
 def scored(events):
     if not {"response", "rt"} <= set(events):
         return np.array([])
-    hit = pd.to_numeric(events.response.astype(str).str.rstrip("!"), errors="coerce") == 1
+    hit = _responded(events.response)
     rt = pd.to_numeric(events.rt, errors="coerce")
-    ok = hit & rt.notna() & (rt >= 0)
-    return (events.onset[ok] + rt[ok]).to_numpy(float)
+    onset = pd.to_numeric(events.onset, errors="coerce")
+    ok = hit & rt.notna() & (rt >= 0) & onset.notna()
+    return (onset[ok] + rt[ok]).to_numpy(float)
 
 
 def attach(ev, raw):
@@ -37,36 +44,53 @@ def attach(ev, raw):
         times = np.array([])
         trials = ev[ev.trial_type.isin(["sentence", "nonword"])]
         match = re.search(r"_run-(\d+)", raw.name)
-        candidates = (
-            sorted(source.glob(f"kan_langloc_*_fmri_run{int(match[1])}_set*_data.mat")) if match else []
-        )
+        if match:
+            candidates = sorted(source.glob(f"kan_langloc_*_fmri_run{int(match[1])}_set*_data.mat"))
+        else:
+            candidates = sorted(source.glob("kan_langloc_*_fmri_run*_set*_data.mat"))
+        n_trials = len(trials)
+        trial_onsets = pd.to_numeric(trials.onset, errors="coerce").to_numpy(float) if n_trials else np.array([])
         for path in candidates:
+            if not n_trials:
+                continue
             d = loadmat(path, simplify_cells=True)["subj_data"]
             start = float(d["run_onset"])
-            onsets = np.atleast_1d(d["trial_onsets"]) - start
-            if len(onsets) != len(trials) or not np.allclose(onsets, trials.onset, atol=0.003, rtol=0):
+            onsets = np.atleast_1d(d["trial_onsets"]).astype(float) - start
+            # Prefix-match truncated runs: len(onsets) >= n_trials and remaining trials start after last recorded trial
+            if len(onsets) < n_trials:
+                continue
+            if not np.allclose(onsets[:n_trials], trial_onsets, atol=0.003, rtol=0):
+                continue
+            if len(onsets) > n_trials and not np.all(onsets[n_trials:] > float(trial_onsets[-1])):
                 continue
             if "TriggerGetSecs" in meta and abs(float(meta["TriggerGetSecs"]) - start) > 0.003:
                 continue
-            press = np.atleast_1d(d["probe_response"])
+            press = np.atleast_1d(d["probe_response"]).astype(float)[:n_trials]
+            probe_onset = np.atleast_1d(d["probe_onset"]).astype(float)[:n_trials]
+            if len(press) != n_trials or len(probe_onset) != n_trials:
+                continue
             hit = press > 0
-            if not np.array_equal(hit, pd.to_numeric(trials.response, errors="coerce") == 1):
+            if not np.array_equal(hit, _responded(trials.response).to_numpy()):
                 raise ValueError(f"{raw.name}: response log mismatch")
-            if not np.allclose((press - d["probe_onset"])[hit], trials.rt.to_numpy(float)[hit], atol=0.003):
+            rt_hit = pd.to_numeric(trials.rt.iloc[np.flatnonzero(hit)], errors="coerce").to_numpy(float)
+            if not (np.isfinite(rt_hit).all() and np.allclose((press - probe_onset)[hit], rt_hit, atol=0.003)):
                 raise ValueError(f"{raw.name}: probe clock mismatch")
             if origin != "missing probe clock":
                 raise ValueError(f"{raw.name}: multiple matched probe clocks")
             times = press[hit] - start
             origin = "recorded probe key time"
     # ALM tasks: pull all keyDown presses (including un-scored extras) from the diary log
-    elif meta.get("AlmRunId") and len(times):
+    elif meta.get("AlmRunId") is not None and meta.get("AlmRunId") != "":
         pat = re.compile(
-            r"^runId " + re.escape(str(meta["AlmRunId"])) + r" time ([\d.]+) keyDown 1!?\s*$", re.M
+            r"^runId " + re.escape(str(meta["AlmRunId"])) + r" time ([\d.]+) keyDown [1-9]\d*!?\s*$", re.M
         )
+        max_t = float((pd.to_numeric(ev.onset, errors="coerce") + pd.to_numeric(ev.duration, errors="coerce").fillna(0.0)).max()) if len(ev) else np.inf
         for diary in sorted(source.glob("*diary*.txt")):
             keys = np.array([float(t) for t in pat.findall(diary.read_text(errors="replace"))])
-            if len(keys) and np.all(np.min(abs(keys[:, None] - times[None, :]), axis=0) <= 0.003):
-                times = keys[(keys >= 0) & (keys <= (ev.onset + ev.duration).max())]
+            if not len(keys):
+                continue
+            if not len(times) or np.all(np.min(abs(keys[:, None] - times[None, :]), axis=0) <= 0.003):
+                times = keys[(keys >= 0) & (keys <= max_t)]
                 origin = "ALM diary including extra presses"
                 break
     ev.attrs.update(motor_onsets=times.tolist(), motor_source=origin)

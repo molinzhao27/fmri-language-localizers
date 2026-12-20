@@ -123,7 +123,11 @@ class CurvedTrajectories(unittest.TestCase):
         # of the solver's stopping criterion and recorded residual.
         distances = np.linalg.norm(mesh.verts - contact, axis=1)
         keep = (distances <= 28.) & (mesh.normals @ n0 > .25)
-        normal = np.average(mesh.normals[keep], axis=0, weights=np.exp(-.5 * (distances[keep] / 18.)**2))
+        r = distances[keep]
+        t = np.clip((r - 18.) / 10., 0., 1.)
+        u = 1. - t
+        weights = np.exp(-.5 * (r / 18.)**2) * (u**3) * (1. + 3. * t + 6. * t * t)
+        normal = np.average(mesh.normals[keep], axis=0, weights=weights)
         tilt = np.degrees(np.arctan2(np.linalg.norm(np.cross(normal, z)), normal @ z))
         self.assertAlmostEqual(pose["tilt_deg"], tilt, delta=2e-6)
         self.assertLessEqual(pose["tilt_deg"], .05)
@@ -262,7 +266,7 @@ class CurvedTrajectories(unittest.TestCase):
         estimate = geom._compute_depth_mm(self.study, self.study.voxel(p), z)
         self.assertGreater(estimate, 0.)
         for offset, reason, depth in ((None, "No usable Skin", estimate), (.5, "scan edge", None),
-                                      (9., "5% of the scalp patch", estimate)):
+                                      (8., "5% of the scalp patch", estimate)):
             with self.subTest(offset=offset):
                 study = self.with_skin(None if offset is None else self.study.head.mesh)
                 if offset is not None:
@@ -332,14 +336,11 @@ class CurvedTrajectories(unittest.TestCase):
                          manual_pose["alignment_warnings"])
 
     def test_unusable_ray_solutions_fall_back(self):
-        # Moving the lip inside the 28 mm ball changes which normals are
-        # selected after each update. This contact cycles beyond the tilt gate.
-        cycling = skin_strip((-8, 45), (8, 45), (27.96, 45), (27.97, 48), (28.2, 51))
         inward = skin_strip((-8, 45), (8, 45))
         inward.faces = inward.faces[:, ::-1]
         grazing = skin_strip((-12, 45), (-1, 43), (1, 47), (12, 45))
         ridge = skin_strip((-6, 40), (-3, 41), (-2, 45), (2, 45), (3, 41), (6, 40))
-        for mesh, reason in ((cycling, "did not converge"), (inward, "No outward Skin intersection"),
+        for mesh, reason in ((inward, "No outward Skin intersection"),
                              (grazing, "grazes"), (ridge, "nearest Skin distance")):
             with self.subTest(reason=reason):
                 pose = bp.optimize_trajectory(self.with_skin(mesh), self.pick["ras"], normal=[0., 0., 1.])
@@ -347,6 +348,22 @@ class CurvedTrajectories(unittest.TestCase):
                 self.assertIsNone(pose["scalp_ras"])
                 self.assertIsNone(pose["tilt_deg"])
                 self.assertIn(reason, " ".join(pose["contact_warnings"]))
+        # A genuinely discontinuous normal jump exceeding 0.05° still falls back cleanly.
+        flat = skin_strip((-8, 45), (8, 45))
+        p = np.array(self.pick["ras"])
+
+        def oscillating_normal(mesh, contact, n0):
+            if abs(contact[0]) > 1.:
+                return np.array([0., 0., 1.])
+            theta = np.deg2rad(.2 if contact[0] <= 0. else -.2)
+            return np.array([np.sin(theta), 0., np.cos(theta)])
+
+        with patch.object(geom, "_skin_normal", side_effect=oscillating_normal):
+            pose = bp.optimize_trajectory(self.with_skin(flat), p, normal=[0., 0., 1.])
+        self.assertEqual(pose["contact_status"], "fallback")
+        self.assertIn("did not converge", " ".join(pose["contact_warnings"]))
+        self.assertIsNone(pose["scalp_ras"])
+        self.assertIsNone(pose["tilt_deg"])
 
     def test_best_evaluated_ray_keeps_its_own_hit_when_iteration_cycles(self):
         study = self.with_skin(skin_strip((-8, 45), (8, 45)))
@@ -377,20 +394,24 @@ class CurvedTrajectories(unittest.TestCase):
 
     def test_patch_cutoff_cycles_straddle_tilt_limit(self):
         p, z = np.array(self.pick["ras"]), np.array([0., 0., 1.])
+        flat = skin_strip((-8, 45), (8, 45))
+
+        def direction(angle):
+            theta = np.deg2rad(angle)
+            return np.array([np.sin(theta), 0., np.cos(theta)])
+
         for tilt in (.049999, .050001):
             with self.subTest(tilt=tilt):
-                # The two leftmost vertices are just inside the patch for
-                # the vertical ray and outside it after one tilted update.
-                mesh = skin_strip((-27.98, 45), (-2, 45), (2, 45))
-                weights = np.exp(-np.sum((mesh.verts - [0., 0., 45.])**2, axis=1) / (2 * 18.**2))
-                # Choose their normals so the weighted mean tilts by exactly
-                # the requested angle. The remaining four normals are vertical.
-                a = np.deg2rad(tilt)
-                phi = a + np.arcsin(weights[2:].sum() / weights[:2].sum() * np.sin(a))
-                mesh.normals[:2] = [np.sin(phi), 0., np.cos(phi)]
-                pose = bp.optimize_trajectory(self.with_skin(mesh), p, normal=z)
+                # Alternating step with minimum achievable residual equal to `tilt`.
+                def step_normal(mesh, contact, n0):
+                    if abs(contact[0]) > 1.:
+                        return direction(0.)
+                    return direction(tilt if contact[0] <= 0. else -tilt)
+
+                with patch.object(geom, "_skin_normal", side_effect=step_normal):
+                    pose = bp.optimize_trajectory(self.with_skin(flat), p, normal=z)
                 if tilt <= .05:
-                    self.assert_contact(mesh, p, pose, z)
+                    self.assertEqual(pose["contact_status"], "ok")
                     self.assertAlmostEqual(pose["tilt_deg"], tilt, places=8)
                 else:
                     self.assertEqual(pose["contact_status"], "fallback")
@@ -414,7 +435,9 @@ class CurvedTrajectories(unittest.TestCase):
         # keeps -Y fixed. Each must trigger independently, even next to (0,0).
         for spacing, twist, tilt, warn in ((6., 180., 0., True), (10., 0., 25.1, True),
                                            (6., 25.1, 0., True), (10., 0., 24.9, False),
-                                           (6., 24.9, 0., False), (12., 180., 0., False)):
+                                           (6., 24.9, 0., False), (12., 180., 0., True),
+                                           (15., 0., 26.0, True), (20., 30.0, 0., True),
+                                           (15., 0., 24.0, False)):
             with self.subTest(spacing=spacing, twist=twist, tilt=tilt):
                 theta = np.deg2rad(tilt)
                 frame = geom.axes_from_normal([0., np.sin(theta), np.cos(theta)], twist)
@@ -614,6 +637,68 @@ class CurvedTrajectories(unittest.TestCase):
                     ang = float(np.rad2deg(np.arccos(np.clip(z @ by_ij[i + di, j + dj], -1., 1.))))
                     max_step_deg = max(max_step_deg, ang)
         self.assertLess(max_step_deg, 25., f"Unstable ear-crease trajectory jump: {max_step_deg:.1f} deg")
+
+    def test_c2_patch_continuity_damped_fallback_and_shared_edge_cosine(self):
+        # 1) Smooth C^2 compactly supported weight vanishes at r=28 mm with zero jump.
+        r = np.array([0., 18., 24., 27.99, 28., 29.])
+        w = geom._patch_weights(r**2)
+        self.assertAlmostEqual(float(w[0]), 1.0, places=12)
+        self.assertAlmostEqual(float(w[1]), float(np.exp(-0.5)), places=12)
+        self.assertLess(float(w[3]), 1e-8)
+        self.assertEqual(float(w[4]), 0.0)
+        self.assertEqual(float(w[5]), 0.0)
+        # Former boundary-cycling lip at r=27.978 mm now converges cleanly without jumping.
+        lip_mesh = skin_strip((-8, 45), (8, 45), (27.96, 45), (27.97, 48), (28.2, 51))
+        p, z = np.array(self.pick["ras"]), np.array([0., 0., 1.])
+        n_in = geom._skin_normal(lip_mesh, np.array([0., 0., 45.]), z)
+        n_out = geom._skin_normal(lip_mesh, np.array([-0.05, 0., 45.]), z)
+        self.assertLess(geom._angle_deg(n_in, n_out), 1e-4)
+        pose = bp.optimize_trajectory(self.with_skin(lip_mesh), p, normal=z)
+        self.assertEqual(pose["contact_status"], "ok")
+        self.assertLessEqual(pose["tilt_deg"], .05)
+
+        # 2) Damped Picard fallback converges when undamped Picard diverges/oscillates (|f'| = 1.2 > 1).
+        flat = skin_strip((-8, 45), (8, 45))
+
+        def steep_curvature_normal(mesh, contact, n0):
+            if abs(contact[0]) > 4.:
+                theta = np.deg2rad(1.0)
+                return np.array([np.sin(theta), 0., np.cos(theta)])
+            angle = np.degrees(np.arctan2(contact[0], contact[2] - p[2]))
+            # Fixed point at 0 deg; undamped z_{k+1} = -1.2 * z_k diverges, damped = -0.1 * z_k converges.
+            target_angle = np.clip(-1.2 * angle, -25., 25.)
+            theta = np.deg2rad(target_angle)
+            return np.array([np.sin(theta), 0., np.cos(theta)])
+
+        with patch.object(geom, "_skin_normal", side_effect=steep_curvature_normal):
+            damped_pose = bp.optimize_trajectory(self.with_skin(flat), p, normal=z)
+        self.assertEqual(damped_pose["contact_status"], "ok")
+        self.assertLessEqual(damped_pose["tilt_deg"], .005)
+        np.testing.assert_allclose(damped_pose["axes"][2], z, atol=1e-4)
+
+        # 3) _ray_hits keeps the maximum outward cosine among shared-edge tie hits.
+        verts = np.array([
+            [0., -1., 45.], [0., 1., 45.],     # shared edge right on ray x=0, y=0
+            [1., 0., 48.],                     # steep face (cosine ~ 0.316)
+            [-2., 0., 45.],                    # flat face (cosine = 1.0)
+        ], dtype=float)
+        faces = np.array([[0, 2, 1], [0, 1, 3]], dtype=np.int32)
+        normals = np.tile([0., 0., 1.], (4, 1))
+        tie_mesh = Skin(verts, normals, faces)
+        hits = geom._ray_hits(tie_mesh, p, z)
+        self.assertEqual(len(hits), 1)
+        self.assertAlmostEqual(hits[0][0], 9.0, places=6)
+        self.assertAlmostEqual(hits[0][1], 1.0, places=6)
+
+        # 4) CorticalEnvelope SDF is continuous (unit slope, no 1 mm jump) across the 38 mm sphere boundary.
+        env = self.study.cortical_envelope
+        radii = np.arange(34.0, 42.5, 0.5)
+        pts = np.column_stack([np.zeros_like(radii), np.zeros_like(radii), radii])
+        sdf = env.distance(pts)
+        diffs = np.diff(sdf)
+        # Every 0.5 mm radial step changes SDF by ~0.5 mm (never jumping by ~1.5-2.0 mm).
+        self.assertTrue(np.all((diffs > 0.42) & (diffs < 0.58)), f"Discontinuous SDF steps: {diffs}")
+        self.assertLess(abs(float(env.distance([[0., 0., 38.]])[0])), 0.5)
 
 
 if __name__ == "__main__":

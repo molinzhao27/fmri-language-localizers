@@ -836,16 +836,24 @@ def check_landmarks(study, landmarks):
             " ".join(report["errors"] + [f"missing={report['missing']} unexpected={report['unexpected']}"]))
 
 
-# Bundle Relink.command for native drafts and write SHA256SUMS for every bundle file.
+# Bundle Relink.command for native drafts, enforce private permissions, and write SHA256SUMS.
 def write_checksums(folder):
+    folder = Path(folder)
+    folder.chmod(0o700)
     if (folder / "DRAFT.bsproj").is_file():
-        shutil.copy2(Path(__file__).with_name("Relink.command"), folder / "Relink.command")
+        relink = folder / "Relink.command"
+        shutil.copy2(Path(__file__).with_name("Relink.command"), relink)
+        relink.chmod(0o700)
     files = sorted(
         p
         for p in folder.iterdir()
         if p.is_file() and p.name != "SHA256SUMS" and not p.name.startswith(".")
     )
-    (folder / "SHA256SUMS").write_text("".join(f"{sha(p)}  {p.name}\n" for p in files))
+    for p in files:
+        p.chmod(0o700 if p.name == "Relink.command" else 0o600)
+    checksums = folder / "SHA256SUMS"
+    checksums.write_text("".join(f"{sha(p)}  {p.name}\n" for p in files))
+    checksums.chmod(0o600)
 
 
 def _remove_own_archive(path, created):
@@ -937,6 +945,7 @@ def export(study, items, landmarks, out, *, native=True, extra_overlays=(), incl
     dest = out.with_name(out.name + ".zip")
     require(not dest.is_symlink() and not dest.exists(), "Transfer archive already exists")
     out.mkdir(mode=0o700, parents=True)
+    out.chmod(0o700)
     try:
         meshes = _write(study, items, landmarks, out, native, extras=extras)
         if native:
@@ -1295,13 +1304,23 @@ Stop if any file, alignment, landmark, grid or coordinate is ambiguous.{warning_
 def restore(study, path):
     saved = json.loads(Path(path).read_text())
     require(
-        saved["subject"] == study.subject and saved["t1_sha256"] == study.refhash,
+        isinstance(saved, dict)
+        and saved.get("subject") == study.subject
+        and saved.get("t1_sha256") == study.refhash,
         "Saved plan belongs to a different participant or anatomy",
     )
     from brainsight_head import validate_landmarks
-    report = validate_landmarks(study, saved["landmarks"])
-    require(report["can_export"], "Saved landmarks are incomplete, unverified or invalid")
-    return {l["name"]: l["ras"] for l in report["landmarks"]}
+    report = validate_landmarks(study, saved.get("landmarks", []))
+    require(report["complete"] and report["can_export"],
+            "Saved landmarks are incomplete, unverified or invalid")
+    return {
+        l["name"]: {
+            "ras": l["ras"],
+            "source": l["source"],
+            "detector_version": l["detector_version"],
+        }
+        for l in report["landmarks"]
+    }
 
 
 def main():
@@ -1356,7 +1375,18 @@ def main():
                         angle_mode=args.angle_mode, allow_lesion_proximity=args.allow_lesion_proximity)
             for r in args.region
         ]
-        confirmed = [{"name": k, "ras": v, "verified": True, "source": "manual"} for k, v in marks.items()]
+        confirmed = [
+            {
+                "name": k,
+                "ras": v["ras"],
+                "verified": True,
+                "source": v["source"],
+                **({"detector_version": v["detector_version"]} if v.get("detector_version") is not None else {}),
+            }
+            if isinstance(v, dict)
+            else {"name": k, "ras": v, "verified": True, "source": "manual"}
+            for k, v in marks.items()
+        ]
         print(export(study, items, confirmed, args.out, native=not args.images_only,
                      extra_overlays=args.overlay, include_all_overlays=args.all_overlays))
     else:

@@ -2,7 +2,7 @@
 from argparse import Namespace
 from contextlib import closing, redirect_stderr
 import csv
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -122,6 +122,99 @@ class WorkerTests(unittest.TestCase):
             bridge.serve(request, stream)
         self.assertEqual(json.loads(stream.getvalue()), {"id": "test", "ok": True, "result": {"test": 1}})
         self.assertIn("diagnostic", stderr.getvalue())
+
+    def test_non_utf8_oversized_system_exit_and_traceback_survival(self):
+        child = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "serve"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            def exchange(raw: bytes) -> dict:
+                child.stdin.write(raw)
+                child.stdin.flush()
+                if not select.select([child.stdout], [], [], 30)[0]:
+                    raise AssertionError("Worker timed out")
+                line = child.stdout.readline()
+                if not line:
+                    raise AssertionError(child.stderr.read().decode("utf-8", errors="replace"))
+                return json.loads(line.decode("utf-8"))
+
+            bad_utf8 = exchange(b"\xff\xfe\x80\n")
+            self.assertFalse(bad_utf8["ok"])
+            self.assertIsNone(bad_utf8["id"])
+            ping1 = exchange(b'{"id":1,"cmd":"ping"}\n')
+            self.assertTrue(ping1["ok"] and ping1["id"] == 1 and ping1["result"]["ready"])
+
+            oversized = b'{"id":2,"cmd":"ping","pad":"' + (b"x" * (bridge.MAX_LINE_BYTES + 1024)) + b'"}\n'
+            too_big = exchange(oversized)
+            self.assertFalse(too_big["ok"])
+            self.assertIsNone(too_big["id"])
+            self.assertIn("maximum line size", too_big["error"])
+
+            ping2 = exchange(b'{"id":3,"cmd":"ping"}\n')
+            self.assertTrue(ping2["ok"] and ping2["id"] == 3 and ping2["result"]["ready"])
+            done = exchange(b'{"id":4,"cmd":"shutdown"}\n')
+            self.assertTrue(done["ok"] and done["result"]["shutdown"])
+            self.assertEqual(child.wait(timeout=10), 0)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            for pipe in (child.stdin, child.stdout, child.stderr):
+                pipe.close()
+
+        # Verify SystemExit formatting and traceback logging for unexpected non-ValueError errors.
+        req = b'{"id":"s1","cmd":"ping","args":{}}\n'
+        stream, stderr = StringIO(), StringIO()
+        with patch.object(bridge, "cmd_ping", side_effect=SystemExit(2)), redirect_stderr(stderr):
+            bridge.serve(BytesIO(req), stream)
+        reply = json.loads(stream.getvalue())
+        self.assertEqual(reply, {"id": "s1", "ok": False, "error": "Exited with status 2"})
+
+        stream, stderr = StringIO(), StringIO()
+        with patch.object(bridge, "cmd_ping", side_effect=RuntimeError("unexpected boom")), redirect_stderr(stderr):
+            bridge.serve(BytesIO(req), stream)
+        reply = json.loads(stream.getvalue())
+        self.assertEqual(reply, {"id": "s1", "ok": False, "error": "unexpected boom"})
+        self.assertIn("Traceback (most recent call last):", stderr.getvalue())
+        self.assertIn("RuntimeError: unexpected boom", stderr.getvalue())
+
+        stream, stderr = StringIO(), StringIO()
+        with patch.object(bridge, "cmd_ping", side_effect=ValueError("expected input error")), redirect_stderr(stderr):
+            bridge.serve(BytesIO(req), stream)
+        reply = json.loads(stream.getvalue())
+        self.assertEqual(reply, {"id": "s1", "ok": False, "error": "expected input error"})
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_mid_request_mutation_is_not_masked_by_input_stamps(self):
+        root = shutil.copytree(self.root, self.tmp / "mid_mutation")
+        common = dict(self.args, root=str(root))
+        w = bridge.Worker()
+        w.run("load", dict(common, cache=str(self.tmp / "mid_cache")))
+        target_key = "almsemanticvisual/language_gt_control"
+        target_map = w.study.maps[target_key]
+        self.assertIn(target_map, w.stamp)
+        self.assertNotIn(target_map, w.study._input_stamps)
+
+        orig_hashes = w.study.hashes
+        mutated = False
+
+        def mutating_hashes(paths):
+            nonlocal mutated
+            if not mutated and target_map in paths:
+                mutated = True
+                # Replace file on disk mid-request before hashes() records its stamp.
+                alt = target_map.with_name("replaced.nii.gz")
+                shutil.copyfile(target_map, alt)
+                os.replace(alt, target_map)
+            return orig_hashes(paths)
+
+        with patch.object(w.study, "hashes", side_effect=mutating_hashes):
+            with self.assertRaisesRegex(ValueError, "Source files changed during request"):
+                w.run("pick", dict(common, map=target_key, peak_in_region="L-precentral"))
+        self.assertTrue(mutated)
+        self.assertIsNone(w.study)
+        self.assertTrue(w.changed)
 
     def test_worker_discovery_and_load_agree_on_native_export(self):
         discovery = self.worker.run("discover", {"root": str(self.root)})

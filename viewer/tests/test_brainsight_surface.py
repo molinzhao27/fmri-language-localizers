@@ -1,7 +1,9 @@
 """End-to-end tests for brainsight_surface.py, brainsight_pack.py, and brainsight_plan.py extensions."""
 
 import json
+import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -714,6 +716,124 @@ class SurfaceBridgeTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout.strip(), "")
         self.assertTrue(proc.stderr.strip())
+
+    def test_vertex_pick_ras_drift_rejected(self):
+        study = bp.Study("DEMO", self.deriv)
+        p = _run_json(
+            SURFACE_CLI, "pick", "--root", str(self.demo_root), "--subject", "DEMO",
+            "--map", "rest/55b_L", "--peak-in-region", "L-precentral", "--threshold", "0.3", "--size", "1",
+        )
+        self.assertIsInstance(p["vertex"], int)
+        entry = {
+            "key": "rest/55b_L",
+            "region": p["region"],
+            "ras": p["ras"],
+            "hemisphere": p["hemisphere"],
+            "vertex": p["vertex"],
+            "map_hash": p["map_hash"],
+            "threshold": 0.3,
+            "size": 1,
+        }
+        drafted = bs._draft_target(study, entry)
+        self.assertEqual(drafted["ras"], p["ras"])
+        # Drift by 2 mm (within cortex.locate's 6 mm tolerance, but > 1e-4 mm strict export check).
+        drifted = dict(entry, ras=[p["ras"][0] + 2.0, p["ras"][1], p["ras"][2]])
+        with self.assertRaisesRegex(ValueError, "Target coordinate shifted during export"):
+            bs._draft_target(study, drifted)
+
+    def test_read_skin_copies_buffers_and_rejects_non_unit_normals(self):
+        from brainsight_skin import Skin
+        import hashlib
+
+        verts = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], dtype=np.float32)
+        normals = np.array([[0., 0., 1.], [0., 0., 1.], [0., 0., 1.]], dtype=np.float32)
+        faces = np.array([[0, 1, 2]], dtype=np.int32)
+        skin_path = self.tmp / "test_skin.bin"
+        sha_path = self.tmp / "test_skin.sha256"
+        blob = bs._mesh_data(Skin(verts, normals, faces))
+        skin_path.write_bytes(blob)
+        sha_path.write_text(hashlib.sha256(blob).hexdigest() + "\n")
+        loaded = bs._read_skin(skin_path, sha_path)
+        self.assertIsNotNone(loaded)
+        self.assertIsNone(loaded.verts.base)
+        self.assertIsNone(loaded.normals.base)
+
+        bad_blob = bs._mesh_data(Skin(verts, normals * 2.5, faces))
+        skin_path.write_bytes(bad_blob)
+        sha_path.write_text(hashlib.sha256(bad_blob).hexdigest() + "\n")
+        self.assertIsNone(bs._read_skin(skin_path, sha_path))
+
+    def test_slices_continuous_crosshair_and_cmd_inspect_lesion_fields(self):
+        from argparse import Namespace
+
+        study = bp.Study("DEMO", self.deriv)
+        p0 = _run_json(
+            SURFACE_CLI, "pick", "--root", str(self.demo_root), "--subject", "DEMO",
+            "--map", bp.DEFAULT_MAP, "--peak-in-region", "L-precentral",
+        )
+        subvoxel_ras = [p0["ras"][0] + 0.4, p0["ras"][1] + 0.4, p0["ras"][2]]
+        sl_center = bs.cmd_slices(Namespace(
+            _study=study, map=None, ras=p0["ras"], threshold=None,
+            out=str(self.tmp / "sl_center"), landmarks=None, show_lesion=True,
+        ))
+        sl_shift = bs.cmd_slices(Namespace(
+            _study=study, map=None, ras=subvoxel_ras, threshold=None,
+            out=str(self.tmp / "sl_shift"),
+            landmarks=[{"name": "Nasion", "ras": subvoxel_ras}], show_lesion=True,
+        ))
+        self.assertEqual(sl_center["ijk"], sl_shift["ijk"])
+        self.assertEqual(sl_shift["ras"], subvoxel_ras)
+        with Image.open(sl_center["axial"]["path"]) as im0, Image.open(sl_shift["axial"]["path"]) as im1:
+            self.assertFalse(np.array_equal(np.asarray(im0), np.asarray(im1)))
+
+        # cmd_inspect returns None lesion fields when study has no lesion.
+        insp = bs.cmd_inspect(Namespace(_study=study, hemisphere="L", vertex=0, map=None, sign=1))
+        self.assertIsNone(insp["in_lesion"])
+        self.assertIsNone(insp["distance_to_lesion_mm"])
+
+        # With a lesion mask overlapping vertex 0, cmd_inspect reports in_lesion and distance_to_lesion_mm.
+        lesion_root = shutil.copytree(self.deriv, self.tmp / "demo_lesion_inspect")
+        s_les = bp.Study("DEMO", lesion_root)
+        import brainsight_cortex as cortex
+        mesh_l = cortex.hemisphere(s_les, "L")
+        v0_ijk = s_les.voxel(mesh_l.verts[0].tolist())
+        mask = np.zeros(s_les.ref.shape, dtype=np.uint8)
+        mask[max(0, v0_ijk[0] - 1):v0_ijk[0] + 2,
+             max(0, v0_ijk[1] - 1):v0_ijk[1] + 2,
+             max(0, v0_ijk[2] - 1):v0_ijk[2] + 2] = 1
+        les_dir = lesion_root / "lesion/sub-DEMO/anat"
+        les_dir.mkdir(parents=True)
+        mask_path = les_dir / "sub-DEMO_space-T1w_desc-nnunet_mask.nii.gz"
+        bp.save_nii(mask_path, mask, s_les.ref)
+        (les_dir / "sub-DEMO_space-T1w_desc-nnunet_metrics.json").write_text(json.dumps({
+            "subject": "DEMO", "source": "nnunet", "mask_sha256": bp.sha(mask_path),
+            "input_t1w": s_les.inputs[0].name,
+        }))
+        s_with = bp.Study("DEMO", lesion_root)
+        inside = bs.cmd_inspect(Namespace(_study=s_with, hemisphere="L", vertex=0, map=None, sign=1))
+        self.assertIs(inside["in_lesion"], True)
+        self.assertEqual(inside["distance_to_lesion_mm"], 0.0)
+        # Vertex on opposite hemisphere is outside the left lesion.
+        outside = bs.cmd_inspect(Namespace(_study=s_with, hemisphere="R", vertex=0, map=None, sign=1))
+        self.assertIs(outside["in_lesion"], False)
+        self.assertGreater(outside["distance_to_lesion_mm"], 0.0)
+
+    def test_cmd_export_skips_dangling_symlink(self):
+        from argparse import Namespace
+
+        base_name = "Brainsight_sub-DEMO_20261220_120000"
+        dangling_dir = self.tmp / base_name
+        dangling_zip = self.tmp / f"{base_name}_2.zip"
+        dangling_dir.symlink_to(self.tmp / "nonexistent_target_1")
+        dangling_zip.symlink_to(self.tmp / "nonexistent_target_2")
+        req = {"targets": [{"key": bp.DEFAULT_MAP, "region": "L-precentral", "size": 1}]}
+        res = bs.cmd_export(Namespace(
+            subject="DEMO", root=str(self.deriv), anat_session="ses-01",
+            request=req, out=str(dangling_dir), images_only=True,
+        ))
+        self.assertEqual(Path(res["folder"]).name, f"{base_name}_3")
+        self.assertTrue(Path(res["folder"]).is_dir())
+        self.assertTrue(Path(res["zip"]).is_file())
 
 
 if __name__ == "__main__":

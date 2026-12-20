@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import warnings as _warnings
 
 import nibabel as nib
 from nibabel.affines import apply_affine
@@ -42,10 +43,10 @@ def _compute_vertex_normals(verts: np.ndarray, faces: np.ndarray) -> tuple[np.nd
     """Compute area-weighted unit outward vertex normals; flip winding if inward."""
     v = np.asarray(verts, dtype=np.float64)
     f = np.asarray(faces, dtype=np.int32).copy()
-    normals, _ = _area_weighted_normals(v, f)
-    # Flip normals and triangle winding if they point toward the mesh centroid.
+    normals, face_normals = _area_weighted_normals(v, f)
+    # Flip normals and triangle winding if exact signed volume is negative (inward winding).
     center = v.mean(axis=0)
-    if float(np.mean(np.sum((v - center) * normals, axis=1))) < 0.0:
+    if len(f) and float(np.einsum("ij,ij->i", v[f[:, 0]] - center, face_normals).sum()) < 0.0:
         normals = -normals
         f = f[:, [0, 2, 1]]
     return normals.astype(np.float32), f.astype(np.int32)
@@ -191,8 +192,8 @@ def _load_aparc_labels(
     return out, None
 
 
-# Read vertices, triangles, and any non-identity coordinate transform from a GIFTI surface.
-def _read_gifti_surface(path):
+# Read vertices, triangles, any non-identity coordinate transform, and GIFTI space codes.
+def _read_gifti_surface_with_space(path):
     gii = nib.load(str(path))
     coords = None
     faces = None
@@ -213,7 +214,11 @@ def _read_gifti_surface(path):
             and len(faces) > 0 and faces.dtype.kind in "iu"
             and faces.min() >= 0 and faces.max() < len(coords), f"Bad geometry in {path.name}")
     transform = None
+    xformspace = 0
+    dataspace = 0
     if coords_darray.coordsys is not None:
+        xformspace = int(coords_darray.coordsys.xformspace)
+        dataspace = int(coords_darray.coordsys.dataspace)
         matrix = np.asarray(coords_darray.coordsys.xform, dtype=float)
         require(matrix.shape == (4, 4) and np.isfinite(matrix).all()
                 and np.array_equal(matrix[3], [0., 0., 0., 1.])
@@ -221,7 +226,12 @@ def _read_gifti_surface(path):
                 f"Invalid transform in {path.name}: expected a finite, nonsingular affine")
         if not np.allclose(matrix, np.eye(4), atol=1e-5):
             transform = matrix
-    return coords, faces.astype(np.int32, copy=False), transform
+    return coords, faces.astype(np.int32, copy=False), transform, xformspace, dataspace
+
+
+def _read_gifti_surface(path):
+    coords, faces, transform, _, _ = _read_gifti_surface_with_space(path)
+    return coords, faces, transform
 
 
 # Subdivide a unit icosahedron to build a spherical mesh for the fallback surface.
@@ -354,7 +364,7 @@ def hemisphere(study, h):
     else:
         files.append(pial)
         study.hashes([pial])
-        verts, faces, transform = _read_gifti_surface(pial)
+        verts, faces, transform, xformspace, dataspace = _read_gifti_surface_with_space(pial)
 
         def inner_surface(path):
             inner, other_faces, other_transform = _read_gifti_surface(path)
@@ -389,23 +399,34 @@ def hemisphere(study, h):
                 return float(ndi.map_coordinates(envelope.view(np.uint8), vox.T, order=0).mean())
 
             alignment = fraction(mid, near)
-            if transform is not None:
-                # Apply the GIFTI transform only if raw coordinates miss cortex and transformed ones align.
+            if transform is not None and xformspace in (0, 1, 2):
+                # Apply the GIFTI transform when it improves alignment or resolves a valid sub-mm c_ras shift.
                 candidate_verts = apply_affine(transform, verts).astype(np.float32)
                 # A display-only inward offset is one scanner mm even if the file uses scaled units.
                 candidate = (apply_affine(transform, mid).astype(np.float32) if measured
                              else candidate_verts - _compute_vertex_normals(candidate_verts, faces)[0])
                 score = fraction(candidate, near)
+                apply_xform = False
                 if score > alignment and alignment < 0.8:
+                    apply_xform = True
+                elif score >= 0.8 and alignment >= 0.8:
+                    require(np.max(np.linalg.norm(candidate - mid, axis=1)) < 1.,
+                            f"Ambiguous scanner RAS transform for {h} surface")
+                    # Resolve sub-mm non-identity transforms against the undilated cortical ribbon and xformspace.
+                    exact_alignment = fraction(mid, mask)
+                    exact_score = fraction(candidate, mask)
+                    if (score > alignment
+                            or (score == alignment and exact_score > exact_alignment)
+                            or (xformspace in (1, 2) and dataspace != xformspace
+                                and score >= alignment and exact_score >= exact_alignment)):
+                        apply_xform = True
+                if apply_xform:
                     verts = candidate_verts
                     if white is not None:
                         white = apply_affine(transform, white).astype(np.float32)
                     mid, alignment = candidate, score
                     require(all(np.isfinite(points).all() for points in (verts, mid, white) if points is not None),
                             f"Invalid transformed {h} surface coordinates")
-                elif score >= 0.8 and alignment >= 0.8:
-                    require(np.max(np.linalg.norm(candidate - mid, axis=1)) < 1.,
-                            f"Ambiguous scanner RAS transform for {h} surface")
             require(alignment >= 0.8, f"{h} surface alignment failed. Only {alignment:.1%} of "
                     "midthickness vertices near ipsilateral cortex (need 80%).")
         elif transform is not None:
@@ -796,10 +817,25 @@ def _handle_polarity(study, h, z, handle, warnings):
     pref = -anterior + .25 * side * right - .25 * superior
     pref -= (pref @ z) * z
     length = np.linalg.norm(pref)
-    score = float(handle @ (pref / length)) if length > 1e-12 else 0.
-    if score < 0. or (score == 0. and tuple(handle) < tuple(-handle)):
-        handle = -handle
-    if abs(score) < .10:
+    if length < .25:
+        # Primary preference nearly aligns with z (posterior temporo-occipital singularity cone).
+        # Use a deterministic secondary tangent axis so small normal perturbations never flip 180°.
+        ambiguous_sign = True
+        secondary = -superior - ((-superior) @ z) * z
+        sec_len = np.linalg.norm(secondary)
+        if sec_len <= 1e-12:
+            secondary = side * right - ((side * right) @ z) * z
+            sec_len = np.linalg.norm(secondary)
+        sec_score = float(handle @ (secondary / sec_len)) if sec_len > 1e-12 else 0.
+        if sec_score < 0. or (sec_score == 0. and tuple(handle) < tuple(-handle)):
+            handle = -handle
+        score = 0.
+    else:
+        score = float(handle @ (pref / length))
+        if score < 0. or (score == 0. and tuple(handle) < tuple(-handle)):
+            handle = -handle
+        ambiguous_sign = abs(score) < .10
+    if ambiguous_sign:
         warnings.append("Gyrus handle polarity is ambiguous. Review the direction or flip by 180°.")
     if handle @ anterior >= 0.:
         warnings.append("The suggested handle points anteriorly. Review face and coil access.")
@@ -1087,7 +1123,7 @@ def display_files(study, key):
     return files
 
 
-def lesion_vertices(study, h, mesh):
+def lesion_vertices(study, h, mesh, *, warnings=None):
     """Use fsnative GIFTI only when provenance metadata matches and agrees with scanner-RAS volume projection."""
     lesion = study.lesion
     projected = _project_lesion(study, mesh)
@@ -1107,6 +1143,13 @@ def lesion_vertices(study, h, mesh):
         if g_sum or p_sum:
             dice = (2.0 * int((gifti & projected).sum())) / (g_sum + p_sum)
             if dice < 0.5:
+                msg = (f"{path.name}: {h} surface lesion GIFTI disagrees with scanner-RAS volume "
+                       f"projection (Dice={dice:.3f} < 0.50); falling back to volume projection.")
+                if warnings is not None and msg not in warnings:
+                    warnings.append(msg)
+                if hasattr(lesion, "warnings") and msg not in lesion.warnings:
+                    lesion.warnings.append(msg)
+                _warnings.warn(msg, UserWarning, stacklevel=2)
                 return projected
         return gifti
     return projected
@@ -1114,7 +1157,7 @@ def lesion_vertices(study, h, mesh):
 
 def _project_lesion(study, mesh):
     result = np.zeros(len(mesh.verts), np.uint8)
-    inner = mesh.white if mesh.white is not None else mesh.mid
+    inner = mesh.white if mesh.white is not None else (mesh.mid - 1.5 * mesh.normals)
     for fraction in (0., .25, .5, .75, 1.):
         points = inner + fraction * (mesh.verts - inner)
         voxels = apply_affine(study.inv_affine, points)

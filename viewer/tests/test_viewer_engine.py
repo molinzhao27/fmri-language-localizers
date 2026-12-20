@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import statistics
 import struct
 import subprocess
@@ -19,6 +20,7 @@ import numpy as np
 
 import brainsight_catalog as catalog
 import brainsight_cortex as cortex
+import brainsight_pack as pack
 import brainsight_plan as plan
 import brainsight_sources as sources
 import brainsight_surface as bridge
@@ -447,3 +449,169 @@ exec /bin/bash -c "$*"
                 self.assertEqual(len(files), 2)
                 self.assertIn("stale.tsv" if options else "new.tsv", files)
                 self.assertNotIn("new.tsv" if options else "stale.tsv", files)
+
+    def test_pack_tmsdata_parity_gyrus_angle_and_overlays(self):
+        # Build a realistic elongated hemisphere shell so align_coil_to_gyrus succeeds
+        # with high coherence and exercises cortex_mask, sulc, metrics, coverage, runs.npz, and all task_versions.
+        tmp = self.root / "pack_parity_src"
+        deriv = tmp / "derivatives"
+        anat = deriv / "fmriprep/sub-P/ses-01/anat"
+        first = deriv / "firstlevel/sub-P"
+        surf = deriv / "surface/sub-P"
+        rest = deriv / "rest/sub-P"
+        block_surf = first / "temporal/surface/production"
+        block_vol = first / "temporal/volume/production"
+        for d in (anat, first, surf, rest, block_surf, block_vol):
+            d.mkdir(parents=True)
+
+        aff = np.eye(4)
+        aff[:3, 3] = [-32., -32., -32.]
+        shp = (64, 64, 64)
+        x, y, z = np.indices(shp)
+        brain = (x - 32) ** 2 + (y - 32) ** 2 + (z - 32) ** 2 < 25 ** 2
+        labels = np.zeros(shp, dtype=np.int16)
+        labels[10:26, 20:44, 16:48] = 1024  # L-precentral
+        labels[38:54, 20:44, 16:48] = 2024  # R-precentral
+        labels[~brain] = 0
+        for suf, dat in (("preproc_T1w", brain.astype(np.float32) * 200.),
+                         ("brain_mask", brain.astype(np.uint8)),
+                         ("aparcaseg_dseg", labels)):
+            im = nib.Nifti1Image(dat, aff)
+            im.header.set_xyzt_units("mm")
+            im.set_sform(aff, 1)
+            im.set_qform(aff, 1)
+            nib.save(im, anat / f"sub-P_ses-01_desc-{suf}.nii.gz")
+        (anat / "sub-P_ses-01_desc-preproc_T1w.json").write_text('{"SkullStripped":false}')
+
+        zvol = np.where(brain, 1.5, 0.).astype(np.float32)
+        zvol[16:22, 28:36, 28:36] = 5.5
+        zvol[18, 32, 32] = 7.5
+        gls_vol = np.where(x == 18, 0.0, zvol)
+        gls_mask = brain.copy()
+        np.savez(block_vol / "runs.npz", mask=gls_mask)
+        stem = "sub-P_task-production_contrast-sprod_gt_evsem"
+        for path, arr in ((block_vol / "sprod_gt_evsem_stat-z.nii.gz", gls_vol),
+                          (first / f"{stem}_stat-z.nii.gz", zvol),
+                          (first / f"{stem}_desc-unsmoothed_stat-z.nii.gz", -zvol)):
+            im = nib.Nifti1Image(arr, aff)
+            im.header.set_xyzt_units("mm")
+            im.set_sform(aff, 1)
+            im.set_qform(aff, 1)
+            nib.save(im, path)
+
+        unit, faces = cortex._icosphere(3)
+        n_v = len(unit)
+        rng = np.random.default_rng(7)
+        sulc_vals = rng.normal(0., 1., n_v).astype(np.float32)
+        cortex_mask = np.ones(n_v, dtype=np.int32)
+        cortex_mask[:20] = 0  # medial wall subset that affects both flags and gyrus patch
+        bold_vals = np.linspace(0.2, 1.0, n_v, dtype=np.float32)
+        rest_sig = np.linspace(0.15, 0.95, n_v, dtype=np.float32)
+        myelin_vals = np.linspace(0.8, 1.5, n_v, dtype=np.float32)
+        fc_vals = np.linspace(-0.3, 0.75, n_v, dtype=np.float32)
+
+        for h, cx in (("L", -14.), ("R", 14.)):
+            prefix = f"sub-P_ses-01_hemi-{h}"
+            # Elongated along Z (gyrus crest) so normal tensor has strong coherence.
+            mid = unit * np.array([2.2, 4.5, 9.0]) + np.array([cx, 0., 0.])
+            outward = unit / np.linalg.norm(unit, axis=1, keepdims=True)
+            bridge._save_gifti_surface(anat / f"{prefix}_pial.surf.gii", (mid + 0.6 * outward).astype(np.float32), faces)
+            bridge._save_gifti_surface(anat / f"{prefix}_midthickness.surf.gii", mid.astype(np.float32), faces)
+            bridge._save_gifti_surface(anat / f"{prefix}_white.surf.gii", (mid - 0.6 * outward).astype(np.float32), faces)
+            shape(anat / f"{prefix}_sulc.shape.gii", sulc_vals)
+            shape(anat / f"{prefix}_desc-cortex_mask.label.gii", cortex_mask, label=True)
+            shape(surf / f"sub-P_hemi-{h}_desc-boldSignal.shape.gii", bold_vals)
+            shape(surf / f"sub-P_hemi-{h}_desc-myelin.shape.gii", myelin_vals)
+            shape(rest / f"sub-P_hemi-{h}_desc-restSignal.shape.gii", rest_sig)
+            shape(rest / f"sub-P_seed-55b_L_hemi-{h}_space-fsnative_desc-fc_stat-r.shape.gii", fc_vals)
+            shape(block_surf / f"sprod_gt_evsem_stat-z_hemi-{h}.shape.gii", np.full(n_v, 5.2, np.float32))
+            shape(block_surf / f"sprod_gt_evsem_run-t_stat-z_hemi-{h}.shape.gii", np.full(n_v, -2.1, np.float32))
+            shape(first / f"{stem}_hemi-{h}_space-fsnative_desc-surfsmooth_stat-z.shape.gii", np.full(n_v, 4.4, np.float32))
+
+        np.savez(surf / "sub-P_task-production_desc-coverage.npz", runs=2,
+                 L=np.where(np.arange(n_v) % 3 == 0, 1, 2).astype(np.int16),
+                 R=np.full(n_v, 2, np.int16))
+
+        packed = self.root / "sub-P.tmsdata"
+        res = pack.pack_subject("P", deriv, packed, "ses-01")
+        manifest_path = Path(res["manifest"])
+        self.assertEqual(stat.S_IMODE(manifest_path.stat().st_mode), 0o600)
+        manifest = json.loads(manifest_path.read_text())
+        packed_paths = {f["path"] for f in manifest["files"]}
+        for suffix in (
+            "_desc-cortex_mask.label.gii", "_sulc.shape.gii", "_desc-myelin.shape.gii",
+            "_desc-boldSignal.shape.gii", "_desc-restSignal.shape.gii",
+            "_task-production_desc-coverage.npz", "temporal/volume/production/runs.npz",
+            "_desc-unsmoothed_stat-z.nii.gz", "sprod_gt_evsem_run-t_stat-z_hemi-L.shape.gii",
+        ):
+            self.assertTrue(any(p.endswith(suffix) for p in packed_paths), f"Missing {suffix} in pack")
+
+        w_orig, w_pack = bridge.Worker(), bridge.Worker()
+        orig_args = dict(root=str(deriv), subject="P", anat_session="ses-01")
+        pack_args = dict(root=str(packed), subject="P", anat_session="ses-01")
+        c_orig, c_pack = str(self.root / "cache_orig"), str(self.root / "cache_pack")
+        with patch.object(bridge, "_skin_info", return_value=None):
+            load_orig = w_orig.run("load", dict(orig_args, cache=c_orig))
+            load_pack = w_pack.run("load", dict(pack_args, cache=c_pack))
+        self.assertEqual(load_orig["viewer"], load_pack["viewer"])
+        for h in "LR":
+            self.assertEqual(load_orig["meshes"][h]["sha256"], load_pack["meshes"][h]["sha256"])
+            self.assertEqual(Path(load_orig["meshes"][h]["flags_path"]).read_bytes(),
+                             Path(load_pack["meshes"][h]["flags_path"]).read_bytes())
+
+        for key, version in [*( (KEY, v) for v in VERSIONS ), (SEED, None), ("myelin", None)]:
+            ov_orig = w_orig.run("overlay", dict(orig_args, map=key, version=version, cache=c_orig))
+            ov_pack = w_pack.run("overlay", dict(pack_args, map=key, version=version, cache=c_pack))
+            for field in ("overlay_L", "overlay_R", "nodata_L", "nodata_R", "partial_L", "partial_R"):
+                if field in ov_orig or field in ov_pack:
+                    self.assertEqual(Path(ov_orig[field]).read_bytes(), Path(ov_pack[field]).read_bytes(),
+                                     f"{key}/{version}/{field}")
+
+        pick_orig = w_orig.run("pick", dict(orig_args, map=KEY, peak_in_region="L-precentral",
+                                            size=1, trajectory=True, angle_mode="gyrus"))
+        pick_pack = w_pack.run("pick", dict(pack_args, map=KEY, peak_in_region="L-precentral",
+                                            size=1, trajectory=True, angle_mode="gyrus"))
+        self.assertEqual(pick_orig["alignment_status"], "ok")
+        self.assertIsNotNone(pick_orig["gyrus_angle"])
+        for field in ("gyrus_angle", "coil_angle", "gyrus_coherence", "gyrus_trace",
+                      "gyrus_sign_score", "alignment_status", "axes"):
+            self.assertEqual(pick_orig[field], pick_pack[field], field)
+
+    def test_catalog_keeps_non_canonical_and_reversed_contrasts_on_known_tasks(self):
+        before = {k: (v[0], dict(v[1])) for k, v in catalog.TASKS.items()}
+        versions = {
+            "production/sprod_gt_evsem": ["block"],
+            "production/evsem_gt_sprod": ["block"],
+            "production/sprod_gt_novel": ["smoothed"],
+            "syllableseq/unit_gt_sequence": ["surface"],
+        }
+        menu = {entry["id"]: entry for entry in catalog.task_menu(versions)}
+        prod_pairs = [p["contrast"] for p in menu["production"]["pairs"]]
+        self.assertEqual(prod_pairs, ["sprod_gt_evsem", "evsem_gt_sprod", "sprod_gt_novel"])
+        self.assertEqual(menu["production"]["first"], ["sprod", "evsem"])
+        self.assertIn(["novel", "novel"], menu["production"]["levels"])
+        syl_pair = menu["syllableseq"]["pairs"][0]
+        self.assertEqual((syl_pair["a"], syl_pair["b"], syl_pair["contrast"]),
+                         ("repeat_unit", "repeat_sequence", "unit_gt_sequence"))
+        # Global catalog.TASKS must remain unmutated.
+        self.assertEqual({k: (v[0], dict(v[1])) for k, v in catalog.TASKS.items()}, before)
+
+    def test_sources_fingerprint_not_a_directory_and_freesurfer_fallback_vertex_check(self):
+        regular = self.root / "plain_file"
+        regular.write_text("hi")
+        fp = sources.fingerprint([regular, regular / "child", self.root])
+        self.assertEqual(len(fp[regular]), 5)
+        self.assertIsNone(fp[regular / "child"])
+        self.assertEqual(len(fp[self.root]), 3)
+
+        # Unsuffixed FreeSurfer fallback under anat_session must match vertex count.
+        fs_dir = self.deriv / "freesurfer/sub-X/surf"
+        fs_dir.mkdir(parents=True)
+        nib.freesurfer.write_morph_data(fs_dir / "lh.sulc", np.arange(5, dtype=np.float32))
+        self.assertIsNone(sources.find_freesurfer_file(self.deriv, "X", "surf/lh.sulc", "ses-02"))
+        nib.freesurfer.write_morph_data(fs_dir / "lh.sulc", np.arange(8, dtype=np.float32))
+        self.assertEqual(sources.find_freesurfer_file(self.deriv, "X", "surf/lh.sulc", "ses-02"),
+                         fs_dir / "lh.sulc")
+        # Mismatched lh.white also rejects the fallback even if lh.sulc has 8 entries.
+        nib.freesurfer.write_geometry(fs_dir / "lh.white", np.zeros((5, 3)), np.array([[0, 1, 2]]))
+        self.assertIsNone(sources.find_freesurfer_file(self.deriv, "X", "surf/lh.sulc", "ses-02"))

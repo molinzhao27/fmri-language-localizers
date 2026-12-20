@@ -54,7 +54,8 @@ def measure(view, bounds, body, section, expected_count):
     expected = centre - (sites - origin) * scale
 
     r, g, b = view[y, x].transpose(2, 0, 1)
-    green = (r == 0) & (g == 255) & (b == 0)
+    # Allow +/-2 RGB tolerance for Display P3 color-managed captures.
+    green = (r <= 2) & (g >= 253) & (b <= 2)
     cross = []
     for axis in (0, 1):
         votes = green.sum(axis=axis)
@@ -87,7 +88,7 @@ def check_capture(folder, capture):
     data = np.asarray(image.dataobj)
     with Image.open(capture) as png:
         view = np.array(png.convert("RGB"))
-    body = np.all(view == 25, axis=2)
+    body = np.all((view >= 23) & (view <= 27), axis=2)
     labels, _ = ndi.label(ndi.binary_closing(body, np.ones((5, 5))))
     sizes = np.bincount(labels.ravel())[1:]
     objects = ndi.find_objects(labels)
@@ -145,6 +146,8 @@ def check_transfer(folder):
         require(Path(name).name == name and name not in files and not (folder / name).is_symlink()
                 and sha(folder / name) == digest, "Invalid or changed master file")
         files[name] = digest
+    require({p.name for p in folder.iterdir()} == set(files),
+            "Unexpected extra or missing files in export folder")
     require("plan.json" in files, "Missing plan manifest entry")
     raw = json.loads((folder / "plan.json").read_text())
     images = {raw["anatomy"], *(overlay["file"] for overlay in raw["overlays"]),
@@ -160,6 +163,13 @@ def check_transfer(folder):
                 and lesion["source"] in ("reviewed", "nnunet")
                 and raw["sources"].get(lesion["mask_path"]) == lesion["mask_sha256"],
                 "Lesion provenance mismatch")
+        anat_img = nib.load(folder / raw["anatomy"])
+        lesion_img = nib.load(folder / filename)
+        lesion_data = np.asarray(lesion_img.dataobj)
+        require(lesion_img.shape == anat_img.shape
+                and np.allclose(lesion_img.affine, anat_img.affine, rtol=0, atol=1e-4)
+                and np.all((lesion_data == 0) | (lesion_data == 1)),
+                "Exported lesion mask is not binary {0, 1} on the exported anatomy grid")
     native = (folder / bs.DRAFT).exists()
     if native:
         require(bs.DRAFT in files and files.get("Relink.command") == sha(Path(__file__).with_name("Relink.command")),

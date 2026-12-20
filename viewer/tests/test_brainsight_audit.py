@@ -72,6 +72,16 @@ class DisplayTests(unittest.TestCase):
             Image.fromarray(view).save(path)
             self.check_opening(folder, path)
 
+            # Display P3 color-managed captures may shift RGB by +/-2.
+            shifted = view.copy()
+            body_px = np.all(view == 25, axis=2)
+            green_px = (view[:, :, 0] == 0) & (view[:, :, 1] == 255) & (view[:, :, 2] == 0)
+            shifted[body_px] = (24, 26, 23)
+            shifted[green_px] = (2, 253, 1)
+            p3_path = folder / "synthetic_p3.png"
+            Image.fromarray(shifted).save(p3_path)
+            self.check_opening(folder, p3_path)
+
     @unittest.skipUnless(CAPTURE.is_file(), "requires a fresh Brainsight 2.6b Targets screenshot")
     def test_saved_opening(self):
         self.check_opening(TEST_ROOT / "geometry-test", CAPTURE)
@@ -172,6 +182,55 @@ class TransferTests(unittest.TestCase):
             self.assertIn(b"already exists", refusal.stdout)
             self.assertEqual(local.read_bytes(), b"existing project")
             self.assertEqual(sha(folder / "DRAFT.bsproj"), master_hash)
+
+    def test_check_transfer_rejects_extra_unmanifested_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "extra_test"
+            phantom(folder, native=False)
+            self.assertTrue(audit.check_transfer(folder)["images_only"])
+
+            stray = folder / "stray.txt"
+            stray.write_text("unmanifested")
+            with self.assertRaisesRegex(ValueError, "Unexpected extra or missing files"):
+                audit.check_transfer(folder)
+            stray.unlink()
+
+            hidden = folder / ".hidden_stray"
+            hidden.write_text("hidden")
+            with self.assertRaisesRegex(ValueError, "Unexpected extra or missing files"):
+                audit.check_transfer(folder)
+
+    def test_check_transfer_rejects_non_binary_lesion_mask(self):
+        import json
+        from brainsight_plan import package, save_nii, write_checksums
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "lesion_bad"
+            phantom(folder, native=False)
+            anat = nib.load(folder / "test_anatomy.nii")
+            bad_mask = np.zeros(anat.shape, dtype=np.uint8)
+            bad_mask[10, 10, 10] = 2  # non-binary!
+            lesion_file = folder / "lesion_mask.nii.gz"
+            save_nii(lesion_file, bad_mask, anat)
+            digest = sha(lesion_file)
+            plan_path = folder / "plan.json"
+            raw = json.loads(plan_path.read_text())
+            raw["images"]["lesion_mask.nii.gz"] = digest
+            raw["overlays"].append({"file": "lesion_mask.nii.gz", "name": "lesion_mask", "kind": "roi", "min": 0, "max": 1})
+            raw["sources"] = {"lesion/sub-TESTONLY/mask.nii.gz": digest}
+            raw["lesion"] = {
+                "file": "lesion_mask.nii.gz",
+                "export_sha256": digest,
+                "source": "nnunet",
+                "mask_path": "lesion/sub-TESTONLY/mask.nii.gz",
+                "mask_sha256": digest,
+            }
+            plan_path.write_text(json.dumps(raw, indent=2) + "\n")
+            folder.with_suffix(".zip").unlink()
+            write_checksums(folder)
+            package(folder)
+            with self.assertRaisesRegex(ValueError, "not binary"):
+                audit.check_transfer(folder)
 
 
 if __name__ == "__main__":

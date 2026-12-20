@@ -16,6 +16,7 @@ from contextlib import redirect_stdout
 import re
 import struct
 import sys
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -175,10 +176,11 @@ def _read_skin(path, sha_path):
     v, f = struct.unpack_from("<II", data)
     if not v or not f or len(data) != 8 + v * 24 + f * 12:
         return None
-    verts = np.frombuffer(data, "<f4", v * 3, 8).reshape(v, 3)
-    normals = np.frombuffer(data, "<f4", v * 3, 8 + v * 12).reshape(v, 3)
+    verts = np.frombuffer(data, "<f4", v * 3, 8).reshape(v, 3).copy()
+    normals = np.frombuffer(data, "<f4", v * 3, 8 + v * 12).reshape(v, 3).copy()
     faces = np.frombuffer(data, "<u4", f * 3, 8 + v * 24).reshape(f, 3)
-    if int(faces.max()) >= v or not np.isfinite(verts).all() or not np.isfinite(normals).all():
+    if (int(faces.max()) >= v or not np.isfinite(verts).all() or not np.isfinite(normals).all()
+            or not np.allclose(np.linalg.norm(normals.astype(np.float64), axis=1), 1., atol=1e-5, rtol=0)):
         return None
     return Skin(verts, normals, faces.astype(np.int32))
 
@@ -401,11 +403,21 @@ def cmd_inspect(args):
         return raw if not medial and np.isfinite(raw) else None
 
     myelin, _ = cortex.myelin(study)
-    result = {"hemisphere": h, "vertex": vertex, "ras": mesh.verts[vertex].tolist(),
+    ras = mesh.verts[vertex].tolist()
+    lesion_info = {"in_lesion": None, "distance_to_lesion_mm": None}
+    if study.lesion is not None:
+        try:
+            voxel = study.voxel(ras)
+        except ValueError:
+            pass
+        else:
+            lesion_info = study.lesion.sample(ras, voxel)
+    result = {"hemisphere": h, "vertex": vertex, "ras": ras,
               "region": NAMES.get(int(mesh.labels[vertex])), "medial_wall": medial,
               "weak_signal": key != "myelin" and bool(flags & (cortex.REST_WEAK if rest else cortex.TASK_WEAK)),
               "values": [], "rest_r": None, "rest_no_data": False,
-              "myelin": value(myelin) if myelin else None}
+              "myelin": value(myelin) if myelin else None,
+              **lesion_info}
     if rest:
         result["rest_r"] = value(cortex.viewer_overlay(study, key, "rest"))
         result["rest_no_data"] = result["rest_r"] is None
@@ -494,10 +506,10 @@ def _slice_box(shape: tuple[int, int, int], h_axis: int, v_axis: int, width: int
     return int(left), int(top), int(w), int(h)
 
 
-# Map T1 voxel indices to radiological pixel coordinates (origin top-left).
+# Map T1 voxel indices (integer or continuous) to radiological pixel coordinates (origin top-left).
 def _voxel_to_slice_pixel(
     shape: tuple[int, int, int],
-    ijk: tuple[int, int, int],
+    ijk: tuple[int | float, int | float, int | float],
     h_axis: int,
     v_axis: int,
     flip_x: bool,
@@ -508,6 +520,13 @@ def _voxel_to_slice_pixel(
     u = left + (hx + 0.5) * w / shape[h_axis]
     v = top + (shape[v_axis] - 1 - ijk[v_axis] + 0.5) * h / shape[v_axis]
     return float(u), float(v)
+
+
+def _continuous_voxel(study, ras) -> tuple[tuple[int, int, int], tuple[float, float, float]]:
+    point = bp.as_ras(ras)
+    ijk = study.voxel(point)
+    cont = tuple(float(c) for c in (study.inv_affine[:3, :3] @ point + study.inv_affine[:3, 3]))
+    return ijk, cont
 
 
 def slice_pixel_to_voxel(
@@ -555,21 +574,21 @@ def cmd_slices(args):
         warnings.append("No matching native volume. Showing anatomy only.")
     threshold = bp.planning_threshold(key, args.threshold) if key else None
     study = base.for_map(key) if show_overlay else base
-    ijk = study.voxel(args.ras)
-    ras = study.ras(ijk)
+    ijk, cont_ijk = _continuous_voxel(study, args.ras)
+    ras = bp.as_ras(args.ras).tolist()
     landmarks = _parse_landmarks_arg(getattr(args, "landmarks", None))
     root = Path(args.out).expanduser().resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     out_dir = Path(tempfile.mkdtemp(prefix="slices_", dir=root))
     try:
-        return _render_slices(base, study, key, threshold, ijk, ras, landmarks, out_dir, show_overlay, warnings,
-                              getattr(args, "show_lesion", True))
+        return _render_slices(base, study, key, threshold, ijk, cont_ijk, ras, landmarks, out_dir, show_overlay,
+                              warnings, getattr(args, "show_lesion", True))
     except BaseException:
         shutil.rmtree(out_dir)
         raise
 
 
-def _render_slices(base, study, key, threshold, ijk, ras, landmarks, out_dir, show_overlay, warnings,
+def _render_slices(base, study, key, threshold, ijk, cont_ijk, ras, landmarks, out_dir, show_overlay, warnings,
                    show_lesion=True):
     width = height = 384
     bg = "#08101a"
@@ -632,19 +651,19 @@ def _render_slices(base, study, key, threshold, ijk, ras, landmarks, out_dir, sh
         img.paste(slice_img, (left, top))
         pen = ImageDraw.Draw(img)
 
-        # Subtle crosshair with center gap
-        u, v = _voxel_to_slice_pixel(study.ref.shape, ijk, h_axis, v_axis, flip_x, box)
+        # Subtle crosshair with center gap at continuous in-plane voxel coordinates
+        u, v = _voxel_to_slice_pixel(study.ref.shape, cont_ijk, h_axis, v_axis, flip_x, box)
         for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
             pen.line((u + dx * 6, v + dy * 6, u + dx * 24, v + dy * 24), fill="#7ceeff", width=1)
 
-        # Optional landmark dots if within +/- 3 slices of current fixed plane
+        # Optional landmark dots if within +/- 3 slices of current fixed plane (continuous in-plane coords)
         for lm_name, lm_ras in landmarks.items():
             try:
-                lm_ijk = study.voxel(lm_ras)
+                lm_ijk, lm_cont = _continuous_voxel(study, lm_ras)
             except ValueError:
                 continue
             if abs(lm_ijk[fixed_axis] - ijk[fixed_axis]) <= 3:
-                lu, lv = _voxel_to_slice_pixel(study.ref.shape, lm_ijk, h_axis, v_axis, flip_x, box)
+                lu, lv = _voxel_to_slice_pixel(study.ref.shape, lm_cont, h_axis, v_axis, flip_x, box)
                 pen.ellipse((lu - 4, lv - 4, lu + 4, lv + 4), fill="#ffd447", outline="#08101a", width=1)
 
         # Orientation labels
@@ -716,7 +735,7 @@ def _draft_target(study, entry):
                 "Surface vertex changed during export. Re-pick the target.")
     if point is not None:
         require(site["ijk"] == list(point), "Target voxel shifted during export; re-pick the target.")
-    elif entry.get("ras") is not None and vertex is None and entry.get("map_hash") is not None:
+    elif entry.get("ras") is not None and entry.get("map_hash") is not None:
         require(np.allclose(site["ras"], bp.as_ras(ras), rtol=0, atol=1e-4),
                 "Target coordinate shifted during export; re-pick the target.")
     source_digest = _map_hash(view, key)
@@ -741,53 +760,58 @@ def _draft_target(study, entry):
 def cmd_export(args):
     # Never write from a warm map or an in-memory anatomy.
     study = Study(args.subject, args.root, getattr(args, "anat_session", None))
-    req = _json_arg(args.request)
-    require(isinstance(req, dict), "Expected an export request object")
-    if "t1_sha256" in req:
-        require(req["t1_sha256"] == study.refhash, "Source T1 changed. Reload.")
-    require(req.get("subject", study.subject) == study.subject, "Export subject mismatch")
-    require(req.get("anat_session", study.anat_session) == study.anat_session, "Export session mismatch")
-    targets = req.get("targets")
-    require(isinstance(targets, list) and targets, "Export request contains no targets")
-    marks = req.get("landmarks", [])
-    require(isinstance(marks, (dict, list)), "Invalid landmarks object")
-    if marks:
-        report = validate_landmarks(study, marks)
-        require(report["can_export"], " ".join(report["errors"] + report["warnings"]))
-    items = []
-    for n, entry in enumerate(targets, 1):
-        try:
-            items.append(_draft_target(study, entry))
-        except (ValueError, TypeError, OSError, KeyError, IndexError) as exc:
-            name = (entry.get("name") or entry.get("region") or entry.get("key")) if isinstance(entry, dict) else None
-            raise ValueError(f"Target {n} ({name or 'unnamed'}): {exc}") from exc
-    baseline = getattr(args, "_baseline", {})
-    require(all(p.is_file() and bp.sha(p) == digest for p, digest in baseline.items()),
-            "Source files changed. Reload.")
-    out = Path(args.out).expanduser()
-    # The app generates second-resolution names. Explicitly named draft paths are never replaced.
-    if re.fullmatch(r"Brainsight_sub-[A-Za-z0-9]+_\d{8}_\d{6}", out.name):
-        candidate, i = out, 2
-        while candidate.exists() or candidate.with_name(candidate.name + ".zip").exists():
-            candidate = out.with_name(out.name + f"_{i}")
-            i += 1
-        out = candidate
-    folder = bp.export(study, items, marks, out, native=not args.images_only,
-                       extra_overlays=req.get("extra_overlays", []),
-                       include_all_overlays=req.get("include_all_overlays", False))
-    plan = json.loads((folder / "plan.json").read_text())
-    overridden = [t["name"] for t, item in zip(plan["targets"], items) if item.get("allow_below_threshold")]
-    lesion_overridden = [
-        t["name"] for t, item in zip(plan["targets"], plan["selection"])
-        if study.lesion and bp.has_lesion_proximity(item) and item.get("allow_lesion_proximity")
-    ]
-    return {"folder": str(folder), "zip": str(folder.with_name(folder.name + ".zip")),
-            "has_bsproj": (folder / "DRAFT.bsproj").is_file(), "warnings": plan["warnings"],
-            "reconstructions": [r["name"] for r in plan.get("reconstructions", [])],
-            "summary": {"subject": study.subject, "overrides": overridden,
-                        "lesion_overrides": lesion_overridden,
-                        "functional_overlays": sum(o["kind"] in ("z", "r") for o in plan["overlays"]),
-                        **{name: len(plan[name]) for name in ("targets", "grids", "landmarks", "overlays")}}}
+    try:
+        req = _json_arg(args.request)
+        require(isinstance(req, dict), "Expected an export request object")
+        if "t1_sha256" in req:
+            require(req["t1_sha256"] == study.refhash, "Source T1 changed. Reload.")
+        require(req.get("subject", study.subject) == study.subject, "Export subject mismatch")
+        require(req.get("anat_session", study.anat_session) == study.anat_session, "Export session mismatch")
+        targets = req.get("targets")
+        require(isinstance(targets, list) and targets, "Export request contains no targets")
+        marks = req.get("landmarks", [])
+        require(isinstance(marks, (dict, list)), "Invalid landmarks object")
+        if marks:
+            report = validate_landmarks(study, marks)
+            require(report["can_export"], " ".join(report["errors"] + report["warnings"]))
+        items = []
+        for n, entry in enumerate(targets, 1):
+            try:
+                items.append(_draft_target(study, entry))
+            except (ValueError, TypeError, OSError, KeyError, IndexError) as exc:
+                name = (entry.get("name") or entry.get("region") or entry.get("key")) if isinstance(entry, dict) else None
+                raise ValueError(f"Target {n} ({name or 'unnamed'}): {exc}") from exc
+        baseline = getattr(args, "_baseline", {})
+        require(all(p.is_file() and bp.sha(p) == digest for p, digest in baseline.items()),
+                "Source files changed. Reload.")
+        out = Path(args.out).expanduser()
+        # The app generates second-resolution names. Explicitly named draft paths are never replaced.
+        if re.fullmatch(r"Brainsight_sub-[A-Za-z0-9]+_\d{8}_\d{6}", out.name):
+            candidate, i = out, 2
+            while (candidate.is_symlink() or candidate.exists()
+                   or candidate.with_name(candidate.name + ".zip").is_symlink()
+                   or candidate.with_name(candidate.name + ".zip").exists()):
+                candidate = out.with_name(out.name + f"_{i}")
+                i += 1
+            out = candidate
+        folder = bp.export(study, items, marks, out, native=not args.images_only,
+                           extra_overlays=req.get("extra_overlays", []),
+                           include_all_overlays=req.get("include_all_overlays", False))
+        plan = json.loads((folder / "plan.json").read_text())
+        overridden = [t["name"] for t, item in zip(plan["targets"], items) if item.get("allow_below_threshold")]
+        lesion_overridden = [
+            t["name"] for t, item in zip(plan["targets"], plan["selection"])
+            if study.lesion and bp.has_lesion_proximity(item) and item.get("allow_lesion_proximity")
+        ]
+        return {"folder": str(folder), "zip": str(folder.with_name(folder.name + ".zip")),
+                "has_bsproj": (folder / "DRAFT.bsproj").is_file(), "warnings": plan["warnings"],
+                "reconstructions": [r["name"] for r in plan.get("reconstructions", [])],
+                "summary": {"subject": study.subject, "overrides": overridden,
+                            "lesion_overrides": lesion_overridden,
+                            "functional_overlays": sum(o["kind"] in ("z", "r") for o in plan["overlays"]),
+                            **{name: len(plan[name]) for name in ("targets", "grids", "landmarks", "overlays")}}}
+    finally:
+        study._head = None
 
 
 
@@ -965,7 +989,8 @@ class Worker:
             self.stamp.update(self.study._input_stamps)
         a._study = self.study
         result = a.func(a)
-        self.stamp.update(self.study._input_stamps)
+        for path, val in self.study._input_stamps.items():
+            self.stamp.setdefault(path, val)
         if sources.fingerprint(self.stamp) != self.stamp:
             self._release()
             self.changed = True
@@ -979,6 +1004,9 @@ class Worker:
         return result
 
 
+MAX_LINE_BYTES = 4 * 1024 * 1024
+
+
 def _invalid_number(value):
     raise ValueError(f"Invalid JSON number {value}")
 
@@ -986,9 +1014,27 @@ def _invalid_number(value):
 # Read one JSON request per line on stdin and write one JSON reply per line to the protocol stream.
 def serve(stdin, protocol):
     worker = Worker()
-    for line in stdin:
+    raw_stream = getattr(stdin, "buffer", stdin)
+    while True:
+        chunk = raw_stream.readline(MAX_LINE_BYTES + 1)
+        if not chunk:
+            return
+        oversized = False
+        if isinstance(chunk, bytes):
+            if len(chunk) > MAX_LINE_BYTES:
+                oversized = True
+                while chunk and not chunk.endswith(b"\n"):
+                    chunk = raw_stream.readline(MAX_LINE_BYTES)
+        else:
+            if len(chunk.encode("utf-8")) > MAX_LINE_BYTES:
+                oversized = True
+                while chunk and not chunk.endswith("\n"):
+                    chunk = raw_stream.readline(MAX_LINE_BYTES)
         request_id, shutdown = None, False
         try:
+            if oversized:
+                raise ValueError(f"Request exceeds maximum line size ({MAX_LINE_BYTES} bytes)")
+            line = chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
             request = json.loads(line, parse_constant=_invalid_number)
             require(isinstance(request, dict), "Expected a request object")
             require(type(request.get("id")) in (str, int), "Expected a string or integer id")
@@ -998,7 +1044,18 @@ def serve(stdin, protocol):
                 result = worker.run(cmd, request.get("args", {}))
             reply = json.dumps({"id": request_id, "ok": True, "result": result}, allow_nan=False)
             shutdown = cmd == "shutdown"
-        except (Exception, SystemExit) as exc:
+        except SystemExit as exc:
+            code = exc.code
+            if isinstance(code, str) and code:
+                msg = code
+            elif code in (None, 0):
+                msg = "Worker exited unexpectedly"
+            else:
+                msg = f"Exited with status {code}"
+            reply = json.dumps({"id": request_id, "ok": False, "error": msg}, allow_nan=False)
+        except Exception as exc:
+            if not isinstance(exc, ValueError):
+                traceback.print_exc(file=sys.stderr)
             reply = json.dumps({"id": request_id, "ok": False, "error": str(exc) or type(exc).__name__},
                                allow_nan=False)
         print(reply, file=protocol, flush=True)

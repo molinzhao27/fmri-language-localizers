@@ -36,7 +36,10 @@ EOF
     pip install --no-cache-dir -c /tmp/constraints.txt \
         numpy scipy imagecodecs nibabel SimpleITK matplotlib Pillow antspyx nipreps-synthstrip
     pip install --no-cache-dir -c /tmp/constraints.txt "git+https://github.com/MIC-DKFZ/nnUNet.git@v2.3.1"
-    pip install --no-cache-dir -c /tmp/constraints.txt --upgrade "git+https://github.com/FabianIsensee/hiddenlayer.git"
+    # Pin FabianIsensee/hiddenlayer (upstream nnU-Net fork for optional network-graph export)
+    # to its immutable master commit instead of floating HEAD for reproducible builds.
+    pip install --no-cache-dir -c /tmp/constraints.txt --upgrade \
+        "git+https://github.com/FabianIsensee/hiddenlayer.git@b7263b6dc4569da1b6dea5964e1eac78fa32fa77"
     rm -f /tmp/constraints.txt
     pip check
     pip freeze > /opt/lesion_env_freeze.txt
@@ -52,6 +55,7 @@ EOF
 %labels
     Description nnU-Net v2.3.1 stroke lesion segmentation (Truzman et al. 2026 replica)
     nnUNet v2.3.1
+    hiddenlayer b7263b6dc4569da1b6dea5964e1eac78fa32fa77
     torch 2.0.0+cu118
 
 %help

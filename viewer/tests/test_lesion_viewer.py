@@ -13,9 +13,14 @@ import numpy as np
 from PIL import Image
 
 import brainsight_audit as audit
+import brainsight_cortex as cortex
+import brainsight_lesion as lesion_mod
 import brainsight_plan as bp
 import brainsight_surface as bridge
-from test_curved_trajectory import sphere
+if __package__:
+    from .test_curved_trajectory import sphere
+else:
+    from test_curved_trajectory import sphere
 
 
 class LesionTests(unittest.TestCase):
@@ -471,6 +476,82 @@ class LesionTests(unittest.TestCase):
         self.assertEqual(plan["summary"]["lesion_overrides"], ["DRAFT_01_R-precentral"])
         self.assertTrue(any("review_file" in m for m in plan["maps"]))
         self.assertTrue(audit.check_transfer(folder)["images_only"])
+
+    def test_ray_through_lesion_warning_and_clearance_message(self):
+        # Superficial lesion cavity directly along the trajectory shaft [0,0,36] -> [0,0,50],
+        # while the target itself at [0,0,36] stays >5 mm clear (edge at z=42, distance=6 mm).
+        x, y, z = np.ogrid[-58:59, -58:59, -58:59]
+        shaft_lesion = (x*x + y*y + (z - 44)**2 <= 4).astype(np.uint8)
+        self.save(shaft_lesion)
+        study = bp.Study("X", self.root)
+        # Tightened voxel-surface clearance warning mentions up to ~0.9 mm (1 mm voxel corner).
+        self.assertTrue(any("up to ~0.9 mm (1 mm voxel corner)" in w for w in study.lesion.warnings),
+                        study.lesion.warnings)
+        self.assertEqual(study.lesion.ray_distance([0., 0., 36.], [0., 0., 50.]), 0.0)
+        pick = self.run_engine("pick", map=bp.DEFAULT_MAP, ras=self.center, size=1, trajectory=True)
+        self.assertFalse(pick["in_lesion"])
+        self.assertGreater(pick["distance_to_lesion_mm"], 5.0)
+        self.assertEqual(pick["ray_distance_to_lesion_mm"], 0.0)
+        self.assertTrue(any("trajectory ray intersects lesion cavity" in w for w in pick["warnings"]),
+                        pick["warnings"])
+        # Direct proximity_warnings call with lesion= also detects ray intersection without precomputed key.
+        direct = lesion_mod.proximity_warnings(
+            {"ras": self.center, "scalp_ras": [0., 0., 50.], "in_lesion": False, "distance_to_lesion_mm": 6.0},
+            [], lesion=study.lesion,
+        )
+        self.assertTrue(any("trajectory ray intersects lesion cavity" in w for w in direct), direct)
+
+        # Grazing lesion 1.0 mm from the trajectory shaft (center at x=3, radius 2 -> edge at x=1).
+        grazing = ((x - 3)**2 + y*y + (z - 44)**2 <= 4).astype(np.uint8)
+        self.save(grazing, "reviewed")
+        study2 = bp.Study("X", self.root)
+        self.assertAlmostEqual(study2.lesion.ray_distance([0., 0., 36.], [0., 0., 50.]), 1.0, places=5)
+        pick2 = self.run_engine("pick", map=bp.DEFAULT_MAP, ras=self.center, size=1, trajectory=True)
+        self.assertFalse(pick2["in_lesion"])
+        self.assertGreater(pick2["distance_to_lesion_mm"], 5.0)
+        self.assertTrue(any("trajectory ray passes within 2 mm of lesion" in w for w in pick2["warnings"]),
+                        pick2["warnings"])
+
+        # Distant lesion (center at x=10, radius 2 -> 8 mm from shaft) emits no ray warning.
+        far = ((x - 10)**2 + y*y + (z - 44)**2 <= 4).astype(np.uint8)
+        self.save(far, "reviewed")
+        pick3 = self.run_engine("pick", map=bp.DEFAULT_MAP, ras=self.center, size=1, trajectory=True)
+        self.assertFalse(any("trajectory ray" in w for w in pick3["warnings"]), pick3["warnings"])
+
+    def test_disagreeing_lesion_gifti_emits_warning_and_no_white_inner_projection(self):
+        anat = self.root / "fmriprep/sub-X/anat"
+        faces = [[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]]
+        # Place lesion voxel at x=34 (1 mm inward from mid at x=35, pial at x=36, no white surface).
+        # Use a pyramid whose apex at vertex 0 has outward normal along +x (R) / -x (L).
+        mask = np.zeros_like(self.mask)
+        mask[58 + 34, 58, 58] = 1
+        saved = self.save(mask)
+        digest = bp.sha(saved)
+        for h, side in (("L", -1), ("R", 1)):
+            for kind, depth in (("midthickness", 35), ("pial", 36)):
+                vertices = np.array([[depth, 0, 0], [depth - 2, 3, 0], [depth - 2, -2, 3], [depth - 2, -2, -3]])
+                vertices[:, 0] *= side
+                bridge._save_gifti_surface(anat / f"sub-X_hemi-{h}_{kind}.surf.gii", vertices, faces)
+        surf = self.folder / "surf"
+        surf.mkdir()
+        path = surf / "sub-X_hemi-R_space-fsnative_desc-lesion_mask.func.gii"
+        disagree = nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(np.array([0, 1, 1, 0], np.float32))])
+        disagree.meta["LesionMaskSHA256"] = digest
+        disagree.meta["LesionSource"] = "nnunet"
+        nib.save(disagree, path)
+
+        study = bp.Study("X", self.root)
+        mesh_r = cortex.hemisphere(study, "R")
+        self.assertIsNone(mesh_r.white)
+        # Without white surface, _project_lesion samples from mid - 1.5*normals to pial and hits vertex 0.
+        projected = cortex._project_lesion(study, mesh_r)
+        self.assertEqual(projected.tolist(), [1, 0, 0, 0])
+        warn_list = []
+        with self.assertWarnsRegex(UserWarning, r"Dice=0\.000 < 0\.50"):
+            verts = cortex.lesion_vertices(study, "R", mesh_r, warnings=warn_list)
+        self.assertEqual(verts.tolist(), [1, 0, 0, 0])
+        self.assertEqual(len(warn_list), 1)
+        self.assertTrue(any("Dice=0.000 < 0.50" in w for w in study.lesion.warnings))
 
 
 if __name__ == "__main__":

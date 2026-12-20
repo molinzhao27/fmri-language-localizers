@@ -7,6 +7,7 @@ import plistlib
 import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -699,6 +700,97 @@ class BrainsightDraft(unittest.TestCase):
         self.assertTrue(np.allclose(kept_v, outer_v))
         self.assertTrue(np.allclose(kept_n, outer_n))
         bs._mesh_buffers(bs.Mesh("Skin", "skin", kept_v, kept_f, kept_n), np.eye(4))
+
+    def test_monotonic_creation_dates_and_stripped_store_uuid(self):
+        self.plan["targets"].append({"name": "DRAFT marker 2", "ras": [16., -2., 18.]})
+        meshes = self.add_meshes()
+        self.write_store(meshes)
+        with closing(bs._open_readonly(self.path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+            iso_dates = [r[0] for r in db.execute("SELECT ZCREATIONDATE FROM ZRECONSTRUCTION ORDER BY Z_PK")]
+            self.assertEqual(len(iso_dates), 3)
+            self.assertTrue(all(a < b for a, b in zip(iso_dates, iso_dates[1:])))
+            target_dates = [r[0] for r in db.execute("SELECT ZCREATIONDATE FROM ZTARGETNODE ORDER BY Z_PK")]
+            self.assertEqual(len(target_dates), 2 + 1 + 9)
+            self.assertTrue(all(a < b for a, b in zip(target_dates, target_dates[1:])))
+            meta_row = db.execute("SELECT Z_UUID, Z_PLIST FROM Z_METADATA").fetchone()
+            plist = plistlib.loads(meta_row["Z_PLIST"])
+            self.assertNotIn("NSStoreUUID", plist)
+
+        # Injecting a mismatched NSStoreUUID is rejected with store UUID mismatch.
+        mismatch = dict(plist, NSStoreUUID="00000000-0000-0000-0000-000000000000")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE Z_METADATA SET Z_PLIST=?", (plistlib.dumps(mismatch, fmt=plistlib.FMT_BINARY),))
+        with self.assertRaisesRegex(ValueError, "store UUID mismatch"):
+            check_fixture(self.path, self.project, self.bookmarks)
+
+        # Even a matching NSStoreUUID is rejected as stale template metadata.
+        matching = dict(plist, NSStoreUUID=meta_row["Z_UUID"])
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE Z_METADATA SET Z_PLIST=?", (plistlib.dumps(matching, fmt=plistlib.FMT_BINARY),))
+        with self.assertRaisesRegex(ValueError, "stale template metadata"):
+            check_fixture(self.path, self.project, self.bookmarks)
+
+    def test_unknown_trajectory_version_rejected(self):
+        ras, axes = np.zeros(3), np.eye(3)
+        base = {"trajectory_method": "scalp_normal", "depth_mm": 5., "scalp_ras": [0., 0., 5.]}
+        for bad in ("skin_ray_v3", "skin_ray_v1", "", 2):
+            with self.subTest(version=bad), self.assertRaisesRegex(ValueError, "Invalid trajectory version"):
+                bs._check_contact({**base, "trajectory_version": bad}, "ray", ras, axes, "trajectory")
+        with self.assertRaisesRegex(ValueError, "Unexpected trajectory on marker"):
+            bs._check_contact({"trajectory_version": "skin_ray_v2"}, "m", ras, axes, "marker")
+
+        # Also rejected end-to-end through _load_plan.
+        target = self.plan["targets"][0]
+        target.update(annotation_type="trajectory", axes=np.eye(3).tolist(), trajectory_method="scalp_normal",
+                      trajectory_version="skin_ray_v99", depth_mm=5.,
+                      scalp_ras=(np.asarray(target["ras"]) + [0., 0., 5.]).tolist())
+        self.write_plan()
+        with self.assertRaisesRegex(ValueError, "Invalid trajectory version"):
+            bs._load_plan(self.folder)
+
+    def test_open_readonly_immutable_fallback_and_wal_guard(self):
+        ro_dir = self.folder / "ro_sqlite"
+        ro_dir.mkdir()
+        self.addCleanup(lambda: ro_dir.chmod(0o700) if ro_dir.exists() else None)
+        db_path = ro_dir / "store.sqlite"
+        with closing(sqlite3.connect(db_path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE t(x INTEGER)")
+            db.execute("INSERT INTO t VALUES (42)")
+            db.commit()
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.assertFalse(db_path.with_name(db_path.name + "-wal").exists())
+        ro_dir.chmod(0o500)
+        with closing(bs._open_readonly(db_path)) as db:
+            self.assertEqual(db.execute("SELECT x FROM t").fetchone()[0], 42)
+        # If a -wal sidecar exists and ?mode=ro fails, never fall back to immutable=1.
+        ro_dir.chmod(0o700)
+        db_path.with_name(db_path.name + "-wal").write_bytes(b"pending wal")
+        ro_dir.chmod(0o500)
+        with self.assertRaises(sqlite3.OperationalError):
+            bs._open_readonly(db_path)
+
+    def test_rejects_scaled_nifti_and_bookmarks_stderr_in_error(self):
+        path = self.folder / "stats.nii"
+        raw = bytearray(path.read_bytes())
+        # NIfTI-1 scl_slope / scl_inter sit at offsets 112 and 116.
+        struct.pack_into("<ff", raw, 112, 2.0, 0.0)
+        path.write_bytes(raw)
+        self.plan["images"]["stats.nii"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.write_plan()
+        with self.assertRaisesRegex(ValueError, "Expected unscaled NIfTI intensities"):
+            bs._load_plan(self.folder)
+
+        long_err = "Foundation error: " + ("x" * 400)
+        exc = subprocess.CalledProcessError(1, ["swift"], stderr=long_err)
+        with patch.object(sys, "platform", "darwin"), patch.object(subprocess, "run", side_effect=exc):
+            with self.assertRaises(RuntimeError) as ctx:
+                bs._bookmarks([path])
+        msg = str(ctx.exception)
+        self.assertIn("Foundation error:", msg)
+        self.assertTrue(msg.endswith("..."))
+        self.assertLess(len(msg), 420)
 
 
 class LocalSkinTests(unittest.TestCase):

@@ -71,7 +71,7 @@ Notes:
   "series_number": 3,
   "series_description": "3D SAG T1 MPR",
   "protocol_name": "3D SAG T1 MPR",
-  "acquisition_time": "14:29:37.327500",
+  "acquisition_time": "14:29:7.327500",
   "acquisition_date": "2026-12-15",
   "modality": "T1w",
   "task": "",
@@ -85,8 +85,11 @@ Notes:
   "image_type": ["ORIGINAL", "PRIMARY", "M", "NORM", "DIS2D"],
   "matched_events_tsv": "",
   "matched_events_json": "",
-  "match_confidence": "exact",
+  "match_confidence": "none",
   "clock_residual_s": null,
+  "clock_residual_signed_s": null,
+  "apply_onset_correction": false,
+  "behavior_run": null,
   "fmap_pairing": "none",
   "bids_relpath": "anat/sub-P001_ses-01_T1w.nii.gz",
   "warnings": [],
@@ -96,9 +99,19 @@ Notes:
 Allowed `modality` values:
 - `"T1w"`, `"T2w"`, `"fmap_task"`, `"fmap_hcp"`, `"bold_task"`, `"bold_rest"`, `"ignore"`
 Allowed `fmap_pairing` values:
-- `"pepolar"` (valid reversed-PE pair linked), `"syn_fallback"` (no valid pair, fMRIPrep uses SyN), `"none"` (not a BOLD series)
+- `"pepolar"` (reversed-PE pair linked), `"syn_fallback"` (no valid pair, fMRIPrep uses SyN), `"none"` (not a BOLD series)
 Allowed `match_confidence` values:
-- `"exact"`, `"clock"`, `"order"`, `"manual"`, `"none"`, `"unmatched"`
+- `"exact"` / `"clock"`: the log's trigger time is within 3 s / 30 s of the scan start, by a clock offset that at least two runs agree on (three if it exceeds 10 min)
+- `"ambiguous"`: another offset fits about as well with other partners, or a single run is the only evidence. Needs confirmation.
+- `"order"`: a time is missing on one side, so runs of one task family were paired by trigger or session-log order. Needs confirmation.
+- `"manual"` (chosen by the user), `"unmatched"` (task BOLD without events), `"none"` (not a task BOLD)
+
+Other fields:
+- `acquisition_time` is as dcm2niix writes it: hours, minutes and seconds are not zero-padded.
+- `clock_residual_signed_s` (float or null): trigger minus scan start after the session's clock offset; negative when the task started before the scan. `clock_residual_s` is its absolute value.
+- `apply_onset_correction` (bool, set by the UI): staging adds `clock_residual_signed_s` to the onsets and records it in `events.json` as `AlignmentCorrection_s`, with a note. `shift_events.py` leaves that field alone.
+- `behavior_run` (int or null): run number in the assigned log. Inspection stages a scan under this number, since `motor_events.py` looks up button presses by run number.
+- Fieldmaps: a valid `IntendedFor`/`B0Field*` link in a source dataset is kept. Otherwise a BOLD gets the reversed pair of its class (task or HCP rest) that is nearest in time and has its matrix, voxel size and readout time. BOLDs with different pairs run as separate preprocessing passes.
 
 ### `BehaviorRun` (inside `IngestPlan`)
 ```json
@@ -131,6 +144,7 @@ Allowed `match_confidence` values:
   "acq_date": "2026-12-19",
   "response_hand": "n/a",
   "notes": "",
+  "allow_no_t1w": false,
   "lesion_mask_path": "",
   "dicom_inputs": ["/path/to/dicoms"],
   "behavior_input": "/path/to/behavior",
@@ -146,11 +160,36 @@ Allowed `match_confidence` values:
     "hcp_pair_dirs": [],
     "messages": []
   },
+  "behavior_subject_id": "P001",
+  "behavior_session_id": "01",
+  "behavior_date": "2026-12-19",
+  "scan_date": "2026-12-19",
+  "input_identity": {"patients": 1, "studies": 1, "scan_dates": ["2026-12-19"]},
+  "issues": [
+    {
+      "id": "clock-residual:s-009:3f1c0a92be47",
+      "severity": "error",
+      "message": "Series 14 (ep2d_bold_task_EVLAB, 15:29:12): the task was triggered 9.5 s before the scan started, ...",
+      "series_id": "s-009",
+      "overridable": true,
+      "confirmed": false
+    }
+  ],
+  "confirmed_issue_ids": [],
+  "_ingest_warnings": [],
   "warnings": [],
-  "errors": [],
-  "can_stage": true
+  "errors": ["Series 14 (ep2d_bold_task_EVLAB, 15:29:12): the task was triggered 9.5 s before the scan started, ..."],
+  "can_stage": false
 }
 ```
+- `issues` is the full list of problems; `series_id` is `""` for the plan as a whole. `errors` holds the messages of unconfirmed error issues, `warnings` those of warning issues, and `can_stage` is true when `errors` is empty.
+- To accept an overridable error, the UI adds its `id` to `confirmed_issue_ids` and calls `revalidate_plan`. An id contains a hash of the facts it concerns, so a confirmation lapses when they change. Confirmed issues are listed again in the staging preflight warnings.
+- Not overridable: several patients in one input, one events file on two scans, no usable events, missing events, invalid IDs, missing scans, duplicate output paths.
+- Overridable: an `order` or `ambiguous` match; a residual over 3 s without `apply_onset_correction`; behavior subject, session or date that disagrees with the plan or scan; several scan dates; events of another task than the scan's; events that outlast the scan by more than one block (20 s); behavior run different from the staged run.
+- `behavior_*` and `scan_date` are `""` when unknown, and comma-separated if the logs disagree. `input_identity` has counts and dates only (0 = the input does not say). Names and IDs from the scans are never stored, logged or shown.
+- `session_id` left blank on inspection comes from the matched logs. If nothing names a session, it becomes `01` with a warning. A pre-BIDS folder with several sessions is refused until one is chosen.
+- `_ingest_warnings` (optional) holds the messages from inspection. Pass it back unchanged, or `revalidate_plan` drops them.
+- `work_dir` holds the converted images, never the unzipped DICOMs. It is deleted by the next inspection after the plan was staged, or after a day.
 
 ### `StagedBundle` (returned by `stage_bids`)
 ```json

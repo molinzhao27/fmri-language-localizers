@@ -4,6 +4,8 @@ import contextlib
 import io
 import json
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -233,6 +235,27 @@ class RunCoverage(unittest.TestCase):
         self.assertNotIn("Runs left out", old)
         new = self.page(f"{self.head}\tused\texclusion_reason\n{self.ran.format('production', '01')}\tyes\t\n")
         self.assertNotIn("Runs left out", new)
+
+
+@unittest.skipUnless(shutil.which("node"), "needs Node")
+class ViewerLifecycle(unittest.TestCase):
+    def test_viewer_survives_the_back_forward_cache(self):
+        hemis = {h: tiny_hemi(x) for h, x in (("L", -10.0), ("R", 10.0))}
+        for d in hemis.values():
+            d["weak"] = d["rest_weak"] = None
+        zero = {h: np.zeros(4) for h in "LR"}
+        never = {h: np.zeros(4, bool) for h in "LR"}
+        tasks = [("production", "t", [("a", "A"), ("b", "B")], ("a", "b"), [("a", "b", "a_gt_b", {"surface": None})])]
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp) / "viewer.html"
+            report.viewer("X", hemis, tasks, {("production", "a_gt_b", "surface"): zero},
+                          {("production", "a_gt_b", "surface"): never}, page, rest=[("s", "Seed", zero, never)])
+            run = subprocess.run([shutil.which("node"), Path(__file__).with_name("viewer_dom.js"), page],
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), {
+            "ready": True, "first": True, "afterCancelledLeave": True, "releasedInCache": False,
+            "repaintedOnReturn": True, "turnsAfterReturn": True, "releasedWhenLeft": True, "turnsWhenLeft": False})
 
 
 class SerialPool:

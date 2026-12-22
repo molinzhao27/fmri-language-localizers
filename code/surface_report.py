@@ -1497,8 +1497,10 @@ function start(buffer) {
       try { renderer.forceContextLoss(); } catch (_) {}
     }
   }
-  window.addEventListener("pagehide", cleanup);
-  window.addEventListener("beforeunload", cleanup);
+  // Release the graphics memory only when the page is really gone. A page kept in the back/forward cache
+  // (persisted) is shown again as it was, and a navigation announced by beforeunload can be cancelled.
+  window.addEventListener("pagehide", e => { if (!e.persisted) cleanup(); });
+  window.addEventListener("pageshow", e => { if (e.persisted) resize(); });
 
   // The all-participants page (derivatives/reports/viewer.html) shows this page in a frame. When
   // the participant is switched it asks the page on screen for its settings and hands them to the

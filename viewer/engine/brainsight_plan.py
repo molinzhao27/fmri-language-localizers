@@ -354,6 +354,19 @@ def plan_geometry(study, ras, size, spacing, coil_angle=0., curved=False, trajec
                 else:
                     node.update(study.lesion.sample(node["ras"], voxel))
     pose["warnings"] = geometry_warnings(pose, site=site)
+    if size > 1 and not pose["trajectory"] and study.head.envelope.full:
+        # Trajectory nodes report this themselves. Nodes outside the T1 are named and rejected separately.
+        air = []
+        for i, j, point in grid_points(dict(pose, ras=ras, size=size, spacing=spacing)):
+            try:
+                inside = study.head.envelope.mask[study.voxel(point)]
+            except ValueError:
+                continue
+            if not inside:
+                air.append(f"({i}, {j})")
+        if air:
+            pose["warnings"].append(f"Grid node{'s' * (len(air) > 1)} {', '.join(air)} outside the head. "
+                                    "Reduce grid size or spacing.")
     return pose
 
 

@@ -193,6 +193,22 @@ class CurvedTrajectories(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot reach the cortical envelope"):
             bridge._draft_target(self.study, dict(self.target, spacing=30.))
 
+    def test_flat_marker_nodes_outside_the_head_are_named(self):
+        # Rows 40 mm from the centre leave the 50 mm scalp but stay inside the T1.
+        flat = dict(self.args, size=5, spacing=20., curved=False, trajectory=False)
+        pick = self.worker.run("pick", flat)
+        inside = {(p["i"], p["j"]): np.linalg.norm(p["ras"]) < 50. for p in pick["grid_points"]}
+        self.assertTrue(pick["grid_in_volume"])
+        self.assertGreater(sum(inside.values()), 0)
+        warning, = [w for w in pick["warnings"] if "outside the head" in w]
+        for node, ok in inside.items():
+            self.assertEqual(str(node) in warning, not ok, node)
+        draft = bridge._draft_target(self.study, dict(self.target, size=5, spacing=20., curved=False, trajectory=False))
+        self.assertIn(warning, draft["warnings"])
+        for spacing in (6., 10.):
+            near = self.worker.run("pick", dict(flat, spacing=spacing))
+            self.assertNotIn("outside the head", " ".join(near["warnings"]))
+
     def test_brain_only_and_clipped_fallback(self):
         for clipped in (False, True):
             s = copy(self.study)

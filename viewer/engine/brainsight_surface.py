@@ -188,7 +188,11 @@ def _read_skin(path, sha_path):
 # Reuse the cached skin binary on disk if its inputs and checksum match.
 def _skin_info(study, cache):
     head = study.head
-    tag = _digest([DETECTOR_VERSION, study.head_inputs_hash, study.ref.affine.tolist()])
+    inputs = [DETECTOR_VERSION, study.head_inputs_hash, study.ref.affine.tolist()]
+    if study.lesion:
+        # The symmetry frame that guides the nasal surface excludes the lesion.
+        inputs.append(hashlib.sha256(study.lesion.mask).hexdigest())
+    tag = _digest(inputs)
     path = cache / f"head_{tag[:24]}" / "skin.bin"
     sha_path = path.with_suffix(".sha256")
     if getattr(head, "descriptor", {}).get("path") == str(path) and path.is_file():

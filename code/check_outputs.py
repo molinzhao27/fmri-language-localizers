@@ -1,8 +1,14 @@
-"""Fail closed on missing runs, inconsistent models, stale maps and broken report links."""
+"""Fail closed on missing runs, inconsistent models, stale maps and broken report links.
+
+Exit codes of `verify`: 0 = fine, 3 = complete and consistent but a scientific control failed (someone has to
+look at the results), anything else = the outputs themselves can't be trusted.
+"""
 
 import argparse
 import csv
+import hashlib
 import json
+import os
 import re
 from pathlib import Path
 import sys
@@ -15,6 +21,7 @@ import numpy as np
 import pandas as pd
 import firstlevel as fl
 import lesion_seg
+import motor_events
 import preprocess as prep
 import resting_state as rs
 import surface_glm as sg
@@ -25,6 +32,15 @@ from package_reports import links
 from shift_events import n_volumes
 
 D = prep.DERIV
+CODE = Path(os.path.abspath(__file__)).parent  # the code that runs, which need not be $PROJECT/code
+
+
+class ControlFailures(ValueError):
+    """Scientific controls that failed. The outputs are what the code should have made."""
+
+    def __init__(self, path, failed):
+        super().__init__(f"Validation failures in {path}: " + "; ".join(failed))
+        self.failed = failed
 
 
 def require(p):
@@ -33,10 +49,30 @@ def require(p):
     return p
 
 
+def read_table(path, columns=(), **kwargs):
+    """A TSV that may have no rows: pandas can't read back the blank line that it writes for an empty table."""
+    try:
+        return pd.read_csv(require(path), sep="\t", **kwargs)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame(columns=columns)
+
+
+def participant_row(sub):
+    """Hash of the participant's own row in participants.tsv, a file that changes with every new participant."""
+    path = prep.RAW / "participants.tsv"
+    if not path.is_file():
+        return None
+    table = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+    rows = [{k.strip(): v.strip() for k, v in row.items() if v.strip() not in ("", "n/a")}
+            for row in table[table.participant_id.str.strip() == f"sub-{sub}"].to_dict("records")]
+    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+
+
 def behavior(sub):
     """Report logged responses separately from scoring and the physical nuisance events."""
     rows = []
     for task, spec in fl.TASKS.items():
+        left_out = dict(fl.filter_usable_runs(sub, task)[1])
         for bold in fl.runs_for(sub, task):
             trials = fl.events_for(bold)
             run = bold.name.split("_space-")[0]
@@ -52,7 +88,7 @@ def behavior(sub):
             for condition, labels in groups.items():
                 t = trials[trials.trial_type.isin(labels)]
                 n = len(t)
-                hit = pd.to_numeric(t.response.astype(str).str.rstrip("!"), errors="coerce") == 1
+                hit = motor_events.responded(t.response)
                 accuracy = (
                     pd.to_numeric(t.correct, errors="coerce") if "correct" in t else pd.Series(dtype=float)
                 )
@@ -65,6 +101,8 @@ def behavior(sub):
                         notes.append("late probe key retained for motor timing")
                 if not len(events):
                     notes.append("no usable key times")
+                if bold in left_out:
+                    notes.append(f"run not in the maps ({'; '.join(left_out[bold])})")
                 rows.append(
                     dict(
                         run=run,
@@ -98,6 +136,7 @@ def processing_version(path):
 # Check raw/preprocessed consistency and write per-run preprocessing summary and provenance hashes.
 def record(sub, fast):
     recipe = prep.plan(sub)
+    made = prep.check_manifest(sub, recipe, fast)
     prep.verify(sub, recipe, fast)
     rows = []
     for batch in recipe["passes"]:
@@ -153,16 +192,17 @@ def record(sub, fast):
         numpy=np.__version__,
         pandas=pd.__version__,
         scipy=scipy.__version__,
+        preprocessing_record={k: made[k] for k in ("status", "date", "fast", "fmriprep", "unproven", "accepted_problems")
+                              if k in made},
         preprocessing_versions={
             g: processing_version(D / g / "dataset_description.json")
             for g in ("fmriprep", "fmriprep_hcprest")
             if (D / g).is_dir()
         },
     )
-    files = list((prep.ROOT / "code").glob("*.py")) + list((prep.ROOT / "code").glob("*.sh"))
-    files += list((prep.RAW / f"sub-{sub}").glob("**/*_events.*"))
+    code = [p for x in ("*.py", "*.sh") for p in sorted(CODE.glob(x)) if not p.name.startswith(".")]
+    files = list((prep.RAW / f"sub-{sub}").glob("**/*_events.*"))
     files += list((prep.RAW / f"sub-{sub}").glob("*_sessions.tsv"))
-    files += list(prep.RAW.glob("participants.tsv"))
     files += list((prep.RAW / f"sub-{sub}").glob("**/anat/*.nii.gz"))
     files += list((prep.RAW / f"sub-{sub}").glob("**/fmap/*.nii.gz"))
     files += list((prep.RAW / f"sub-{sub}").glob("**/*_bold.json"))
@@ -174,7 +214,9 @@ def record(sub, fast):
         nilearn=nilearn.__version__,
         nibabel=nib.__version__,
         python=sys.version,
-        hashes={
+        code_dir=str(CODE),
+        participant_row_sha256=participant_row(sub),
+        hashes={f"code/{p.name}": prep.digest(p) for p in code} | {
             str(p.relative_to(prep.ROOT)): prep.digest(p) for p in sorted(files) if not p.name.startswith(".")
         },
     )
@@ -239,7 +281,7 @@ def check_validation_table(path, allow_known_fail=False):
                     continue
                 failed.append(f"{row.get('check', '?')}: {res} ({row.get('detail', '')})")
         if failed:
-            raise ValueError(f"Validation failures in {path}: " + "; ".join(failed))
+            raise ControlFailures(path, failed)
 
 
 def check_preprocessing_table(path, sub, recipe=None):
@@ -285,6 +327,90 @@ def check_preprocessing_table(path, sub, recipe=None):
             if conf is not None and conf.is_file():
                 if not conf_sha or prep.digest(conf) != conf_sha:
                     raise ValueError(f"Confounds SHA-256 mismatch for {run}: {conf}")
+
+
+def check_runs(sub, rawtasks):
+    """Usable runs per task. Every raw task run must be listed as used, or as left out for a stated reason."""
+    path = D / "firstlevel" / f"sub-{sub}" / f"sub-{sub}_run_qc.tsv"
+    table = read_table(path, dtype=str, keep_default_na=False)
+    for column in ("run", "used", "exclusion_reason"):
+        if column not in table:
+            raise ValueError(f"Invalid {path}: no '{column}' column")
+    if sorted(table.run) != sorted(b.name.split("_bold.")[0] for b in rawtasks):
+        raise ValueError(f"{path} does not list every task run exactly once")
+    left_out = table[table.used == "no"]
+    if not table.used.isin(["yes", "no"]).all() or ((table.used == "no") != (table.exclusion_reason.str.strip() != "")).any():
+        raise ValueError(f"Runs without a valid use or exclusion reason in {path}")
+    usable = {task: fl.usable_runs(sub, task) for task in sorted({prep.entity(b, "task") for b in rawtasks})}
+    expected = {b.name.split("_space-")[0] for bolds in usable.values() for b in bolds}
+    if set(table.run[table.used == "yes"]) != expected:
+        raise ValueError(f"The runs used for the maps are not the usable ones: {set(table.run[table.used == 'yes']) ^ expected}")
+    for row in left_out.itertuples():
+        print(f"NOTE: {row.run} is not in the maps: {row.exclusion_reason}")
+    for task, bolds in usable.items():
+        if not bolds:
+            print(f"NOTE: {task} has no usable run, so it has no maps")
+    return {task: bolds for task, bolds in usable.items() if bolds}
+
+
+def estimated_seeds(sub):
+    """Resting-state seeds that have maps. Too little intact cortex leaves a seed without any (see `status`)."""
+    summary = pd.read_csv(require(rs.OUT / f"sub-{sub}" / f"sub-{sub}_rest_summary.tsv"), sep="\t")
+    return list(summary.seed[summary.status == "ok"])
+
+
+def check_rest(sub, raw, rendered):
+    """Resting-state tables, seed masks and maps. `rendered`: whether surface_report.py made panels and a viewer."""
+    prefix = f"sub-{sub}"
+    rest = rs.OUT / prefix
+    runs = pd.read_csv(require(rest / f"{prefix}_rest_runs.tsv"), sep="\t")
+    if set(runs.run) != {b.name.split("_bold.")[0] for b in raw}:
+        raise ValueError("Resting runs incomplete")
+    if "status" in runs:
+        if not runs.status.isin(["used", "skipped"]).all() or not (runs.status == "used").any():
+            raise ValueError("Invalid resting run status or no usable runs")
+        runs = runs[runs.status == "used"]
+    keys = {seed[0] for seed in rs.seeds_for(sub)}
+    pairs = {(run, key) for run in runs.run for key in keys}
+    for suffix in ("gsr_sensitivity", "seed_coverage"):
+        data = pd.read_csv(require(rest / f"{prefix}_{suffix}.tsv"), sep="\t")
+        if len(data) != len(pairs) or set(zip(data.run, data.seed)) != pairs:
+            raise ValueError(f"Missing or duplicate seed/run in {suffix}")
+    summary = pd.read_csv(require(rest / f"{prefix}_rest_summary.tsv"), sep="\t")
+    if len(summary) != len(keys) or set(summary.seed) != keys:
+        raise ValueError("Resting summary seed inventory mismatch")
+    with np.load(require(rest / f"{prefix}_seed_masks.npz")) as masks:
+        if set(masks.files) != keys | {"area_L", "area_R"}:
+            raise ValueError("Seed mask inventory mismatch")
+        for row in data.itertuples():
+            mask = masks[row.seed]
+            if (mask.dtype != bool or mask.shape != masks[f"area_{row.hemi}"].shape
+                    or mask.sum() != row.vertices or not 0 <= row.valid <= row.vertices
+                    or not 0 <= row.weak <= row.vertices):
+                raise ValueError(f"Invalid seed coverage for {row.seed} in {row.run}")
+    for h in "LR":
+        require(rest / f"{prefix}_hemi-{h}_desc-restSignal.shape.gii")
+    # A seed is estimated in every run with at least 5 usable vertices, and has maps if there is such a run.
+    enough = data[data.valid >= 5].seed.value_counts()
+    estimated = estimated_seeds(sub)
+    for row in summary.itertuples():
+        n = int(enough.get(row.seed, 0))
+        if (row.seed in estimated) != (n > 0) or row.runs != n:
+            raise ValueError(f"Seed {row.seed} is '{row.status}' from {row.runs} runs, but {n} have enough usable vertices")
+        panel = D / "surface" / prefix / f"{prefix}_seed-{row.seed}_surface.png"
+        if row.seed in estimated:
+            for h in "LR":
+                require(rest / f"{prefix}_seed-{row.seed}_hemi-{h}_{rs.SUFFIX}")
+            if rendered:
+                require(panel)
+            if n < len(runs):
+                print(f"NOTE: resting-state seed {row.seed} comes from {n} of {len(runs)} runs")
+        else:
+            left = [*rest.glob(f"{prefix}_seed-{row.seed}_*"), *([panel] if panel.exists() else [])]
+            if left:
+                raise ValueError(f"Seed {row.seed} is '{row.status}' but has {left[0]}")
+            print(f"NOTE: resting-state seed {row.seed} has no maps: {row.status}")
+    check_rest_lesion(sub, rest, keys, summary)
 
 
 def check_rest_lesion(sub, rest_dir, seed_keys, summary_df=None):
@@ -404,14 +530,16 @@ def verify_viewer(sub, tasks):
             pairs = fl.pairs(spec)
             if len(item["pairs"]) != len(pairs):
                 raise ValueError("Viewer missing pair")
-            versions = {"smoothed", "unsmoothed", "surface", "block", "blockVolume"}
-            if item["runs"] > 1:
-                versions.add("runT")
+            versions = {"smoothed", "unsmoothed", "surface"}
             vol_folder = first / "temporal" / "volume" / task
-            with np.load(vol_folder / "runs.npz") as archive:
-                aff = archive["affine"] if "affine" in archive else nib.load(vol_folder / f"{pairs[0][2]}_stat-z.nii.gz").affine
-                img = nib.Nifti1Image(archive["mask"].astype("f4"), aff)
-                fraction = np.asarray(sf.sample(sub, img, h), float)
+            if (vol_folder / "runs.npz").is_file():  # the block GLS needs more of a run than the other maps
+                with np.load(vol_folder / "runs.npz") as archive:
+                    aff = archive["affine"] if "affine" in archive else nib.load(vol_folder / f"{pairs[0][2]}_stat-z.nii.gz").affine
+                    img = nib.Nifti1Image(archive["mask"].astype("f4"), aff)
+                    fraction = np.asarray(sf.sample(sub, img, h), float)
+                    versions |= {"block", "blockVolume"}
+                    if (len(archive["runs"]) if "runs" in archive else item["runs"]) > 1:
+                        versions.add("runT")
             cov_path = surf_dir / f"{stem}_desc-coverage.npz"
             vol_cov = {}
             for v, suffix in (("smoothed", ""), ("unsmoothed", "_desc-unsmoothed")):
@@ -438,9 +566,10 @@ def verify_viewer(sub, tasks):
                     zz = np.asarray(sf.sample(sub, vol_path, h), dtype=np.float64)
                     projected = np.where(vol_cov[v] >= 0.5, zz / np.maximum(vol_cov[v], 0.5), np.nan)
                     compare(projected, data(pair["versions"][v][h]), cortex, 100)
-                zz = np.asarray(sf.sample(sub, vol_folder / f"{name}_stat-z.nii.gz", h), dtype=np.float64)
-                projected = np.where(fraction >= 0.5, zz / np.maximum(fraction, 0.5), np.nan)
-                compare(projected, data(pair["versions"]["blockVolume"][h]), cortex, 100)
+                if "blockVolume" in versions:
+                    zz = np.asarray(sf.sample(sub, vol_folder / f"{name}_stat-z.nii.gz", h), dtype=np.float64)
+                    projected = np.where(fraction >= 0.5, zz / np.maximum(fraction, 0.5), np.nan)
+                    compare(projected, data(pair["versions"]["blockVolume"][h]), cortex, 100)
 
         myelin_path = surf_dir / f"{prefix}_hemi-{h}_desc-myelin.shape.gii"
         if "myelin" in meta or myelin_path.exists():
@@ -450,16 +579,15 @@ def verify_viewer(sub, tasks):
             compare_myelin(nib.load(myelin_path).darrays[0].data, data(meta["myelin"]["hemis"][h]))
 
         if (rs.OUT / prefix / f"{prefix}_rest_runs.tsv").exists():
-            if "rest" not in meta:
-                raise ValueError("Viewer missing resting-state maps")
+            seeds = meta.get("rest", {}).get("seeds", [])
+            if sorted(seed["key"] for seed in seeds) != sorted(estimated_seeds(sub)):
+                raise ValueError("Viewer seeds are not the estimated resting-state seeds")
             signal = (
                 nib.load(rs.OUT / prefix / f"{prefix}_hemi-{h}_desc-restSignal.shape.gii").darrays[0].data
             )
             if not np.array_equal((flags & 4) > 0, (signal < weak_thr) & cortex):
                 raise ValueError("Rest signal flags differ from resting data")
-            if {seed["key"] for seed in meta["rest"]["seeds"]} != {row[0] for row in rs.seeds_for(sub)}:
-                raise ValueError("Viewer seed list mismatch")
-            for seed in meta["rest"]["seeds"]:
+            for seed in seeds:
                 path = rs.OUT / prefix / f"{prefix}_seed-{seed['key']}_hemi-{h}_{rs.SUFFIX}"
                 compare(nib.load(path).darrays[0].data, data(seed["hemis"][h]), cortex, 1000)
     print(f"Verified offline viewer against {len(tasks)} task families and both hemispheres")
@@ -467,15 +595,17 @@ def verify_viewer(sub, tasks):
 
 # End-to-end integrity check of inputs, maps, summaries, viewer payload, rest outputs, and report links.
 def verify(sub, fast, skip_qc=False, allow_known_fail=False):
+    """Raise on anything missing or inconsistent. Return the scientific controls that failed."""
     prefix = f"sub-{sub}"
     out = D / "firstlevel" / prefix
     checks = val.OUT / prefix
-    surf = D / "surface" / prefix
     est = out / "estimates"
     recipe = prep.plan(sub)
+    prep.check_manifest(sub, recipe, fast)
     prep.verify(sub, recipe, fast)
     raw = [prep.RAW / r for b in recipe["passes"] for r in b["bold"]]
     rawtasks = [b for b in raw if prep.entity(b, "task") != "hcprest"]
+    rawrest = [b for b in raw if b not in rawtasks]
     if not skip_qc:
         for b in raw:
             require(D / "mriqc" / b.relative_to(prep.RAW).with_suffix("").with_suffix(".json"))
@@ -483,19 +613,22 @@ def verify(sub, fast, skip_qc=False, allow_known_fail=False):
     require(checks / f"{prefix}_provenance.json")
     metadata = json.loads((checks / f"{prefix}_provenance.json").read_text())
     for name, sha in metadata["hashes"].items():
-        if prep.digest(require(prep.ROOT / name)) != sha:
+        path = CODE / name.removeprefix("code/") if name.startswith("code/") else prep.ROOT / name
+        if prep.digest(require(path)) != sha:
             raise ValueError(f"Inputs changed since inventory: {name}")
-    summary = pd.read_csv(require(out / f"{prefix}_summary.tsv"), sep="\t")
-    runqc = pd.read_csv(require(out / f"{prefix}_run_qc.tsv"), sep="\t")
-    if set(runqc.run) != {b.name.split("_bold.")[0] for b in rawtasks} or len(runqc) != len(rawtasks):
-        raise ValueError("Not all task runs were analyzed")
-    tasks = {prep.entity(b, "task") for b in rawtasks}
-    if tasks != set(summary.task):
-        raise ValueError("Task inventory mismatch")
+    if metadata.get("participant_row_sha256") != participant_row(sub):
+        raise ValueError(f"Inputs changed since inventory: the row of {prefix} in participants.tsv")
+    tasks, summary = {}, []
+    if rawtasks:
+        tasks = check_runs(sub, rawtasks)
+        summary = read_table(out / f"{prefix}_summary.tsv", columns=["task"])
+        if set(tasks) != set(summary.task):
+            raise ValueError("Task inventory mismatch")
+    if not tasks and (fast or not rawrest):
+        raise ValueError(f"{prefix} has no usable run to analyse")
     expected = set()
-    for task in tasks:
+    for task, bolds in tasks.items():
         spec = fl.TASKS[task]
-        bolds = fl.runs_for(sub, task)
         visits = {val.session_of(b) or "unspecified" for b in bolds}
         if not fast:
             coverage = {}
@@ -544,86 +677,77 @@ def verify(sub, fast, skip_qc=False, allow_known_fail=False):
                         require(
                             est / f"{prefix}_{ses}_task-{task}_contrast-{contrast}_hemi-{h}_stat-z.shape.gii"
                         )
-        domains = [f"{nm}_volume" for nm in val.NULL_NOISE_MODELS] + ([] if fast else ["surface"])
+        # Shuffling blocks takes more of them than a usable run must have (validate.block_runs).
+        shuffled = getattr(val, "block_runs", fl.usable_runs)(sub, task)
+        domains = [f"{nm}_volume" for nm in val.NULL_NOISE_MODELS] + ([] if fast else ["surface"]) if shuffled else []
         for domain in domains:
             tab = pd.read_csv(require(checks / f"{prefix}_task-{task}_{domain}_draws.tsv"), sep="\t")
             if list(tab.draw) != list(range(-1, val.N_PERMUTATIONS)) or not tab.fraction.between(0, 1).all():
                 raise ValueError(f"Missing diagnostic draws for {task} {domain}")
-    temporal_checks.verify(sub,tasks,fast)
+    if tasks:
+        temporal_checks.verify(sub, set(tasks), fast)
     for p in out.glob("*_stat-z.nii.gz"):
         if p.name not in expected and not re.search(r"_run-[^_]+_stat-z", p.name):
             raise ValueError(f"Stale volume {p}")
-    check_validation_table(require(checks / f"{prefix}_validation.tsv"), allow_known_fail=allow_known_fail)
+    controls = []
+    for name, needed in (("validation", rawtasks), ("surface_calibration", tasks and not fast)):
+        path = checks / f"{prefix}_{name}.tsv"
+        if needed or path.is_file():
+            try:
+                check_validation_table(require(path), allow_known_fail=allow_known_fail)
+            except ControlFailures as failures:  # reported below, once the outputs are known to be sound
+                controls += failures.failed
     check_preprocessing_table(require(checks / f"{prefix}_preprocessing.tsv"), sub, recipe=recipe)
-    require(checks / f"{prefix}_provenance.json")
+    viewer = D / "surface" / prefix / f"{prefix}_desc-3d_viewer.html"
+    # surface_report.py draws nothing for a participant without task maps.
+    rendered = not fast and (bool(tasks) or viewer.is_file())
     if not fast:
-        check_validation_table(
-            require(checks / f"{prefix}_surface_calibration.tsv"), allow_known_fail=allow_known_fail
-        )
-        verify_viewer(sub, tasks)
+        if rendered:
+            verify_viewer(sub, tasks)
+        else:
+            print(f"NOTE: {prefix} has no task maps, so there are no surface panels and no 3D viewer")
         if "production" in tasks:
             require(checks / f"{prefix}_block_visits.tsv")
             require(checks / f"{prefix}_spatial.tsv")
             require(checks / f"{prefix}_blocks.tsv")
-        if len(raw) > len(rawtasks):
-            rest = rs.OUT / prefix
-            runs = pd.read_csv(require(rest / f"{prefix}_rest_runs.tsv"), sep="\t")
-            if set(runs.run) != {
-                b.name.split("_bold.")[0] for b in raw if prep.entity(b, "task") == "hcprest"
-            }:
-                raise ValueError("Resting runs incomplete")
-            if "status" in runs:
-                if not runs.status.isin(["used", "skipped"]).all() or not (runs.status == "used").any():
-                    raise ValueError("Invalid resting run status or no usable runs")
-                runs = runs[runs.status == "used"]
-            keys = {seed[0] for seed in rs.seeds_for(sub)}
-            pairs = {(run, key) for run in runs.run for key in keys}
-            for suffix in ("gsr_sensitivity", "seed_coverage"):
-                data = pd.read_csv(require(rest / f"{prefix}_{suffix}.tsv"), sep="\t")
-                if len(data) != len(pairs) or set(zip(data.run, data.seed)) != pairs:
-                    raise ValueError(f"Missing or duplicate seed/run in {suffix}")
-            summary_seeds = pd.read_csv(require(rest / f"{prefix}_rest_summary.tsv"), sep="\t")
-            if len(summary_seeds) != len(keys) or set(summary_seeds.seed) != keys:
-                raise ValueError("Resting summary seed inventory mismatch")
-            with np.load(require(rest / f"{prefix}_seed_masks.npz")) as masks:
-                if set(masks.files) != keys | {"area_L", "area_R"}:
-                    raise ValueError("Seed mask inventory mismatch")
-                for row in data.itertuples():
-                    mask = masks[row.seed]
-                    if (mask.dtype != bool or mask.shape != masks[f"area_{row.hemi}"].shape
-                            or mask.sum() != row.vertices or not 5 <= row.valid <= row.vertices
-                            or not 0 <= row.weak <= row.vertices):
-                        raise ValueError(f"Invalid seed coverage for {row.seed} in {row.run}")
-            for h in "LR":
-                require(rest / f"{prefix}_hemi-{h}_desc-restSignal.shape.gii")
-                for key, *_ in rs.seeds_for(sub):
-                    require(rest / f"{prefix}_seed-{key}_hemi-{h}_{rs.SUFFIX}")
-                    require(surf / f"{prefix}_seed-{key}_surface.png")
-            check_rest_lesion(sub, rest, keys, summary_seeds)
+        if rawrest:
+            check_rest(sub, rawrest, rendered)
     report = require(D / "reports" / f"{prefix}.html")
-    if 'id="temporal"' not in report.read_text():
+    if tasks and 'id="temporal"' not in report.read_text():
         raise ValueError("Missing temporal diagnostic section")
     # Stroke lesion derivatives, only for subjects that have them.
     lesion = lesion_seg.verify_lesion_outputs(D, sub, fast, report)
     for p in links(report):
-        require(p)
+        # The page of all viewers exists once any participant has one.
+        if fast or rendered or p.name != "viewer.html":
+            require(p)
     print(
-        f"Verified {len(rawtasks)} task runs, {len(raw) - len(rawtasks)} rest acquisitions and {len(summary)} summary rows"
-        + (f", {lesion['source']} lesion mask" if lesion else "")
+        f"Verified {sum(map(len, tasks.values()))} of {len(rawtasks)} task runs in the maps, {len(rawrest)} rest "
+        f"acquisitions and {len(summary)} summary rows" + (f", {lesion['source']} lesion mask" if lesion else "")
     )
+    for line in controls:
+        print(f"CONTROL FAILED: {line}")
+    return controls
 
 
-if __name__ == "__main__":
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("action", choices=["record", "behavior", "verify"])
     ap.add_argument("sub")
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--skip-qc", action="store_true")
     ap.add_argument("--allow-known-fail", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.action == "record":
         record(args.sub, args.fast)
     elif args.action == "behavior":
         behavior(args.sub)
     else:
-        verify(args.sub, args.fast, args.skip_qc, allow_known_fail=args.allow_known_fail)
+        failed = verify(args.sub, args.fast, args.skip_qc, allow_known_fail=args.allow_known_fail)
+        if failed:
+            print("The outputs are complete and consistent, but these controls have to be reviewed.")
+            return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

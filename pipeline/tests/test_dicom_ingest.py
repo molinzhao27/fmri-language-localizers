@@ -864,6 +864,8 @@ class MockedDcm2niixAndZipTests(unittest.TestCase):
                 progress_cb=lambda stage, frac, msg: progress_events.append((stage, frac, msg)),
             )
 
+        self.addCleanup(shutil.rmtree, plan["work_dir"])
+
         self.assertEqual(len(captured_cmds), 1)
         cmd = captured_cmds[0]
         self.assertEqual(cmd[:9], ["/mock/bin/dcm2niix", "-z", "y", "-b", "y", "-ba", "y", "-f", "%s_%p_%d"])

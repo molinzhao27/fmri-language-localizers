@@ -358,5 +358,55 @@ class BlockScaleRuns(unittest.TestCase):
         return lambda path: cortex if "cortex" in str(path) else rest if "rest_hemi" in str(path) else real(path)
 
 
+class ProductionBlocks(unittest.TestCase):
+    """block_check.py on runs whose scan ended inside a block."""
+
+    def check(self, *seconds, **weights):
+        s = FakeSubject(self)
+        n = s.surfaces(side=6)
+        for i, length in enumerate(seconds, 1):
+            s.run("production", fake.production_blocks(), ses=f"ses-0{i}", seconds=length, surface=n, weights=weights)
+        rois = ({"motor": np.arange(36) < 18, "frontal": np.arange(36) >= 18}, np.ones(36))
+        with s.project(), captured() as text, patch.object(block_check, "regions", return_value=rois):
+            block_check.check("S1")
+        read = lambda name: pd.read_csv(s.checks / f"sub-S1_{name}.tsv", sep="\t")
+        return read("blocks"), read("block_visits"), text.getvalue()
+
+    def test_a_barely_scanned_last_block_is_left_out(self):
+        ev = fake.production_blocks()
+        last = ev.onset.iloc[-1]
+        # Ending in the first volume of the last block used to stop the whole subject.
+        for extra, scanned in ((1.0, "1"), (6.0, "6")):
+            blocks, visits, text = self.check(446, last + extra, artic=1.0, sprod=1.0)
+            cut = blocks[(blocks.visit == "ses-02") & (blocks.position == 12)]
+            self.assertEqual(set(cut.used), {"no"})
+            self.assertTrue(cut.beta_pct.isna().all())
+            self.assertTrue((cut.scanned_s < 10).all())
+            self.assertEqual((blocks.used == "no").sum(), len(cut))
+            self.assertEqual(set(visits.excluded_blocks), {1})
+            self.assertEqual(text.count("leaving out block 12 (artic)"), 1)
+            # Its condition still has the block from the first half, so no contrast is lost.
+            self.assertEqual(set(visits.visits), {2})
+            self.assertTrue(visits.family_sign_p.notna().all())
+            found = visits.set_index(["hemi", "region", "contrast"]).loc[("L", "motor", "artic_gt_fix")]
+            self.assertAlmostEqual(found["ses-02"], found["ses-01"], delta=0.6)
+
+    def test_a_block_seen_for_half_its_length_counts(self):
+        last = fake.production_blocks().onset.iloc[-1]
+        blocks, visits, text = self.check(last + 18)
+        self.assertEqual(set(blocks.used), {"yes"})
+        self.assertEqual(set(visits.excluded_blocks), {0})
+        self.assertNotIn("leaving out", text)
+
+    def test_condition_whose_only_block_was_cut_has_no_p_value(self):
+        # Two runs that stopped in their sixth block, the only one of its condition; one saw too little of it.
+        sixth = fake.production_blocks().onset.iloc[5]
+        blocks, visits, _ = self.check(sixth + 22, sixth + 12)
+        lost = visits.contrast == "artic_gt_wcomp"
+        self.assertTrue(visits.family_sign_p[lost].isna().all())
+        self.assertEqual(set(visits.visits[lost]), {1})
+        self.assertTrue(visits.family_sign_p[~lost].notna().all())
+
+
 if __name__ == "__main__":
     unittest.main()

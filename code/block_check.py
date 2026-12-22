@@ -12,6 +12,7 @@ import nibabel as nib
 import numpy as np
 import pandas as pd
 from nilearn.glm.first_level import make_first_level_design_matrix, run_glm
+from nilearn.glm.first_level.hemodynamic_models import compute_regressor
 from nilearn.glm.contrasts import compute_contrast, expression_to_contrast_vector
 
 import firstlevel as fl
@@ -39,6 +40,20 @@ def sign_check(values):
     maxima = (abs(signs @ values) / scale).max(axis=1)
     add = int(n > 14)
     return ((maxima[:, None] >= observed - 1e-10).sum(0) + add) / (len(signs) + add)
+
+
+# A block counts only if at least half of its usual length was scanned. The scan can end inside a run's
+# last block, and every block gets the same weight in its condition's mean, so one that was barely seen
+# can set the sign of a whole visit. The response needs about 12 s to level off: with 16 of a ProdLoc
+# block's 32 s the estimate is as precise as with all of it, with 8 s its variance is over 3 times larger
+# and with 6 s over 40 times.
+MIN_BLOCK_SCANNED = 0.5
+
+
+def scanned_blocks(blks, scan_end):
+    """(seconds of each block inside the scan, whether that is enough to estimate it)."""
+    seconds = np.minimum(blks["onset"] + blks["duration"], scan_end) - blks["onset"].clip(lower=0)
+    return seconds, seconds >= MIN_BLOCK_SCANNED * blks["duration"].median()
 
 
 CONTRASTS = {
@@ -109,21 +124,40 @@ def check(sub):
             names = [f"b{i:02d}" for i in range(len(ids))]
             ev.loc[ix, "trial_type"] = names
             stem = b.name.split("_space-")[0]
+            frames = (np.arange(len(y)) + sr) * tr
+            seconds, enough = scanned_blocks(ev[ix], len(y) * tr)
+            onsets = list(ev.loc[ix, "onset"])
+            nuisance = conf
+            for i in np.flatnonzero(~enough):
+                # Keep the response it did evoke out of the other estimates. No derivative: over one or
+                # two frames the two columns are the same. In the last frame there may be no response.
+                start, dur = ev.loc[ix].iloc[i][["onset", "duration"]]
+                cut = compute_regressor(([start], [dur], [1.0]), "spm", frames)[0][:, 0]
+                if np.any(cut != 0):
+                    nuisance = nuisance.assign(**{f"cut_block_{i + 1:02d}": cut})
+            left_out = [names[i] for i in np.flatnonzero(~enough)]
             x = make_first_level_design_matrix(
-                (np.arange(len(y)) + sr) * tr,
-                ev,
+                frames,
+                ev[~ev.trial_type.isin(left_out)],
                 hrf_model=fl.HRF_MODEL,
                 drift_model="cosine",
                 high_pass=fl.high_pass(spec),
-                add_regs=conf.to_numpy(),
-                add_reg_names=list(conf.columns),
+                add_regs=nuisance.to_numpy(),
+                add_reg_names=list(nuisance.columns),
             )
             if np.linalg.matrix_rank(x.to_numpy()) != x.shape[1]:
                 raise ValueError(f"Block design rank failure for {stem}")
             labs, res = run_glm(y, x.to_numpy(), noise_model=fl.NOISE_MODEL, random_state=0)
             for i, (name, condition) in enumerate(zip(names, ids)):
-                con = compute_contrast(labs, res, expression_to_contrast_vector(name, list(x.columns)))
-                for key, beta, var in zip(keys, con.effect.ravel(), con.variance.ravel()):
+                if name in left_out:
+                    betas = variances = np.full(len(keys), np.nan)
+                    if h == "L":
+                        print(f"WARNING: {stem}: leaving out block {i + 1} ({condition}), only {seconds.iloc[i]:.1f} s scanned",
+                              file=sys.stderr, flush=True)
+                else:
+                    con = compute_contrast(labs, res, expression_to_contrast_vector(name, list(x.columns)))
+                    betas, variances = con.effect.ravel(), con.variance.ravel()
+                for key, beta, var in zip(keys, betas, variances):
                     blocks.append(
                         dict(
                             visit=session_of(b) or "unspecified",
@@ -132,7 +166,9 @@ def check(sub):
                             region=key,
                             position=i + 1,
                             condition=condition,
-                            onset=ev.loc[ev.trial_type == name, "onset"].iloc[0],
+                            onset=onsets[i],
+                            scanned_s=round(float(seconds.iloc[i]), 1),
+                            used="no" if name in left_out else "yes",
                             beta_pct=beta,
                             variance=var,
                         )
@@ -148,8 +184,13 @@ def check(sub):
     visits.index.names = ["hemi", "region", "contrast"]
     values = visits.to_numpy().T
     visits["positive_visits"] = (values > 0).sum(0)
-    visits["visits"] = len(values)
-    visits["family_sign_p"] = sign_check(values)
+    visits["visits"] = np.isfinite(values).sum(0)
+    # A visit whose only block of a condition was left out has no estimate there: no p for that row.
+    complete = np.isfinite(values).all(0)
+    visits["family_sign_p"] = np.nan
+    if complete.any():
+        visits.loc[complete, "family_sign_p"] = sign_check(values[:, complete])
+    visits["excluded_blocks"] = len(df[df.used == "no"][["run", "position"]].drop_duplicates())
     visits.to_csv(out / f"sub-{sub}_block_visits.tsv", sep="\t", float_format="%.5f")
 
 

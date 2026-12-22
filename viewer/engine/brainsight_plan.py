@@ -1232,6 +1232,9 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
     require(expected == plan["sources"], "Source files changed. Reload.")
     require(src.find_lesion(study.deriv, study.subject) == (study.lesion.paths if study.lesion else {}),
             "Lesion inputs changed. Reload.")
+    # Every surface that placed a pose or entered the project, whether or not its target was picked on it.
+    for h in sorted(study.hemispheres):
+        plan["warnings"].extend(study.hemispheres[h].warnings)
     plan["warnings"] = list(dict.fromkeys(plan["warnings"]))
     plan["images"] = {p.name: sha(p) for p in sorted(out.iterdir()) if p.name.endswith((".nii", ".nii.gz"))}
     if study.lesion:

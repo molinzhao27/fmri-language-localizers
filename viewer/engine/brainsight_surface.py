@@ -313,6 +313,7 @@ def cmd_load(args):
         mesh = cortex.hemisphere(study, h)
         if not mesh.native:
             warnings.append(f"{h}: no native pial surface. Approximate mesh for display only.")
+        warnings.extend(mesh.warnings)
         meshes[h] = _cortex_info(study, h, mesh, cache)
         vertices.append(mesh.verts)
     if study.resampled:

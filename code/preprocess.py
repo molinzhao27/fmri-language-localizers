@@ -46,6 +46,28 @@ def digest(path, compressed=False, kind="sha256"):
     return sha.hexdigest()
 
 
+def read_record(path):
+    """The JSON record in `path`, or None if there is none or a crash left it empty or cut off."""
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except ValueError:
+        print(f"NOTE: {path} is empty or damaged and counts as missing", flush=True)
+        return None
+
+
+def write_record(path, record):
+    """Replace `path` in one step, so that even a power cut leaves the old or the new record."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w") as f:
+        json.dump(record, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    temporary.replace(path)
+
+
 def entity(path, key):
     m = re.search(rf"_{key}-([a-zA-Z0-9]+)_", path.name)
     return m[1] if m else None
@@ -215,7 +237,7 @@ def lesion_roi(batch):
             f"Missing validated metrics for active {lesion.source} lesion mask ({metrics_file.name}); "
             f"run `lesion_seg.py metrics {sub}` first."
         )
-    meta = json.loads(metrics_file.read_text())
+    meta = read_record(metrics_file) or {}
     actual_sha = lesion_seg.sha256(lesion.path)
     if meta.get("mask_sha256") != actual_sha:
         raise ValueError(
@@ -371,25 +393,23 @@ def verify(sub, recipe, fast=False):
                          + ", ".join(str(p.relative_to(main)) for p in sorted(folders)))
     active = lesion_seg.active_lesion_mask(DERIV, sub)
     prov_file = lesion_registration_path(sub)
+    prov = read_record(prov_file)
     if active is not None:
-        if not prov_file.is_file():
+        if prov is None:
             raise ValueError(
                 f"Active lesion mask exists for sub-{sub}, but fMRIPrep outputs lack lesion registration "
                 "provenance (previously run without a lesion mask?); rerun without --reuse-preproc."
             )
-        prov = json.loads(prov_file.read_text())
         if not prov.get("completed") or prov.get("mask_sha256") != lesion_seg.sha256(active.path):
             raise ValueError(
                 f"fMRIPrep registration for sub-{sub} used a different lesion mask "
                 f"({prov.get('mask_sha256')}) than the active {active.source} mask; rerun without --reuse-preproc."
             )
-    elif prov_file.is_file():
-        prov = json.loads(prov_file.read_text())
-        if prov.get("mask_sha256") is not None:
-            raise ValueError(
-                f"fMRIPrep registration for sub-{sub} used a lesion mask ({prov.get('mask_sha256')}), "
-                "but no active lesion mask exists now; rerun without --reuse-preproc."
-            )
+    elif prov is not None and prov.get("mask_sha256") is not None:
+        raise ValueError(
+            f"fMRIPrep registration for sub-{sub} used a lesion mask ({prov.get('mask_sha256')}), "
+            "but no active lesion mask exists now; rerun without --reuse-preproc."
+        )
 
 
 def anatomy_view(primary, subject, folder):
@@ -468,19 +488,15 @@ def made_outputs(sub, fast):
 
 
 def new_record(sub, recipe, fast, inputs, version, **notes):
-    lesion = lesion_registration_path(sub)
+    lesion = read_record(lesion_registration_path(sub)) or {}
     return dict(
         fast=fast, fmriprep=version, anatomy=recipe["passes"][0]["anatomy"], runs=run_settings(recipe, fast),
-        lesion_mask_sha256=json.loads(lesion.read_text()).get("mask_sha256") if lesion.is_file() else None,
-        inputs=inputs, outputs=made_outputs(sub, fast), **notes)
+        lesion_mask_sha256=lesion.get("mask_sha256"), inputs=inputs, outputs=made_outputs(sub, fast), **notes)
 
 
 def write_manifest(sub, status, record):
-    record = {**record, "status": status, "date": f"{datetime.now():%Y-%m-%d %H:%M:%S}"}
-    path = DERIV / "fmriprep" / f"sub-{sub}" / MANIFEST
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(record, indent=1))
-    temporary.replace(path)
+    write_record(DERIV / "fmriprep" / f"sub-{sub}" / MANIFEST,
+                 {**record, "status": status, "date": f"{datetime.now():%Y-%m-%d %H:%M:%S}"})
 
 
 def changes(record, recipe, fast=False, version=None):
@@ -528,26 +544,44 @@ def listed(lines, limit=12):
 
 def check_manifest(sub, recipe, fast=False, version=None):
     """Return the record of the existing preprocessing, or refuse it if it is not what a new run would make."""
-    path = DERIV / "fmriprep" / f"sub-{sub}" / MANIFEST
+    record = read_record(DERIV / "fmriprep" / f"sub-{sub}" / MANIFEST)
     advice = ("\nRun again without --reuse-preproc. If you know that these outputs are right, check and accept "
               f"them with: python3 {Path(__file__).resolve()} adopt {sub}{' --fast' if fast else ''}")
-    if not path.is_file():
+    if record is None:
         raise ValueError(f"The fMRIPrep outputs of sub-{sub} have no completion record: the run was interrupted, or "
                          f"older than these records, so they may mix several runs.{advice}")
-    record = json.loads(path.read_text())
     found = changes(record, recipe, fast, version)
     if found:
         raise ValueError(f"The fMRIPrep outputs of sub-{sub} do not match the current data:{listed(found)}{advice}")
     if record["status"] == "adopted":
         print(f"NOTE: the outputs of fMRIPrep {record['fmriprep']} for sub-{sub} were adopted on {record['date']}, not "
               "recorded by the run itself")
-        for title, lines in (("Not proven", record["unproven"]), ("Accepted despite", record["accepted_problems"])):
-            if lines:
-                print(f"{title}:{listed(lines)}")
+    for title, lines in (("Not proven", record["unproven"]), ("Accepted despite", record.get("accepted_problems"))):
+        if lines:
+            print(f"{title}:{listed(lines)}")
     return record
 
 
 # ---- Replacing earlier outputs as a whole
+
+def aside_folder(name, sub):
+    """Where a run keeps the subject's earlier outputs: in work/, or in derivatives/ if work/ is on another disk.
+
+    Outputs only ever change places by a rename. Copying them could stop halfway, and would fail on a full disk.
+    """
+    work = ROOT / "work"
+    for folder in (work, DERIV):
+        folder.mkdir(parents=True, exist_ok=True)
+    base = work if work.stat().st_dev == DERIV.stat().st_dev else DERIV / ".set_aside"
+    return base / name / f"sub-{sub}"
+
+
+def remove(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
 
 @contextmanager
 def uninterrupted():
@@ -580,7 +614,7 @@ def stoppable():
 
 
 class Previous:
-    """The subject's earlier fMRIPrep outputs, kept in work/previous_fmriprep/sub-X while new ones are made.
+    """The subject's earlier fMRIPrep outputs, kept in aside_folder("previous_fmriprep", sub) during a run.
 
     old/ holds them during a run. They come back if it fails (what it had made goes to failed/). Once it is
     complete, whatever it made again is deleted, and the rest (runs no longer in rawdata, another session's
@@ -589,17 +623,24 @@ class Previous:
 
     def __init__(self, sub):
         self.sub = sub
-        self.home = ROOT / "work" / "previous_fmriprep" / f"sub-{sub}"
-        self.old, self.failed, self.moved = self.home / "old", self.home / "failed", self.home / "old" / ".all_moved"
+        self.home = aside_folder("previous_fmriprep", sub)
+        self.old, self.failed = self.home / "old", self.home / "failed"
+        # Once these exist, all earlier outputs (or surfaces) are in old/, and any in derivatives/ are new.
+        self.moved, self.surfaces_moved = self.old / ".all_moved", self.old / ".surfaces_moved"
         self.home.mkdir(parents=True, exist_ok=True)
         self.lock = (self.home / ".lock").open("a")
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise ValueError(f"The fMRIPrep outputs of sub-{sub} are in use by another preprocess.py") from None
+            raise ValueError(f"The fMRIPrep outputs of sub-{sub} are in use by another preprocess.py, or by the "
+                             f"fMRIPrep of one that was killed: `lsof {self.lock.name}` lists it") from None
         if self.old.exists():
-            print("NOTE: the last fMRIPrep run was killed before it could clean up", flush=True)
             self.restore()
+            print("NOTE: the last fMRIPrep run was killed and has been undone now", flush=True)
+
+    def release(self):
+        """Free the lock also for a process that fMRIPrep may have left behind, which holds it as well."""
+        fcntl.flock(self.lock, fcntl.LOCK_UN)
 
     def _outputs(self, root, surfaces=False):
         """The subject's own files and folders; the folders that hold them are shared by all subjects."""
@@ -614,38 +655,56 @@ class Previous:
         for path in self._outputs(source, surfaces):
             dest = target / path.relative_to(source)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(path), str(dest))
+            path.rename(dest)
 
     def set_aside(self):
-        with uninterrupted():
-            self.old.mkdir()
-            self._move(DERIV, self.old)
-            self.moved.touch()
+        """If this stops halfway, restore() takes back what has moved."""
+        for path in self._outputs(self.failed):  # not its surfaces: see set_aside_surfaces()
+            remove(path)
+        for folder in ("fmriprep", "fmriprep_hcprest", FREESURFER):  # now, because restore() may find the disk full
+            (self.failed / folder).mkdir(parents=True, exist_ok=True)
+        self.old.mkdir()
+        self._move(DERIV, self.old)
+        self.moved.touch()
 
-    def set_aside_surfaces(self, anatomy):
-        """Also continue with what a failed run already reconstructed from this same `anatomy`."""
-        with uninterrupted():
-            self._move(DERIV, self.old, surfaces=True)
-            begun = self.failed / surfaces_record(self.sub).relative_to(DERIV)
-            if begun.is_file() and json.loads(begun.read_text()) == anatomy:
-                self._move(self.failed, DERIV, surfaces=True)
+    def set_aside_surfaces(self, anatomy, doubt):
+        """Also continue with what a failed run already reconstructed from this same `anatomy`.
+
+        `doubt`: why these surfaces may be right after all. discard() then keeps them.
+        """
+        self._move(DERIV, self.old, surfaces=True)
+        self.surfaces_moved.write_text(doubt or "")
+        if read_record(self.failed / surfaces_record(self.sub).relative_to(DERIV)) == anatomy:
+            self._move(self.failed, DERIV, surfaces=True)
+
+    def _put_away(self, surfaces):
+        """Move what a failed run made to failed/, or else delete it: the earlier outputs have to come back."""
+        for path in self._outputs(DERIV, surfaces):
+            dest = self.failed / path.relative_to(DERIV)
+            try:
+                remove(dest)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                path.rename(dest)
+            except OSError:
+                remove(path)
 
     def restore(self):
+        """Can itself be killed at any point and called again."""
         if not self.old.exists():
             return  # stopped before anything moved, or once the new outputs had replaced the old ones
         with uninterrupted():
-            if self.moved.exists():  # otherwise only old files are around, some of them still in place
-                shutil.rmtree(self.failed, ignore_errors=True)
-                self._move(DERIV, self.failed)
-                if self._outputs(self.old, surfaces=True):
-                    self._move(DERIV, self.failed, surfaces=True)
-                self.moved.unlink()
+            for surfaces, moved in ((False, self.moved), (True, self.surfaces_moved)):
+                if moved.exists():  # otherwise only old files are around, some of them still in place
+                    self._put_away(surfaces)
+                    moved.unlink()
             back = self._outputs(self.old)
             self._move(self.old, DERIV)
             self._move(self.old, DERIV, surfaces=True)
             shutil.rmtree(self.old)
-        print("NOTE: " + ("the earlier fMRIPrep outputs are back in place. " if back else "")
-              + f"The unfinished ones are in {self.failed}", flush=True)
+        if back:
+            print("NOTE: the earlier fMRIPrep outputs are back in place", flush=True)
+        if self._outputs(self.failed):
+            print(f"NOTE: the unfinished fMRIPrep outputs are in {self.failed}", flush=True)
 
     def replaced(self):
         """The new outputs are complete: from now on restore() does nothing."""
@@ -656,16 +715,23 @@ class Previous:
         shutil.rmtree(self.failed, ignore_errors=True)
         for folder in sorted(p for p in self.home.iterdir() if p.is_dir()):
             shutil.rmtree(folder / "fmriprep_passes", ignore_errors=True)  # hard links to files in fmriprep/
+            note = folder / self.surfaces_moved.name
+            doubt = note.read_text() if note.is_file() else ""
             left = 0
             for path in [p for p in folder.rglob("*") if not p.is_dir()]:
                 rel = path.relative_to(folder)
+                if doubt and rel.is_relative_to(FREESURFER):
+                    continue
                 if (DERIV / rel).exists():
                     path.unlink()
                 elif path.parent.name in ("anat", "func", "surf"):
                     left += 1
             if left:
                 print(f"NOTE: {left} earlier files that this run did not make again were moved to {folder}", flush=True)
-            else:
+            if doubt:
+                print(f"NOTE: the replaced FreeSurfer surfaces are kept in {folder / FREESURFER}. Not proven: {doubt}",
+                      flush=True)
+            if not left and not doubt:
                 shutil.rmtree(folder)
 
 
@@ -677,6 +743,11 @@ def structural(inputs):
     return {rel: v["sha256"] for rel, v in inputs.items() if rel.endswith(("_T1w.nii.gz", "_T2w.nii.gz", "_FLAIR.nii.gz"))}
 
 
+def record_surfaces(sub, inputs, note):
+    """Note which images the FreeSurfer subject belongs to, and keep saying so if that was only assumed."""
+    write_record(surfaces_record(sub), {**structural(inputs), **({"assumed": note} if note else {})})
+
+
 def surfaces_match(sub, inputs, earlier):
     """(does the FreeSurfer subject belong to the current anatomy?, note if that is only assumed).
 
@@ -686,13 +757,29 @@ def surfaces_match(sub, inputs, earlier):
     subject, now = DERIV / FREESURFER / f"sub-{sub}", structural(inputs)
     if not subject.exists():
         return True, None
-    if surfaces_record(sub).is_file():
-        return json.loads(surfaces_record(sub).read_text()) == now, None
+    record = read_record(surfaces_record(sub))
+    if record is not None:
+        note = record.pop("assumed", None)
+        return record == now, note
     made = subject / "mri" / "orig" / "001.mgz"
-    newer = [rel for rel in now if made.is_file() and (RAW / rel).stat().st_mtime > made.stat().st_mtime]
+    started = made.stat().st_mtime if made.is_file() else 0
+    # {time: the images that fMRIPrep was given then}. The last ones before recon-all started show what it used.
+    given = {}
+    for built in (ROOT / "work" / "passes" / f"sub-{sub}").glob("*/.generated"):
+        view, time_built = built.with_name("bids"), built.stat().st_mtime
+        given[time_built] = {
+            rel: digest(view / rel) for rel in now if (view / rel).is_file()
+            # An edit in place has reached the hard link in the view, too.
+            and not ((view / rel).samefile(RAW / rel) and (RAW / rel).stat().st_mtime > time_built)}
+    before = [t for t in given if t <= started]
+    if before and given[max(before)] == now:
+        return True, None
+    if given and all(any(now[rel] != sha for rel, sha in images.items()) for images in given.values()):
+        return False, None
+    newer = started and any((RAW / rel).stat().st_mtime > started for rel in now)
     sessions = {p.parent.parent.name for p in earlier.glob("ses-*/anat/*_desc-preproc_T1w.nii.gz")}
     if newer or (sessions and not any(f"/{ses}/" in rel for rel in now for ses in sessions)):
-        return False, None
+        return False, "that the FreeSurfer surfaces are of another T1w (only file times and session names say so)"
     return True, "which T1w the FreeSurfer surfaces were made from (they are not older than the current one)"
 
 
@@ -701,15 +788,19 @@ def fmriprep_version(out):
     return next((g.get("Version", "unknown") for g in generated if g["Name"].lower() == "fmriprep"), "unknown")
 
 
-def execute(cmd, log):
-    """Run fMRIPrep in its own process group and take the whole group down if this process is stopped."""
+def execute(cmd, log, lock):
+    """Run fMRIPrep in its own process group and leave nothing of that group running, however it ends.
+
+    It inherits the lock on the subject's outputs: if this process is killed, nobody may move them under fMRIPrep.
+    """
     with log.open("w") as f:
-        proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
+                                pass_fds=[lock.fileno()])
         try:
             code = proc.wait()
-        except BaseException:
+        finally:
             for number in (signal.SIGTERM, signal.SIGKILL):
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 10  # run_fmriprep.sh waits longer than both together
                 try:
                     os.killpg(proc.pid, number)
                     while time.monotonic() < deadline:
@@ -718,7 +809,6 @@ def execute(cmd, log):
                         time.sleep(0.1)
                 except OSError:  # no process is left in the group
                     break
-            raise
     if code:
         raise RuntimeError(f"fMRIPrep failed (exit {code}), see {log}")
     if "fMRIPrep finished successfully" not in log.read_text(errors="replace"):
@@ -728,23 +818,22 @@ def execute(cmd, log):
 def run(args, recipe):
     """Replace the subject's fMRIPrep outputs by those of one complete run, or leave the earlier ones in place."""
     sub = args.subject
-    record = DERIV / "fmriprep" / f"sub-{sub}" / MANIFEST
-    known = json.loads(record.read_text())["inputs"] if record.is_file() else None
     previous = Previous(sub)
-    inputs = raw_inputs(recipe, args.fast, known)
+    known = read_record(DERIV / "fmriprep" / f"sub-{sub}" / MANIFEST) or {}
+    inputs = raw_inputs(recipe, args.fast, known.get("inputs"))
     with stoppable():
         try:
             previous.set_aside()  # with the record, which is therefore missing until the new run is complete
             matches, note = surfaces_match(sub, inputs, previous.old / "fmriprep" / f"sub-{sub}")
             if not matches:
                 print("NOTE: the anatomy changed, so its FreeSurfer surfaces are made again", flush=True)
-                previous.set_aside_surfaces(structural(inputs))
+                previous.set_aside_surfaces(structural(inputs), doubt=note)
+                note = None
             elif note:
                 print(f"NOTE: keeping the existing FreeSurfer surfaces. Not proven: {note}", flush=True)
             if not args.fast:
-                surfaces_record(sub).parent.mkdir(parents=True, exist_ok=True)
-                surfaces_record(sub).write_text(json.dumps(structural(inputs)))
-            version = run_passes(args, recipe)
+                record_surfaces(sub, inputs, note)
+            version = run_passes(args, recipe, previous.lock)
             verify(sub, recipe, args.fast)
             after = plan(sub)
             changed = list(changed_inputs(inputs, raw_inputs(after, args.fast, inputs)))
@@ -756,13 +845,15 @@ def run(args, recipe):
                 previous.replaced()
         except BaseException:
             previous.restore()
+            previous.release()
             raise
         previous.discard()
+        previous.release()
     print("fMRIPrep finished successfully and SDC was verified", flush=True)
 
 
 # Run each fMRIPrep pass in order, reusing pass 0's anatomy and FreeSurfer surfaces
-def run_passes(args, recipe):
+def run_passes(args, recipe, lock):
     sub = args.subject
     root = ROOT / "work" / "passes" / f"sub-{sub}"
     primary = DERIV / "fmriprep"
@@ -826,15 +917,13 @@ def run_passes(args, recipe):
         # below it would overwrite the page of the pass before.
         page = out / f"sub-{sub}.html"
         page.unlink(missing_ok=True)
-        execute(cmd, folder / "pass.log")
+        execute(cmd, folder / "pass.log", lock)
         if first_pass:
             pass_lesion = folder / "lesion.json"
             prov = (json.loads(pass_lesion.read_text()) if pass_lesion.is_file()
                     else {"lesion_mask": None, "lesion_source": None, "mask_sha256": None})
             prov["completed"] = True
-            prov_path = lesion_registration_path(sub)
-            prov_path.parent.mkdir(parents=True, exist_ok=True)
-            prov_path.write_text(json.dumps(prov, indent=2))
+            write_record(lesion_registration_path(sub), prov)
             ran_anatomy = True
         # Hard-link outputs and figures from secondary passes (and rest-only pass 0 anatomy) into derivatives/fmriprep
         if out != primary:
@@ -935,7 +1024,7 @@ def evidence(sub, recipe, fast):
     if not fast:
         matches, note = surfaces_match(sub, raw_inputs(recipe, fast), primary / f"sub-{sub}")
         if not matches:
-            problems.append("the FreeSurfer surfaces belong to another T1w")
+            problems.append(f"the FreeSurfer surfaces {'seem to ' if note else ''}belong to another T1w")
         if note:
             unproven.append(note)
     # fMRIPrep leaves its settings, with its version, in <output>/sub-X/log/<run>/fmriprep.toml
@@ -957,8 +1046,8 @@ def adopt(sub, recipe, fast, force):
     previous = Previous(sub)
     main = DERIV / "fmriprep" / f"sub-{sub}"
     differences = []
-    if (main / MANIFEST).is_file():
-        record = json.loads((main / MANIFEST).read_text())
+    record = read_record(main / MANIFEST)
+    if record is not None:
         differences = changes(record, recipe, fast)
         if not differences:
             made = f"made with fMRIPrep {record['fmriprep']}"
@@ -990,18 +1079,19 @@ def adopt(sub, recipe, fast, force):
     try:
         for path, dest in moved:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(path), str(dest))
+            path.rename(dest)
         verify(sub, recipe, fast)
     except BaseException:
         for path, dest in moved:
             if dest.exists():
-                shutil.move(str(dest), str(path))
+                dest.rename(path)
         raise
     if moved:
         print(f"NOTE: {len(moved)} files of runs or anatomy that are no longer in the plan were moved to {aside}")
     inputs = raw_inputs(recipe, fast)
     if not fast:
-        surfaces_record(sub).write_text(json.dumps(structural(inputs)))
+        matches, note = surfaces_match(sub, inputs, main)
+        record_surfaces(sub, inputs, note if matches else "that the FreeSurfer surfaces belong to this T1w (forced)")
     write_manifest(sub, "adopted", new_record(sub, recipe, fast, inputs, version, unproven=unproven,
                                               accepted_problems=problems))
     print(f"Adopted the fMRIPrep {version} outputs of sub-{sub}")
@@ -1019,7 +1109,7 @@ def check_qc(sub, recipe):
                 print(f"NOTE: no MRIQC result for {scan.name}")
             else:
                 problems.append(f"no result for {scan.name}")
-        elif json.loads(result.read_text()).get("provenance", {}).get("md5sum") != digest(scan, kind="md5"):
+        elif (read_record(result) or {}).get("provenance", {}).get("md5sum") != digest(scan, kind="md5"):
             problems.append(f"{scan.name} is not the file that MRIQC read")
     if problems:
         raise ValueError(f"The MRIQC results of sub-{sub} do not match the current data:{listed(problems)}"
@@ -1029,7 +1119,9 @@ def check_qc(sub, recipe):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["plan", "run", "verify", "adopt", "check-qc"])
+    parser.add_argument("action", choices=["plan", "run", "verify", "adopt", "check-qc", "restore", "aside-folder"],
+                        help="restore: undo what a killed run left; aside-folder: where process_subject.sh keeps its "
+                        "archives")
     parser.add_argument("subject")
     parser.add_argument("--fast", action="store_true")
     parser.add_argument("--expect-version", help="verify: refuse outputs of another fMRIPrep version")
@@ -1057,6 +1149,12 @@ def main(argv=None):
             args.command = ["fmriprep"]
         if not args.license:
             parser.error("--license is required for 'run'")
+    if args.action == "restore":
+        Previous(args.subject)
+        return
+    if args.action == "aside-folder":
+        print(aside_folder("previous", args.subject))
+        return
     recipe = plan(args.subject)
     selected(recipe, args.fast)
     if args.action == "run":

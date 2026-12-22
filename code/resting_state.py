@@ -12,7 +12,7 @@ preprocessed resting-state BOLD runs:
   - Joint projection, normally censoring one adjacent frame on each side (fallbacks in rest_runs.tsv)
   - Fisher-z averaged across runs (weighted by the cortex-wide effective DOF, max(n_eff - 3, 1)),
     converted back to Pearson r, and to a fixed-effects Z whose variance uses the effective DOF of each
-    seed-vertex pair (standard normal for independent, stationary Gaussian series)
+    seed-vertex pair (about standard normal for independent stationary series, unless both are narrow-band)
 
 Outputs in derivatives/rest/sub-<label>/:
   sub-<label>_seed-<key>_hemi-{L,R}_space-fsnative_desc-fc_stat-r.shape.gii       (NaN = no data/medial wall)
@@ -530,7 +530,8 @@ def pooled_dof(entries, dofs, hemi):
 
 
 def fisher_z_stat(entries, dofs, hemi):
-    """Fixed-effects Z of the pooled Fisher z map: standard normal for independent stationary series."""
+    """Fixed-effects Z of the pooled Fisher z map: about standard normal for independent stationary series,
+    too large where both are confined to a narrow band (docs/hcp_rest.md)."""
     total = sum(w for w, _ in entries)
     mean = sum(w * z[hemi] for w, z in entries) / total
     return (mean * np.sqrt(pooled_dof(entries, dofs, hemi))).astype(np.float32)
@@ -808,8 +809,15 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
     run_table.to_csv(out / f"sub-{sub}_rest_runs.tsv", sep="\t", index=False)
     used_runs = [row for row in run_info if row["status"] == "used"]
     if not used_runs:
-        raise ValueError(f"sub-{sub}: no usable resting runs after censoring and bandpass; "
-                         f"any maps and summary still in {out} are from an earlier fit")
+        problem = f"sub-{sub}: no usable resting runs after censoring and bandpass"
+        if not any(fl.usable_runs(sub, task) for task in fl.TASKS):
+            raise ValueError(f"{problem}; any maps and summary still in {out} are from an earlier fit")
+        # The task analyses do not need them. Only the table of runs stays, with the reasons.
+        for path in out.glob(f"sub-{sub}_*"):
+            if path.name != f"sub-{sub}_rest_runs.tsv":
+                path.unlink()
+        print(f"NOTE: {problem}, so there are no resting-state maps", flush=True)
+        return
     pd.DataFrame(coverage).to_csv(out / f"sub-{sub}_seed_coverage.tsv", sep="\t", index=False)
     pd.DataFrame(sensitivity).to_csv(out / f"sub-{sub}_gsr_sensitivity.tsv", sep="\t", index=False)
     for h in "LR":

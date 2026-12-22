@@ -340,7 +340,13 @@ def rest_section(sub, rest_dir=None):
         with path.open() as f:
             return list(csv.DictReader(f, delimiter="\t"))
 
-    if (rest_dir / f"sub-{sub}_rest_summary.tsv").exists():
+    if not (rest_dir / f"sub-{sub}_rest_summary.tsv").exists():
+        if rows("rest_runs"):  # resting_state.py found no usable run
+            left_out = "".join(f"<li><b>{html.escape(r['run'])}</b>: "
+                               f"{html.escape(r.get('note') or 'no reason recorded')}</li>" for r in rows("rest_runs"))
+            parts.append("<h2>Resting-state functional connectivity (hcprest)</h2><div class='warning'><strong>No "
+                         f"resting-state run is usable, so there are no maps</strong><ul>{left_out}</ul></div>")
+    else:
         seeds, runs = rows("rest_summary"), rows("rest_runs")
         sensitivity, coverage, corrob = rows("gsr_sensitivity"), rows("seed_coverage"), rows("rest_task_corrob")
         parts.append("<h2>Resting-state functional connectivity (hcprest)</h2><p>Task-free seed-based functional "

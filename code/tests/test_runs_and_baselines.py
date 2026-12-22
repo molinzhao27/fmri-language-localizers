@@ -3,8 +3,10 @@ on a made-up subject."""
 
 import contextlib
 import io
+import tempfile
 import unittest
 import warnings
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -370,8 +372,46 @@ class BlockScaleRuns(unittest.TestCase):
 
     @staticmethod
     def fake_load(cortex, real):
-        rest = SimpleNamespace(darrays=[SimpleNamespace(data=np.ones(40))])
+        rest = SimpleNamespace(darrays=[SimpleNamespace(data=np.ones(40))] * 300)
         return lambda path: cortex if "cortex" in str(path) else rest if "rest_hemi" in str(path) else real(path)
+
+    def test_rest_challenge_leaves_out_scans_that_are_unusable_or_too_short(self):
+        # The task run has 100 frames of 2 s. Rest at 0.8 s loses 10 frames at the start, then 10 of 2 s at each edge.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        designs = {"production": [SimpleNamespace(tr=2.0, n=100), SimpleNamespace(tr=2.0, n=110)]}
+        scans, frames = [], {}
+        for name, n in (("moved", 400), ("tiny", 8), ("short", 60), ("almost", 307), ("fits", 308)):
+            pair = tuple(root / f"sub-S1_task-hcprest_run-{name}_hemi-{h}_space-fsnative_bold.func.gii" for h in "LR")
+            scans.append(pair)
+            frames[pair[0]] = SimpleNamespace(darrays=[None] * n)
+        table = root / "sub-S1/sub-S1_rest_runs.tsv"
+        table.parent.mkdir()
+        table.write_text("run\tstatus\tnote\n"
+                         "sub-S1_task-hcprest_run-moved\tskipped\tMore than 30% censored\n"
+                         "sub-S1_task-hcprest_run-fits\tused\t\n")
+        with patch.object(temporal_rest.rs, "OUT", root), patch.object(
+                temporal_rest.rs, "run_tr", return_value=0.8), patch.object(
+                temporal_rest.nib, "load", side_effect=frames.get), captured() as text:
+            self.assertEqual(temporal_rest.usable_scans("S1", scans, designs), [scans[-1]])
+            for scan, kept in ((scans[-2], False), (scans[-1], True)):
+                y = np.random.default_rng(0).normal(size=(len(frames[scan[0]].darrays) - 10, 2))
+                self.assertEqual(len(temporal_rest.resample_series(y, 0.8, 2.0)) >= 100, kept)
+        self.assertIn("run-moved: More than 30% censored", text.getvalue())
+        for name in ("tiny", "short", "almost"):
+            self.assertIn(f"run-{name}: shorter than every task run", text.getvalue())
+
+    def test_no_usable_rest_scan_is_no_failure(self):
+        s = FakeSubject(self)
+        s.run("almwordgeneration", fake.alm_blocks(12), run=1)
+        scan = (s.root / "rest_hemi-L.gii", s.root / "rest_hemi-R.gii")
+        rest = SimpleNamespace(darrays=[None] * 60)
+        real = nib.load
+        with s.project(), captured() as text, patch.object(temporal_rest.rs, "rest_runs", return_value=[scan]), \
+                patch.object(temporal_rest.rs, "run_tr", return_value=0.8), patch.object(
+                temporal_rest.nib, "load", side_effect=lambda path: rest if "rest_hemi" in str(path) else real(path)):
+            temporal_rest.run("S1")
+        self.assertIn("no usable resting scan, so there is no rest challenge", text.getvalue())
+        self.assertFalse((s.checks / "temporal/rest_challenge.tsv").exists())
 
 
 class ProductionBlocks(unittest.TestCase):

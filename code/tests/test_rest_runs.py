@@ -280,6 +280,20 @@ class RestRuns(unittest.TestCase):
             scans.return_value = runs[:2]
             with self.assertRaisesRegex(ValueError, "no usable resting runs"):
                 rest.fit_subject("X")
+            # Beside usable task runs, only the reasons are kept.
+            self.assertGreater(len(list(out.iterdir())), 1)
+            replace(rest.fl, "usable_runs", lambda sub, task: ["run"] if task == "production" else [])
+            with redirect_stdout(io.StringIO()) as printed:
+                rest.fit_subject("X")
+            self.assertIn("NOTE: sub-X: no usable resting runs", printed.getvalue())
+            self.assertEqual([path.name for path in out.iterdir()], ["sub-X_rest_runs.tsv"])
+            qc = pd.read_csv(out / "sub-X_rest_runs.tsv", sep="\t")
+            self.assertEqual(qc.status.tolist(), ["skipped", "skipped"])
+            self.assertTrue(qc.note.str.len().all())
+            html = "".join(make_report.rest_section("X", out))
+            self.assertIn("No resting-state run is usable, so there are no maps", html)
+            self.assertEqual(html.count("<li>"), 2)
+            self.assertIn("More than 30% censored", html)
 
     def test_stroke_lesion_exclusion_before_smoothing_and_destroyed_seed_skip(self):
         # 16 vertices per hemisphere:

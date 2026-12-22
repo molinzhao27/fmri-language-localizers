@@ -359,17 +359,29 @@ def estimated_seeds(sub):
     return list(summary.seed[summary.status == "ok"])
 
 
-def check_rest(sub, raw, rendered):
+def check_rest(sub, raw, tasks, rendered):
     """Resting-state tables, seed masks and maps. `rendered`: whether surface_report.py made panels and a viewer."""
     prefix = f"sub-{sub}"
     rest = rs.OUT / prefix
-    runs = pd.read_csv(require(rest / f"{prefix}_rest_runs.tsv"), sep="\t")
+    runs = pd.read_csv(require(rest / f"{prefix}_rest_runs.tsv"), sep="\t", keep_default_na=False)
     if set(runs.run) != {b.name.split("_bold.")[0] for b in raw}:
         raise ValueError("Resting runs incomplete")
     if "status" in runs:
-        if not runs.status.isin(["used", "skipped"]).all() or not (runs.status == "used").any():
-            raise ValueError("Invalid resting run status or no usable runs")
+        skipped = runs[runs.status == "skipped"]
+        if not runs.status.isin(["used", "skipped"]).all() or (len(skipped) and (skipped.note.str.strip() == "").any()):
+            raise ValueError("Resting runs without a valid status or a reason for being skipped")
+        for row in skipped.itertuples():
+            print(f"NOTE: {row.run} is not in the resting-state maps: {row.note}")
         runs = runs[runs.status == "used"]
+    if not len(runs):
+        if not tasks:
+            raise ValueError(f"{prefix} has no usable resting run")
+        left = [p for p in [*rest.glob(f"{prefix}_*"), *(D / "surface" / prefix).glob(f"{prefix}_seed-*")]
+                if p.name != f"{prefix}_rest_runs.tsv"]
+        if left:
+            raise ValueError(f"No resting run is usable, but there is {left[0]}")
+        print(f"NOTE: {prefix} has no usable resting run, so it has no resting-state maps")
+        return
     keys = {seed[0] for seed in rs.seeds_for(sub)}
     pairs = {(run, key) for run in runs.run for key in keys}
     for suffix in ("gsr_sensitivity", "seed_coverage"):
@@ -578,8 +590,11 @@ def verify_viewer(sub, tasks):
             require(myelin_path)
             compare_myelin(nib.load(myelin_path).darrays[0].data, data(meta["myelin"]["hemis"][h]))
 
-        if (rs.OUT / prefix / f"{prefix}_rest_runs.tsv").exists():
-            seeds = meta.get("rest", {}).get("seeds", [])
+        seeds = meta.get("rest", {}).get("seeds", [])
+        if not (rs.OUT / prefix / f"{prefix}_rest_summary.tsv").exists():  # check_rest() knows if it should
+            if seeds or ((flags & 4) > 0).any():
+                raise ValueError("Viewer shows resting-state results that do not exist")
+        else:
             if sorted(seed["key"] for seed in seeds) != sorted(estimated_seeds(sub)):
                 raise ValueError("Viewer seeds are not the estimated resting-state seeds")
             signal = (
@@ -710,7 +725,7 @@ def verify(sub, fast, skip_qc=False, allow_known_fail=False):
             require(checks / f"{prefix}_spatial.tsv")
             require(checks / f"{prefix}_blocks.tsv")
         if rawrest:
-            check_rest(sub, rawrest, rendered)
+            check_rest(sub, rawrest, tasks, rendered)
     report = require(D / "reports" / f"{prefix}.html")
     if tasks and 'id="temporal"' not in report.read_text():
         raise ValueError("Missing temporal diagnostic section")

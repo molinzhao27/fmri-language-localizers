@@ -1,5 +1,7 @@
 """process_subject.sh from start to status, with stand-ins for the containers (see pipeline_fakes.py)."""
 
+import json
+import os
 import re
 import signal
 import subprocess
@@ -35,6 +37,15 @@ class ProcessSubject(unittest.TestCase):
     def report(self):
         return self.p.deriv / "reports/sub-T01.html"
 
+    def outputs(self):
+        """{path: content} of everything in derivatives/ that is in use."""
+        files = {str(f.relative_to(self.p.deriv)): f.read_bytes() for f in self.p.deriv.rglob("*") if f.is_file()}
+        return {name: content for name, content in files.items() if not name.startswith(".set_aside")}
+
+    def archived(self, where="work/previous"):
+        """The runs whose reports are kept."""
+        return [f.read_text() for f in sorted((self.p.root / where / "sub-T01").glob("*/reports/sub-T01.html"))]
+
 
 class Status(ProcessSubject):
     def test_headers_and_done(self):
@@ -65,14 +76,30 @@ class Status(ProcessSubject):
 
     def test_integrity_failure_rolls_back(self):
         self.ok(self.p.process(stamp="A"))
+        before = self.outputs()
+        self.assertLessEqual({"events", "firstlevel", "validation", "rest", "surface", "reports"},
+                             {name.split("/")[0] for name in before})
         for step in ("check_outputs.verify:1", "check_outputs.verify:2", "firstlevel:3"):
             with self.subTest(step=step):
                 result = self.p.process("--reuse-preproc", stamp="B", FAIL_STEP=step)
                 self.assertEqual(result.returncode, int(step[-1]))
                 self.assertEqual(self.p.status(), "FAILED")
-                self.assertIn("A", self.result())
-                self.assertEqual(self.report().read_text(), "A")
+                self.assertEqual(self.outputs(), before)
 
+    def test_failed_first_run_leaves_no_results(self):
+        self.assertEqual(self.p.process(stamp="A", FAIL_STEP="make_report").returncode, 7)
+        self.assertEqual({name.split("/")[0] for name in self.outputs()}, {"fmriprep", "mriqc"})
+        self.assertTrue(list((self.p.root / "work/previous/sub-T01").glob("*/failed/firstlevel/sub-T01")))
+
+    def test_scan_replaced_during_the_run_is_not_analysed(self):
+        self.ok(self.p.process(stamp="A"))
+        script = self.p.fakes / "mriqc.py"
+        script.write_text(script.read_text() + f"\nPath({str(self.bold)!r}).write_bytes(b'uploaded meanwhile')\n")
+        before = self.p.steps()
+        result = self.p.process("--reuse-preproc", stamp="B")
+        self.assertIn(f"{self.bold.name} has different content now", result.stderr)
+        self.assertEqual(self.p.status(), "FAILED")
+        self.assertEqual(set(self.p.steps()[len(before):]), set())
 
     def test_failed_fmriprep_leaves_the_earlier_results(self):
         self.ok(self.p.process(stamp="A"))
@@ -116,6 +143,180 @@ class Signals(ProcessSubject):
         self.assertEqual(self.p.output(self.bold)["stamp"], "A")
         self.assertIn("A", self.result())
         self.ok(self.p.process("--reuse-preproc", "--reuse-qc", stamp="C"))
+
+
+class Interrupted(ProcessSubject):
+    """Kills and signals at the worst moments. The files must tell the next start what to put back."""
+
+    def setUp(self):
+        super().setUp()
+        self.ok(self.p.process(stamp="A"))
+        self.before = self.outputs()
+
+    def undo(self):
+        """A start that refuses to work, after it has cleaned up."""
+        result = self.p.process("--reuse-preproc", FMRIPREP_VERSION="0")
+        self.assertIn("not 0", result.stderr)
+        return result.stdout
+
+    def stopped_at_move(self, number, how):
+        """A run that fails in step 7, and gets the signal `how` when it moves files for the `number`th time."""
+        self.p.shim("mv", '#!/usr/bin/env bash\necho >>"$PROJECT/moves"\n'
+                          'if (($(wc -l <"$PROJECT/moves") == STOP_AT)); then\n    kill -s "$STOP_WITH" "$PPID"\n'
+                          '    [[ $STOP_WITH == TERM ]] || exit\nfi\nexec /bin/mv "$@"\n')
+        (self.p.root / "moves").unlink(missing_ok=True)
+        return self.p.process("--reuse-preproc", "--reuse-qc", stamp="B", FAIL_STEP="make_report",
+                              STOP_AT=str(number), STOP_WITH=how)
+
+    def test_kill_while_files_are_moved(self):
+        # Moves 1-6 set the earlier results aside, 7-12 put the unfinished ones away, 13-18 bring the earlier ones back.
+        for number in (2, 4, 9, 13, 16):
+            with self.subTest(move=number):
+                self.assertEqual(self.stopped_at_move(number, "KILL").returncode, -signal.SIGKILL)
+                self.assertNotEqual(self.outputs(), self.before)
+                self.assertIn("the last run was killed", self.undo())
+                self.assertEqual(self.outputs(), self.before)
+
+    def test_signal_while_files_are_moved(self):
+        for number, code in ((3, 143), (8, 7), (15, 7)):  # nothing may interrupt the restoring itself
+            with self.subTest(move=number):
+                self.assertEqual(self.stopped_at_move(number, "TERM").returncode, code)
+                self.assertEqual(self.p.status(), "FAILED")
+                self.assertEqual(self.outputs(), self.before)
+
+    def test_signal_once_the_run_is_complete(self):
+        self.p.shim("rm", '#!/usr/bin/env bash\n[[ "$*" != *.unfinished ]] || kill -TERM "$PPID"\nexec /bin/rm "$@"\n')
+        self.ok(self.p.process("--reuse-preproc", "--reuse-qc", stamp="B"))
+        self.assertEqual((self.p.status(), self.report().read_text()), ("DONE", "B"))
+
+    def test_power_cut_during_the_analysis(self):
+        proc = self.p.start("--reuse-preproc", "--reuse-qc", STAMP="B", SLEEP_STEP="make_report")
+        self.p.asleep(proc)
+        self.p.power_cut(proc)
+        self.assertNotEqual(self.outputs(), self.before)
+        for stamp in "CDE":  # each replaces the results of the run before, and run B never becomes one of them
+            self.ok(self.p.process("--reuse-preproc", "--reuse-qc", stamp=stamp))
+            self.assertEqual(self.archived(), {"C": ["A"], "D": ["A", "C"], "E": ["C", "D"]}[stamp])
+
+    def test_power_cut_during_fmriprep(self):
+        proc = self.p.start("--reuse-qc", STAMP="B", SLEEP_AT="00_tasks:end")
+        self.p.asleep(proc)
+        self.p.power_cut(proc)
+        self.assertEqual(self.p.output(self.bold)["stamp"], "B")
+        self.ok(self.p.process("--reuse-preproc", "--reuse-qc", stamp="C"))  # without a run in between
+        self.assertEqual(self.p.output(self.bold)["stamp"], "A")
+
+    def test_step_of_a_killed_run_keeps_the_next_one_out(self):
+        proc = self.p.start("--reuse-preproc", "--reuse-qc", STAMP="B", SLEEP_STEP="make_report")
+        inside = self.p.asleep(proc)
+        proc.kill()
+        proc.wait()
+        self.assertIn("lsof", self.p.process("--reuse-preproc", "--reuse-qc", stamp="C").stderr)
+        for pid in inside:
+            os.kill(pid, signal.SIGKILL)
+        proc.communicate()  # they had its output open
+        self.undo()
+        self.assertEqual(self.outputs(), self.before)
+
+    def test_process_left_behind_does_not_keep_the_next_run_out(self):
+        script = self.p.fakes / "step.py"
+        script.write_text("import os, subprocess, sys\nleft = subprocess.Popen([sys.executable, '-c', 'import time; "
+                          "time.sleep(60)'], start_new_session=True, close_fds=False, stdout=subprocess.DEVNULL, "
+                          "stderr=subprocess.DEVNULL)\nprint(left.pid, file=open(os.environ['PROJECT'] + '/left', 'a'))\n"
+                          + script.read_text())
+        self.addCleanup(lambda: [os.kill(pid, signal.SIGKILL) for pid in left])
+        for stamp, fail in (("B", "make_report"), ("C", "")):
+            self.p.process("--reuse-preproc", "--reuse-qc", stamp=stamp, FAIL_STEP=fail)
+        left = [int(pid) for pid in (self.p.root / "left").read_text().split()]
+        self.assertEqual(self.p.alive(left), left)
+        self.assertEqual((self.p.status(), self.report().read_text()), ("DONE", "C"))
+
+
+class Lesion(ProcessSubject):
+    def setUp(self):
+        super().setUp()
+        self.anat = self.p.deriv / "lesion/sub-T01/anat"
+        self.ok(self.p.process("--lesion", stamp="A"))
+        self.before = self.outputs()
+
+    def used_mask(self):
+        return json.loads((self.p.main / ".lesion_registration.json").read_text())["mask_sha256"]
+
+    def test_failure_before_the_mask_is_used_brings_the_old_one_back(self):
+        result = self.p.process("--lesion", "--reuse-qc", stamp="B", FAIL_AT="00_tasks:end")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.outputs(), self.before)
+        self.ok(self.p.process("--reuse-preproc", "--reuse-qc", stamp="C"))
+
+    def test_full_disk_does_not_stop_the_restore(self):
+        for name in ("mv", "cp"):  # no room for the unfinished files, nor for copies of the earlier ones
+            self.p.shim(name, '#!/usr/bin/env bash\nfor to; do :; done\n'
+                              f'case $to in */failed/*|"$PROJECT"/derivatives/*) exit 1 ;; esac\nexec /bin/{name} "$@"\n')
+        self.assertNotEqual(self.p.process("--lesion", "--reuse-qc", stamp="B", FAIL_AT="00_tasks:end").returncode, 0)
+        self.assertEqual(self.outputs(), self.before)
+
+    def test_mask_stays_with_the_fmriprep_run_that_used_it(self):
+        mask = self.used_mask()
+        self.assertNotEqual(self.p.process("--lesion", "--reuse-qc", stamp="B", FAIL_STEP="firstlevel").returncode, 0)
+        self.assertNotEqual(self.used_mask(), mask)
+        self.assertEqual(self.p.output(self.bold)["stamp"], "B")
+        self.assertEqual(self.report().read_text(), "A")
+        self.ok(self.p.process("--reuse-preproc", "--reuse-qc", stamp="C"))
+
+    def test_existing_mask_is_used_without_a_flag(self):
+        steps = len(self.p.steps())
+        self.assertIn("Using the existing lesion mask", self.ok(self.p.process("--reuse-qc", stamp="B")))
+        self.assertIn("lesion_seg.metrics", self.p.steps()[steps:])
+        self.assertIsNotNone(self.used_mask())
+
+    def test_reviewed_mask_is_never_moved(self):
+        for name in ("mask.nii.gz", "metrics.json"):
+            (self.anat / f"sub-T01_space-T1w_desc-reviewed_{name}").write_bytes(
+                (self.anat / f"sub-T01_space-T1w_desc-nnunet_{name}").read_bytes())
+        reviewed = self.anat / "sub-T01_space-T1w_desc-reviewed_mask.nii.gz"
+        before, inode = self.outputs(), reviewed.stat().st_ino
+        for at in ("start", "end"):
+            self.assertNotEqual(self.p.process("--reuse-lesion", "--reuse-qc", stamp="B", FAIL_AT=f"00_tasks:{at}").returncode, 0)
+            self.assertEqual(self.outputs(), before)
+            self.assertEqual(reviewed.stat().st_ino, inode)
+
+    def test_power_cut_while_a_new_mask_is_made(self):
+        proc = self.p.start("--lesion", "--reuse-qc", STAMP="B", SLEEP_AT="00_tasks:start")
+        self.p.asleep(proc)
+        self.p.power_cut(proc)
+        self.assertNotEqual(self.outputs(), self.before)
+        self.p.process("--reuse-preproc", FMRIPREP_VERSION="0")
+        self.assertEqual(self.outputs(), self.before)
+
+    def test_fmriprep_finishes_after_the_script_was_killed(self):
+        script = self.p.fakes / "fmriprep.py"
+        script.write_text(script.read_text().replace("time.sleep(60)", "time.sleep(1)"))
+        proc = self.p.start("--lesion", "--reuse-qc", STAMP="B", SLEEP_AT="00_tasks:start")
+        self.p.asleep(proc)
+        proc.kill()
+        proc.communicate()  # until run_fmriprep.sh has finished as well
+        self.assertEqual(self.p.output(self.bold)["stamp"], "B")
+        self.ok(self.p.process("--reuse-preproc", "--reuse-qc", stamp="C"))
+
+
+class Folders(ProcessSubject):
+    def test_work_on_another_disk(self):
+        self.p.split_disks()
+        self.ok(self.p.process(stamp="A"))
+        before = self.outputs()
+        self.assertNotEqual(self.p.process("--reuse-qc", stamp="B", FAIL_AT="00_tasks:end").returncode, 0)
+        self.assertNotEqual(self.p.process("--reuse-preproc", "--reuse-qc", stamp="B", FAIL_STEP="make_report").returncode, 0)
+        self.assertEqual(self.outputs(), before)
+        self.ok(self.p.process("--reuse-qc", stamp="C"))
+        self.assertEqual((self.archived("derivatives/.set_aside/previous"), self.archived()), (["A"], []))
+
+    def test_participant_folder_that_is_a_link(self):
+        folder = self.p.raw / "sub-T01"
+        folder.rename(self.p.root / "elsewhere")
+        folder.symlink_to(self.p.root / "elsewhere")
+        self.ok(self.p.process("--fast", stamp="A"))
+        self.assertIn("firstlevel", self.p.steps())
+        self.assertIn("production", (self.p.root / "work/mriqc/sub-T01/tasks-T01.json").read_text())
 
 
 class RestOnly(ProcessSubject):

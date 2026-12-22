@@ -1,6 +1,7 @@
 """Syntax and behavioral tests for pipeline and viewer shell scripts."""
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -87,6 +88,26 @@ class ProcessSubjectTests(unittest.TestCase):
         res = self._run("--foreground", "NOSUCHSUB")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("sub-NOSUCHSUB", res.stderr)
+
+
+class StopTests(unittest.TestCase):
+    def test_process_that_ignores_term_is_killed(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = (f'source "{REPO}/code/config.sh"\nset -m\n'
+                      "bash -c 'trap \"\" TERM; echo ready; while :; do sleep 0.1; done' >\"$PROJECT/ready\" &\n"
+                      'until [[ -s "$PROJECT/ready" ]]; do sleep 0.05; done\nstop_tree $! 1\nwait $!\n')
+            res = subprocess.run(["bash", "-c", script], env={**os.environ, "PROJECT": root, "SOFTWARE": root},
+                                 capture_output=True, text=True, timeout=20)
+        self.assertEqual(res.returncode, 128 + 9, res.stderr)
+
+    def test_each_layer_waits_longer_than_the_one_it_stops(self):
+        """Otherwise the outer one kills the inner one while it puts the earlier outputs back."""
+        inner = re.search(r"for number in \(signal.SIGTERM, signal.SIGKILL\):\n\s+deadline = time.monotonic\(\) \+ (\d+)",
+                          (REPO / "code/preprocess.py").read_text())
+        fmriprep, pipeline = (re.search(r"stop_tree \S+ (\d+)", (REPO / "code" / name).read_text())
+                              for name in ("run_fmriprep.sh", "process_subject.sh"))
+        self.assertLess(2 * int(inner[1]) + 10, int(fmriprep[1]))
+        self.assertLess(int(fmriprep[1]) + 10, int(pipeline[1]))
 
 
 class SyncFromPcTests(unittest.TestCase):

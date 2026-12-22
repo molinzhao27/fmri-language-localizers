@@ -15,7 +15,7 @@
 # The subject must already be in $PROJECT/rawdata as BIDS (sub-<label>/ses-*/...).
 # Progress: $PROJECT/logs/sub-<label>_pipeline.log. Result: $PROJECT/derivatives/reports/sub-<label>.html
 # Last "===" line of the log and $PROJECT/logs/sub-<label>_status: DONE, DONE_REVIEW (complete, but a scientific
-# control failed), INCOMPLETE_QC (no MRIQC here) or FAILED (the earlier results are back in place).
+# control failed), INCOMPLETE_QC (no MRIQC here) or FAILED (the earlier results are back, or a WARNING says why not).
 # Re-running after a failure resumes: finished preprocessing steps are reused.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -53,7 +53,7 @@ sub=${1#sub-}
 [[ -d "$BIDS/sub-$sub" ]] || { echo "no $BIDS/sub-$sub" >&2; exit 1; }
 # Without task runs, only the resting-state analysis applies.
 has_tasks=0
-[[ -n "$(find "$BIDS/sub-$sub" -name '*_bold.nii.gz' ! -name '*_task-hcprest_*' | head -n 1)" ]] && has_tasks=1
+[[ -n "$(find "$BIDS/sub-$sub/" -name '*_bold.nii.gz' ! -name '*_task-hcprest_*' | head -n 1)" ]] && has_tasks=1
 if ((!has_tasks && ${#fast[@]})); then
     echo "ERROR: sub-$sub has only resting-state scans, which --fast skips. Run it without --fast." >&2
     exit 1
@@ -84,7 +84,7 @@ run_step() {
 on_signal() {
     trap '' INT TERM HUP
     echo "Received SIG$1; stopping the current step"
-    if ((in_step)); then stop_tree "${!:-}" 30; fi
+    if ((in_step)); then stop_tree "${!:-}" 60; fi  # longer than run_fmriprep.sh waits for preprocess.py
     exit "$2"
 }
 run_cohort() {
@@ -94,16 +94,16 @@ run_cohort() {
         "$@"
     fi
 }
+already_running() {
+    echo "sub-$sub is already being processed (PID $(cat "$pidfile" 2>/dev/null || echo unknown)); see $log" >&2
+    echo "If that process is gone, a step of a killed run is still working: lsof $lockfile" >&2
+    exit 1
+}
 
 # Re-launch detached in the background unless --foreground was passed
 if [[ "${_PIPELINE_CHILD:-}" != 1 ]]; then
     # Test the per-subject flock directly so a stale pidfile from an aborted run never blocks restarts.
-    if ! flock -n "$lockfile" true; then
-        active_pid=""
-        [[ -f "$pidfile" ]] && active_pid="$(cat "$pidfile" 2>/dev/null || true)"
-        echo "sub-$sub is already being processed${active_pid:+ (PID $active_pid)}; see $log" >&2
-        exit 1
-    fi
+    flock -n "$lockfile" true || already_running
     _PIPELINE_CHILD=1 nohup "$0" ${fast[@]+"${fast[@]}"} ${reuse[@]+"${reuse[@]}"} \
         ${reuse_qc[@]+"${reuse_qc[@]}"} ${lesion[@]+"${lesion[@]}"} "$sub" >>"$log" 2>&1 </dev/null &
     echo "started sub-$sub in the background (PID $!)"
@@ -115,13 +115,15 @@ fi
 step() { echo; echo "=== $(date '+%F %T') $*"; }
 # Hold an exclusive per-subject lock and back up prior outputs for rollback on failure
 exec 9>"$lockfile"
-flock -n 9 || { echo "sub-$sub already processing" >&2; exit 1; }
+flock -n 9 || already_running
 echo "$$" >"$pidfile"
-backup="$WORK/previous/sub-$sub/$(date +%Y%m%d-%H%M%S)-$$"
-mkdir -p "$backup"
+archives="$(python3 "$here/preprocess.py" aside-folder "$sub")"
+# This run's archive. Until the run has ended it contains .unfinished, which says "moved" once all of $managed is in
+# the archive, and .lesion once it has a copy of the lesion outputs.
+backup=""
 managed=("events/sub-$sub" "firstlevel/sub-$sub" "validation/sub-$sub" "rest/sub-$sub"
          "surface/sub-$sub" "reports/sub-$sub.html")
-started=()
+rolled_back=0
 active_lesion_info=""
 # Query active lesion mask: 0 = active mask found, 1 = no active mask, >1 = unexpected error (abort).
 check_active_lesion() {
@@ -143,12 +145,10 @@ check_active_lesion() {
 }
 filled() { [[ -d "$1" && -n "$(ls -A "$1")" ]]; }
 prune_previous_backups() {
-    local prev_dir="$WORK/previous/sub-$sub"
-    [[ -d "$prev_dir" ]] || return 0
     local dirs=() d
     while IFS= read -r d; do
         [[ -n "$d" && -d "$d" ]] && dirs+=("$d")
-    done < <(find "$prev_dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort)
+    done < <(find "$archives" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort)
     local count=${#dirs[@]} i name only_copy=""
     # --fast sets the full resting-state and surface results aside without making new ones.
     for name in rest surface; do
@@ -169,65 +169,90 @@ prune_previous_backups() {
 }
 # Lesion outputs: back up only generated files. A human-edited desc-reviewed_mask.nii.gz is never moved.
 lesion_dir="lesion/sub-$sub"
-lesion_backed=0
 lesion_generated() {
     [[ -d "$DERIV/$lesion_dir" ]] || return 0
     (cd "$DERIV" && find "$lesion_dir" -type f ! -name '*_desc-reviewed_mask.nii.gz')
 }
 backup_lesion() {
     local f
-    ((lesion_backed)) && return 0
+    mkdir -p "$backup/$lesion_dir"
     while IFS= read -r f; do
         mkdir -p "$backup/$(dirname "$f")"
         cp -p "$DERIV/$f" "$backup/$f"
     done < <(lesion_generated)
-    lesion_backed=1
+    touch "$backup/.lesion"  # the copy is complete
+}
+# Move an output of a failed run to failed/, or else delete it: the earlier results have to come back.
+put_away() {
+    [[ -e "$DERIV/$1" ]] || return 0
+    rm -rf "${backup:?}/failed/$1"
+    { mkdir -p "$backup/failed/$(dirname "$1")" && mv "$DERIV/$1" "$backup/failed/$1"; } || rm -rf "${DERIV:?}/$1"
 }
 restore_lesion() {
-    local f
+    local f failed=0
     while IFS= read -r f; do
-        [[ -n "$f" ]] || continue
-        mkdir -p "$backup/failed/$(dirname "$f")" || echo "WARNING: failed to create $backup/failed/$(dirname "$f")" >&2
-        mv "$DERIV/$f" "$backup/failed/$f" || echo "WARNING: failed to move $DERIV/$f to $backup/failed/$f" >&2
-    done < <(lesion_generated || true)
-    if [[ -d "$backup/$lesion_dir" ]]; then
-        while IFS= read -r f; do
-            [[ -n "$f" ]] || continue
-            mkdir -p "$DERIV/$(dirname "$f")" || echo "WARNING: failed to create $DERIV/$(dirname "$f")" >&2
-            cp -p "$backup/$f" "$DERIV/$f" || echo "WARNING: failed to restore $backup/$f to $DERIV/$f" >&2
-        done < <( (cd "$backup" && find "$lesion_dir" -type f) || true )
-    fi
+        put_away "$f" || failed=1
+    done < <(lesion_generated)
+    while IFS= read -r f; do  # linked, because a full disk has no room for a copy
+        mkdir -p "$DERIV/$(dirname "$f")"
+        ln "$backup/$f" "$DERIV/$f" 2>/dev/null || cp -p "$backup/$f" "$DERIV/$f" || failed=1
+    done < <(cd "$backup" && find "$lesion_dir" -type f)
+    return "$failed"
 }
+# Put back what the run of archive $backup had replaced. This goes only by the files that are there: the run, or this
+# function itself, may have been killed at any point.
+restore_outputs() {
+    local item failed=0
+    # If this run's fMRIPrep finished, its outputs stay, and so does the lesion mask they were made with.
+    if [[ -e "$backup/.lesion" && -z "$(find "$DERIV/fmriprep/sub-$sub/.preprocessing_manifest.json" \
+        -newer "$backup/.lesion" 2>/dev/null)" ]]; then
+        if restore_lesion; then rm -rf "${backup:?}"/{.lesion,lesion}; else failed=1; fi
+    fi
+    if [[ -s "$backup/.unfinished" ]]; then  # all earlier outputs are in the archive, so any others are new
+        rolled_back=1
+        for item in "${managed[@]}"; do put_away "$item" || return 1; done
+        : >"$backup/.unfinished"
+    fi
+    for item in "${managed[@]}"; do
+        [[ -e "$backup/$item" ]] || continue
+        rolled_back=1
+        { put_away "$item" && mv "$backup/$item" "$DERIV/$item"; } || failed=1
+    done
+    return "$failed"
+}
+# Bring back the earlier results after this run failed, or an earlier one was killed. preprocess.py does so for its own.
+undo() {
+    local marker failed=0
+    python3 "$here/preprocess.py" restore "$sub" || failed=1
+    for marker in "$archives"/*/.unfinished; do
+        [[ -e "$marker" ]] || continue
+        backup="$(dirname "$marker")"
+        if restore_outputs; then rm -f "$marker" "$backup/.lesion"; else failed=1; fi
+        drop_empty
+    done
+    return "$failed"
+}
+# An archive without anything in it (the run failed early) must not push out an older one.
+drop_empty() { find "$backup" -depth -type d -empty -delete 2>/dev/null || true; }
 # On failure, restore backed-up subject outputs and rebuild cohort tables
 finish() {
-    local rc=$? item
+    local rc=$?
     set +e
     trap - EXIT
     trap '' INT TERM HUP  # nothing may interrupt putting the earlier outputs back
     if ((rc)); then
-        echo FAILED > "$LOGS/sub-${sub}_status" || true
         step "FAILED (exit $rc). Restoring previous subject outputs."
-        if ((lesion_backed)); then
-            restore_lesion || echo "WARNING: restore_lesion encountered errors" >&2
-        fi
-        for item in ${started[@]+"${started[@]}"}; do
-            if [[ -e "$DERIV/$item" ]]; then
-                mkdir -p "$backup/failed/$(dirname "$item")" || echo "WARNING: failed to create $backup/failed/$(dirname "$item")" >&2
-                mv "$DERIV/$item" "$backup/failed/$item" || echo "WARNING: failed to move $DERIV/$item to $backup/failed/$item" >&2
-            fi
-            if [[ -e "$backup/$item" ]]; then
-                mkdir -p "$DERIV/$(dirname "$item")" || echo "WARNING: failed to create $DERIV/$(dirname "$item")" >&2
-                mv "$backup/$item" "$DERIV/$item" || echo "WARNING: failed to restore $backup/$item to $DERIV/$item" >&2
-            fi
-        done
-        if ((${#started[@]})); then
+        undo || echo "WARNING: not all earlier results are back in place, see above. The next start tries again." >&2
+        if ((rolled_back)); then
             run_cohort python3 "$here/group_tables.py" || echo "WARNING: group_tables.py failed during rollback" >&2
             run_cohort python3 -c 'import sys;sys.path.insert(0,sys.argv[1]);import make_report;make_report.viewer_page()' "$here" \
                 || echo "WARNING: make_report.viewer_page() failed during rollback" >&2
         fi
+        echo FAILED >"$LOGS/sub-${sub}_status"
     fi
-    rmdir "$backup" 2>/dev/null  # empty if it failed early. It must not push out an older archive.
-    rm -f "$pidfile" || true
+    drop_empty
+    rm -f "$pidfile"
+    flock -u 9  # a process that a step left behind would keep it locked
     exit "$rc"
 }
 trap finish EXIT
@@ -237,6 +262,12 @@ trap 'on_signal HUP 129' HUP
 echo RUNNING >"$LOGS/sub-${sub}_status"
 flags=(${fast[@]+"${fast[@]}"} ${reuse[@]+"${reuse[@]}"} ${reuse_qc[@]+"${reuse_qc[@]}"} ${lesion[@]+"${lesion[@]}"})
 step "START sub-$sub${flags[*]+ ${flags[*]}}"
+
+if compgen -G "$archives/*/.unfinished" >/dev/null; then echo "NOTE: the last run was killed. It is undone first."; fi
+undo
+backup="$archives/$(date +%Y%m%d-%H%M%S)-$$"
+mkdir -p "$backup"
+touch "$backup/.unfinished"
 
 python3 "$here/preprocess.py" plan "$sub" > "$LOGS/sub-${sub}_plan.json"
 # Refuse outputs that cannot be reused now, not after hours of work.
@@ -281,7 +312,6 @@ step "2/7 preprocessing and run inventory"
 if ((!${#reuse[@]})); then run_step "$here/run_fmriprep.sh" ${fast[@]+"${fast[@]}"} "$sub"; fi
 run_step python3 "$here/preprocess.py" verify "$sub" ${fast[@]+"${fast[@]}"}
 if ((!${#fast[@]})) && check_active_lesion; then
-    backup_lesion
     run_step image_python "$here/lesion_seg.py" project "$sub"
 fi
 if ((${#fast[@]})); then
@@ -294,12 +324,10 @@ if ((${#fast[@]})); then
     fi
 fi
 for item in "${managed[@]}"; do
-    if [[ -e "$DERIV/$item" ]]; then
-        mkdir -p "$backup/$(dirname "$item")"
-        mv "$DERIV/$item" "$backup/$item"
-    fi
-    started+=("$item")
+    mkdir -p "$backup/$(dirname "$item")" "$backup/failed/$(dirname "$item")"  # a full disk may have no room later
+    if [[ -e "$DERIV/$item" ]]; then mv "$DERIV/$item" "$backup/$item"; fi
 done
+echo moved >"$backup/.unfinished"
 # Preserve previous audit_* archives inside the fresh validation directory
 if [[ -d "$backup/validation/sub-$sub" ]]; then
     mkdir -p "$DERIV/validation/sub-$sub"
@@ -356,6 +384,9 @@ elif ((verify_rc)); then
     exit "$verify_rc"
 fi
 run_step run_cohort python3 "$here/group_tables.py"
+trap '' INT TERM HUP  # the run is complete, and being stopped now would not undo it
 echo "$status" >"$LOGS/sub-${sub}_status"
+rm "$backup/.unfinished"
+rm -f "$backup/.lesion"
 prune_previous_backups
 step "$status: $DERIV/reports/sub-$sub.html"

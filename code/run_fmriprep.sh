@@ -68,9 +68,9 @@ cleanup_children() {
     local sig=$1 rc=$2 pid stopping=()
     trap '' INT TERM HUP
     echo "Received SIG${sig}; terminating ${#pids[@]} fMRIPrep worker(s)..." >&2
-    # preprocess.py gives fMRIPrep 10 seconds to end and then puts the earlier outputs back
+    # preprocess.py needs up to 20 seconds to end fMRIPrep and then puts the earlier outputs back
     for pid in ${pids[@]+"${pids[@]}"}; do
-        stop_tree "$pid" 20 &
+        stop_tree "$pid" 40 &
         stopping+=("$!")
     done
     wait ${stopping[@]+"${stopping[@]}"} ${pids[@]+"${pids[@]}"} 2>/dev/null || true

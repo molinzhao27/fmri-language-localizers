@@ -176,8 +176,9 @@ code/run_lesion_seg.sh P001 --device cpu       # inference only (adds --nv when 
 python3 code/lesion_seg.py run P001 --dry-run  # print the exact nnU-Net commands and model problems
 ```
 
-With `--lesion`, `process_subject.sh` backs up only generated lesion files. It restores them if any
-later step fails. It never moves, deletes or rolls back a `desc-reviewed_mask.nii.gz` file. When a
+With `--lesion`, `process_subject.sh` backs up only generated lesion files. It restores them if a
+later step fails, unless fMRIPrep has already finished with the new mask: then both stay, so that they
+match for `--reuse-preproc`. It never moves, deletes or rolls back a `desc-reviewed_mask.nii.gz` file. When a
 mask already exists, every run refreshes its metrics. Full runs (without `--fast`) also regenerate
 the fsnative projection after fMRIPrep.
 

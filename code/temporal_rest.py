@@ -39,8 +39,6 @@ def _startup_frames(path, n_trs):
             flagged = np.flatnonzero((conf[nss].to_numpy() > 0).any(axis=1))
             if flagged.size:
                 n_drop = max(n_drop, int(flagged[-1]) + 1)
-    if n_trs <= n_drop:
-        raise ValueError(f"Rest scan {path.name} has too few frames ({n_trs} <= {n_drop})")
     return n_drop
 
 
@@ -55,11 +53,43 @@ def _valid_vertices(data, cortex, lesion=None):
     return ref & (m > 0.4 * np.median(m[ref])) & (data.std(axis=1) > 1e-8)
 
 
-def resample_series(y, src_tr, dst_tr):
-    """Polyphase-resample (n_trs, n_sites) from src_tr to dst_tr with bounded filter order & edge trim."""
+def _rate(src_tr, dst_tr):
+    """(up, down, frames to trim at each edge) for resampling from src_tr to dst_tr."""
     rate = Fraction(src_tr / dst_tr).limit_denominator(100)
     up, down = rate.numerator, rate.denominator
-    trim = max(10, int(np.ceil(10 * max(up, down) / down)))
+    return up, down, max(10, int(np.ceil(10 * max(up, down) / down)))
+
+
+def usable_scans(sub, scans, designs):
+    """The scans that are also in the resting-state maps and long enough for at least one task run."""
+    table = rs.OUT / f"sub-{sub}" / f"sub-{sub}_rest_runs.tsv"
+    reasons = {}
+    if table.is_file():
+        runs = pd.read_csv(table, sep="\t", keep_default_na=False)
+        if "status" in runs:
+            reasons = {r.run: r.note for r in runs[runs.status == "skipped"].itertuples()}
+    usable = []
+    for scan in scans:
+        name = scan[0].name.split("_hemi-")[0]
+        reason = reasons.get(name)
+        if reason is None:
+            src_tr, n = rs.run_tr(scan[0]), len(nib.load(scan[0]).darrays)
+            n -= _startup_frames(scan[0], n)
+            fits = False
+            for runs in designs.values():
+                up, down, trim = _rate(src_tr, round(runs[0].tr, 3))
+                fits |= n > 0 and -(-n * up // down) - 2 * trim >= min(r.n for r in runs)
+            reason = None if fits else "shorter than every task run"
+        if reason is None:
+            usable.append(scan)
+        else:
+            print(f"NOTE: the rest challenge leaves out {name}: {reason}", flush=True)
+    return usable
+
+
+def resample_series(y, src_tr, dst_tr):
+    """Polyphase-resample (n_trs, n_sites) from src_tr to dst_tr with bounded filter order & edge trim."""
+    up, down, trim = _rate(src_tr, dst_tr)
     out = resample_poly(y, up, down, axis=0, padtype="line")
     if len(out) <= 2 * trim:
         raise ValueError(f"Resampled rest series too short ({len(out)} <= {2 * trim})")
@@ -72,6 +102,8 @@ def _extract_psc(path, cortex, lesion, kernel, ids):
     data = np.column_stack([a.data for a in img.darrays]).astype(float)
     del img
     n_drop = _startup_frames(path, data.shape[1])
+    if data.shape[1] <= n_drop:
+        raise ValueError(f"Rest scan {path.name} has too few frames ({data.shape[1]} <= {n_drop})")
     data = data[:, n_drop:]
     valid = _valid_vertices(data, cortex, lesion)
     if ids is None:
@@ -134,6 +166,10 @@ def run(sub):
         if task_runs:
             designs[task] = task_runs
     if not designs:
+        return
+    scans = usable_scans(sub, scans, designs)
+    if not scans:
+        print(f"NOTE: sub-{sub} has no usable resting scan, so there is no rest challenge", flush=True)
         return
     deriv = fl.ROOT / "derivatives"
     kernels = {h: sg.smoother(sub, h, fl.SMOOTHING_FWHM) for h in "LR"}

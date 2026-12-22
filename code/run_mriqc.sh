@@ -51,7 +51,7 @@ for sub in ${subs[@]+"${subs[@]}"}; do
         else
             t=${file##*_task-}; tasks+=("${t%%_*}")
         fi
-    done < <(find "$BIDS/sub-$sub" -name '*_bold.nii.gz' | sort)
+    done < <(find "$BIDS/sub-$sub/" -name '*_bold.nii.gz' | sort)
     if ((${#tasks[@]})); then
         mkdir -p "$work_dir"
         filter="$work_dir/tasks-$sub.json"

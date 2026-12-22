@@ -186,6 +186,16 @@ class Runs(Participant):
         with self.assertRaises(FileNotFoundError):
             self.verify()
 
+    def test_preprocessing_must_match_its_record_and_the_plan(self):
+        self.task_run()
+        self.analyse()
+        for check in (prep.check_manifest, prep.verify):
+            check.side_effect = ValueError("refused")
+            with self.assertRaisesRegex(ValueError, "refused"):
+                self.verify()
+            check.side_effect = None
+        self.verify()
+
     def test_every_task_run_excluded_and_no_rest(self):
         self.dropped[self.task_run()] = ["cut short"]
         self.analyse()
@@ -397,6 +407,39 @@ class RestOnly(Participant):
     def test_fast_has_nothing_to_verify(self):
         with self.assertRaisesRegex(ValueError, "usable"):
             self.verify(fast=True)
+
+    def test_no_usable_run_beside_tasks(self):
+        """The resting-state maps are left out, and nothing may look as if there were any."""
+        for path in [*self.rest.glob("*"), *self.surf.glob("*")]:
+            path.unlink()
+        rows = dict(run=self.runs, status="skipped", note="More than 30% censored")
+        table = self.rest / f"sub-{SUB}_rest_runs.tsv"
+        tsv(table, rows)
+        self.signal[:] = 1
+        self.viewer([])
+
+        def check(tasks=("production",)):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                co.check_rest(SUB, sorted(self.p.raw.rglob("*_bold.nii.gz")), tasks, True)
+                co.verify_viewer(SUB, {})
+            return out.getvalue()
+
+        self.assertRegex(check(), "NOTE.*run-01.*More than 30% censored")
+        with self.assertRaisesRegex(ValueError, "no usable resting run"):
+            check(tasks=())
+        for old in (self.rest / f"sub-{SUB}_rest_summary.tsv", self.surf / f"sub-{SUB}_seed-ifg_R_surface.png"):
+            old.write_text("from an earlier run")
+            with self.assertRaisesRegex(ValueError, old.name):
+                check()
+            old.unlink()
+        self.viewer(["ifg_R"])
+        with self.assertRaisesRegex(ValueError, "do not exist"):
+            check()
+        self.viewer([])
+        for change in (dict(note=""), dict(status="lost")):
+            tsv(table, {**rows, **change})
+            with self.assertRaisesRegex(ValueError, "reason"):
+                check()
 
 
 if __name__ == "__main__":

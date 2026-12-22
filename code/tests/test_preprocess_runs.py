@@ -1,5 +1,8 @@
 """Re-running preprocessing: nothing stale may survive, and reuse needs a matching completion record."""
 
+import contextlib
+import errno
+import io
 import json
 import os
 import shutil
@@ -41,6 +44,16 @@ class PreprocessCase(unittest.TestCase):
         """Make the subject look as if an older pipeline version had processed it."""
         (self.p.main / prep.MANIFEST).unlink()
         (self.p.deriv / prep.FREESURFER / f".sub-{self.p.sub}_anatomy.json").unlink()
+
+    @contextlib.contextmanager
+    def inside(self):
+        """preprocess.py working on this project in the test's own process."""
+        with patch.object(prep, "RAW", self.p.raw), patch.object(prep, "DERIV", self.p.deriv), \
+                patch.object(prep, "ROOT", self.p.root), contextlib.redirect_stdout(io.StringIO()):
+            yield
+
+    def outputs(self):
+        return {str(f.relative_to(self.p.deriv)): f.read_bytes() for f in self.p.deriv.rglob("*") if f.is_file()}
 
 
 class Rerun(PreprocessCase):
@@ -132,7 +145,8 @@ class Rerun(PreprocessCase):
         self.p.t1w()
         bold = self.p.bold()
         self.ok(self.p.preprocess("run", stamp="A"))
-        for step, expected in (("_move", "A"), ("discard", "B")):  # before the new run, and once it is complete
+        # Before the new run, after it crashed, and once it is complete.
+        for step, crash, expected in (("_move", "", "A"), ("_put_away", "00_tasks:end", "A"), ("discard", "", "B")):
             with self.subTest(step):
                 stop = ("import os, signal, sys, preprocess as p\n"
                         f"original = p.Previous.{step}\n"
@@ -144,7 +158,7 @@ class Rerun(PreprocessCase):
                         "p.main(sys.argv[1:])")
                 command = self.p.command("run")
                 command[1:2] = ["-c", stop]
-                done = subprocess.run(command, env={**self.p.env, "STAMP": "B", "PYTHONPATH": str(CODE)},
+                done = subprocess.run(command, env={**self.p.env, "STAMP": "B", "PYTHONPATH": str(CODE), "FAIL_AT": crash},
                                       capture_output=True, text=True)
                 self.assertEqual(done.returncode, 143, done.stderr)
                 for command in ("verify", "adopt"):  # adopt also tidies up after a killed run
@@ -152,17 +166,144 @@ class Rerun(PreprocessCase):
                     self.assertEqual(self.p.output(bold)["stamp"], expected)
 
     def test_killed_run_is_undone_by_the_next_command(self):
-        bolds, proc, inside = self.sleeping_run()
-        self.refused(self.p.preprocess("run"), "in use")
-        proc.kill()
-        proc.wait()
-        for pid in inside:
-            os.kill(pid, signal.SIGKILL)
-        self.assertEqual(self.p.output(bolds[0])["stamp"], "B")
-        self.refused(self.p.preprocess("verify"), "no completion record")
-        self.assertIn("matching record", self.ok(self.p.preprocess("adopt")))  # it puts run A back first
-        self.assertEqual([self.p.output(b)["stamp"] for b in bolds], ["A", "A"])
+        for command in ("adopt", "restore", "run"):
+            with self.subTest(command):
+                self.setUp()
+                bolds, proc, inside = self.sleeping_run()
+                self.refused(self.p.preprocess("run"), "in use")
+                proc.kill()
+                proc.wait()
+                # Its fMRIPrep goes on writing, so nobody may put the earlier outputs back yet.
+                self.refused(self.p.preprocess(command), "in use", "lsof")
+                for pid in inside:
+                    os.kill(pid, signal.SIGKILL)
+                self.assertEqual(self.p.output(bolds[0])["stamp"], "B")
+                self.refused(self.p.preprocess("verify"), "no completion record")
+                self.assertIn("killed", self.ok(self.p.preprocess(command, stamp="C")))
+                stamp = "C" if command == "run" else "A"
+                self.assertEqual([self.p.output(b)["stamp"] for b in bolds], [stamp, stamp])
+                self.ok(self.p.preprocess("verify"))
+
+    def test_kill_at_any_moment_can_be_undone(self):
+        """Including another one while the first is being undone."""
+        self.p.t1w()
+        self.p.bold()
+        self.p.bold("hcprest")
+        self.ok(self.p.preprocess("run", stamp="A"))
+        before = self.outputs()
+
+        def failing_run():
+            previous = prep.Previous(self.p.sub)
+            previous.set_aside()
+            self.write(self.p.main / "ses-01/func/new.nii.gz")
+            previous.set_aside_surfaces({"T1w": "other"}, None)
+            self.write(self.p.deriv / prep.FREESURFER / f"sub-{self.p.sub}/surf/new.pial")
+            prep.write_record(prep.surfaces_record(self.p.sub), {"T1w": "other"})
+            previous.restore()
+
+        def survives(action, moment):
+            """Do `action` in a process that dies right before its change number `moment` to the disk."""
+            pid = os.fork()
+            if pid:
+                code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+                self.assertIn(code, (0, -signal.SIGKILL))
+                return code == 0
+            try:
+                changes = iter(range(moment))
+
+                def deadly(change):
+                    def changed(*args, **kwargs):
+                        if next(changes, None) is None:
+                            os.kill(os.getpid(), signal.SIGKILL)
+                        return change(*args, **kwargs)
+                    return changed
+
+                for owner, name in ((os, "rename"), (os, "unlink"), (os, "rmdir"), (Path, "touch"), (Path, "write_text")):
+                    setattr(owner, name, deadly(getattr(owner, name)))
+                action()
+                os._exit(0)
+            finally:
+                os._exit(1)
+
+        with self.inside():
+            for moment in range(200):
+                done = survives(failing_run, moment)
+                for again in (moment % 9, 1000):
+                    survives(lambda: prep.Previous(self.p.sub), again)
+                self.assertEqual(self.outputs(), before, f"killed before change {moment}")
+                if done:
+                    break
+        self.assertTrue(done)
+        self.assertGreater(moment, 20)
+
+    @staticmethod
+    def write(path, text="B"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def test_full_disk_does_not_stop_the_restore(self):
+        self.p.t1w()
+        self.p.bold()
+        self.ok(self.p.preprocess("run", stamp="A"))
+        before = self.outputs()
+        failed = self.p.root / f"work/previous_fmriprep/sub-{self.p.sub}/failed"
+        real_rename = os.rename
+
+        def no_space(path, *args, exist_ok=False, **kwargs):
+            if not (exist_ok and path.is_dir()):
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(path))
+
+        def no_room_in_failed(source, target):
+            if failed in Path(target).parents:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(target))
+            real_rename(source, target)
+
+        for name, full in (("folders", patch.object(Path, "mkdir", no_space)),
+                           ("files", patch.object(os, "rename", no_room_in_failed))):
+            with self.subTest(name), self.inside():
+                previous = prep.Previous(self.p.sub)
+                previous.set_aside()
+                self.write(self.p.main / "ses-01/func/new.nii.gz")
+                with full:
+                    previous.restore()
+                previous.lock.close()
+                self.assertEqual(self.outputs(), before)
+                # Their folders were made beforehand, so the unfinished outputs only go if nothing can move there.
+                self.assertEqual((failed / f"fmriprep/sub-{self.p.sub}/ses-01/func/new.nii.gz").exists(), name == "folders")
+
+    def test_work_on_another_disk(self):
+        self.p.t1w()
+        bold = self.p.bold()
+        self.p.split_disks()
+        self.ok(self.p.preprocess("run", stamp="A"))
+        before = self.outputs()
+        self.assertNotEqual(self.p.preprocess("run", stamp="B", FAIL_AT="00_tasks:end").returncode, 0)
+        self.assertEqual({k: v for k, v in self.outputs().items() if k in before}, before)
+        self.assertTrue((self.p.deriv / ".set_aside/previous_fmriprep").is_dir())
+        self.assertFalse((self.p.root / "work/previous_fmriprep").exists())
         self.ok(self.p.preprocess("verify"))
+        self.ok(self.p.preprocess("run", stamp="C"))
+        self.assertEqual(self.p.output(bold)["stamp"], "C")
+
+    def test_process_left_behind_by_fmriprep(self):
+        """One in its group is ended. One that got away must not keep the subject locked."""
+        self.p.t1w()
+        self.p.bold()
+        script = self.p.fakes / "fmriprep.py"
+        original = script.read_text()
+        for ending in ("", "\nsys.exit('crash')"):
+            with self.subTest(ending=ending):
+                script.write_text(original + "\nimport subprocess\nleft = [subprocess.Popen([sys.executable, '-c', "
+                                  "'import time; time.sleep(60)'], start_new_session=away, close_fds=False).pid "
+                                  "for away in (False, True)]\nPath(os.environ['PROJECT'], 'left').write_text(' '.join("
+                                  f"map(str, left)))\n{ending}")
+                result = self.p.preprocess("run", stamp="A")
+                self.assertEqual(result.returncode != 0, bool(ending), result.stderr)
+                grouped, away = map(int, (self.p.root / "left").read_text().split())
+                self.addCleanup(os.kill, away, signal.SIGKILL)
+                self.assertEqual(self.p.alive([grouped, away]), [away])
+                script.write_text(original)
+                self.ok(self.p.preprocess("run", stamp="B"))
 
     def test_reference_moving_to_another_session_replaces_the_anatomy(self):
         first = self.p.t1w("01")
@@ -183,23 +324,88 @@ class Rerun(PreprocessCase):
         self.assertEqual(json.loads(annot.read_text())["stamp"], "C")
         self.assertTrue(self.in_work("ses-01/anat/*"))
 
+    def surfaces(self):
+        """The run whose surfaces are in use."""
+        annot = self.p.deriv / prep.FREESURFER / f"sub-{self.p.sub}/label/lh.aparc.annot"
+        return json.loads(annot.read_text())["stamp"]
+
+    def unproven(self):
+        return " ".join(json.loads((self.p.main / prep.MANIFEST).read_text())["unproven"])
+
     def test_replaced_t1w_replaces_older_surfaces(self):
+        self.p.t1w()
+        self.p.bold()
+        self.ok(self.p.preprocess("run", stamp="A"))
+        self.p.t1w(tag="other")
+        self.assertNotEqual(self.p.preprocess("run", stamp="C", FAIL_AT="00_tasks:end").returncode, 0)
+        self.assertEqual(self.surfaces(), "A")  # all or nothing
+        self.assertIn("surfaces are made again", self.ok(self.p.preprocess("run", stamp="D")))
+        self.assertEqual(self.surfaces(), "C")  # what run C reconstructed from this T1w saves run D hours
+        self.assertFalse(self.in_work("*.annot"))
+
+    def test_surfaces_without_a_record_are_judged_by_what_fmriprep_read(self):
         t1w = self.p.t1w()
         self.p.bold()
         self.ok(self.p.preprocess("run", stamp="A"))
-        surfaces = self.p.deriv / prep.FREESURFER / f"sub-{self.p.sub}"
-        self.forget()  # nothing says which T1w they were made from
-        os.utime(t1w, (0, 0))
-        self.assertIn("Not proven: which T1w", self.ok(self.p.preprocess("run", stamp="B")))
-        self.assertEqual(json.loads((surfaces / "label/lh.aparc.annot").read_text())["stamp"], "A")
+        self.forget()
+        content = t1w.read_bytes()
+        t1w.unlink()
+        t1w.write_bytes(content)  # uploaded again: the same scan with a newer time
+        self.assertNotIn("FreeSurfer", self.ok(self.p.preprocess("adopt")))
+        self.forget()
+        self.assertNotIn("FreeSurfer", self.ok(self.p.preprocess("run", stamp="B")).replace("sourcedata", ""))
+        self.assertEqual((self.surfaces(), self.unproven()), ("A", ""))
         self.forget()
         self.p.t1w(tag="other")
-        self.assertNotEqual(self.p.preprocess("run", stamp="C", FAIL_AT="00_tasks:end").returncode, 0)
-        self.assertEqual(json.loads((surfaces / "label/lh.aparc.annot").read_text())["stamp"], "A")  # all or nothing
-        self.assertIn("surfaces are made again", self.ok(self.p.preprocess("run", stamp="D")))
-        # What run C reconstructed from this T1w saves run D hours.
-        self.assertEqual(json.loads((surfaces / "label/lh.aparc.annot").read_text())["stamp"], "C")
+        os.utime(t1w, (0, 0))  # another scan with an older time
+        self.refused(self.p.preprocess("adopt"), "surfaces belong to another T1w")
+        self.assertIn("surfaces are made again", self.ok(self.p.preprocess("run", stamp="C")))
+        self.assertEqual((self.surfaces(), self.unproven()), ("C", ""))
         self.assertFalse(self.in_work("*.annot"))
+        self.forget()
+        self.p.t1w(tag="third")
+        self.ok(self.p.preprocess("adopt", "--force"))
+        self.assertIn("Not proven: that the FreeSurfer surfaces belong to this T1w (forced)",
+                      self.ok(self.p.preprocess("run", stamp="D")))
+
+    def test_assumption_about_the_surfaces_is_not_forgotten(self):
+        t1w = self.p.t1w()
+        self.p.bold()
+        self.ok(self.p.preprocess("run", stamp="A"))
+        self.forget()
+        shutil.rmtree(self.p.root / "work/passes")
+        os.utime(t1w, (0, 0))
+        for stamp in "BC":
+            self.assertIn("Not proven: which T1w", self.ok(self.p.preprocess("run", stamp=stamp)))
+            self.assertEqual(self.surfaces(), "A")
+            self.assertIn("which T1w", self.unproven())
+        self.assertIn("which T1w", self.ok(self.p.preprocess("verify")))
+        (self.p.main / prep.MANIFEST).unlink()
+        self.assertIn("NOT PROVEN: which T1w", self.ok(self.p.preprocess("adopt")))
+        self.assertIn("Not proven: which T1w", self.ok(self.p.preprocess("run", stamp="D")))
+
+    def test_surfaces_replaced_on_a_guess_are_kept(self):
+        t1w = self.p.t1w()
+        self.p.bold()
+        for case in ("no processing view", "scan edited in place"):
+            with self.subTest(case):
+                shutil.rmtree(self.p.deriv, ignore_errors=True)
+                shutil.rmtree(self.p.root / "work", ignore_errors=True)
+                self.ok(self.p.preprocess("run", stamp="A"))
+                edit = self.p.deriv / prep.FREESURFER / f"sub-{self.p.sub}/mri/brainmask.mgz"
+                edit.write_text("edited by hand")
+                self.forget()
+                if case == "no processing view":
+                    shutil.rmtree(self.p.root / "work/passes")
+                os.utime(t1w)  # also what an edit in place looks like, which reaches the hard link in the view
+                self.refused(self.p.preprocess("adopt"), "seem to belong to another T1w")
+                for stamp in "BC":  # the next run cleans up as well
+                    time.sleep(1)  # each run names the folder for what it kept by the second
+                    self.assertIn("Not proven: that the FreeSurfer surfaces are of another T1w",
+                                  self.ok(self.p.preprocess("run", stamp=stamp)))
+                    self.assertEqual((self.surfaces(), self.unproven()), ("B", ""))
+                    self.assertEqual([f.read_text() for f in self.in_work("brainmask.mgz")], ["edited by hand"])
+                    self.assertEqual(len(self.in_work("*.annot")), 2)  # also what the new surfaces have replaced
 
     def test_verify_rejects_anatomy_of_another_session(self):
         self.p.t1w("01")
@@ -277,10 +483,35 @@ class Reuse(PreprocessCase):
         self.refused(self.p.preprocess("verify"), conf.name)
 
     def test_unchanged_images_are_not_hashed_again(self):
-        with patch.object(prep, "RAW", self.p.raw), patch.object(prep, "DERIV", self.p.deriv), \
-                patch.object(prep, "ROOT", self.p.root), patch.object(prep, "digest") as digest:
+        with self.inside(), patch.object(prep, "digest") as digest:
             prep.check_manifest(self.p.sub, prep.plan(self.p.sub))
             digest.assert_not_called()
+
+    def test_damaged_records_count_as_missing(self):
+        """A power cut can leave a file empty whose name was already on the disk."""
+        manifest = self.p.main / prep.MANIFEST
+        surfaces = self.p.deriv / prep.FREESURFER / f".sub-{self.p.sub}_anatomy.json"
+        for damage in ("", manifest.read_text()[:100]):
+            with self.subTest(size=len(damage)):
+                manifest.write_text(damage)
+                self.refused(self.p.preprocess("verify"), f"{manifest} is empty or damaged", "no completion record")
+                self.assertIn(f"{manifest} is empty or damaged", self.ok(self.p.preprocess("adopt")))
+                self.ok(self.p.preprocess("verify"))
+                for path in (manifest, surfaces):
+                    path.write_text(damage)
+                out = self.ok(self.p.preprocess("run", stamp="B"))
+                for path in (manifest, surfaces):
+                    self.assertIn(f"{path} is empty or damaged", out)
+                self.ok(self.p.preprocess("verify"))
+
+    def test_records_are_replaced_in_one_step(self):
+        path = self.p.root / "record.json"
+        prep.write_record(path, {"n": 1})
+        with patch.object(prep.os, "fsync", side_effect=OSError("power cut")), self.assertRaises(OSError):
+            prep.write_record(path, {"n": 2})
+        self.assertEqual(prep.read_record(path), {"n": 1})
+        prep.write_record(path, {"n": 2})
+        self.assertEqual(prep.read_record(path), {"n": 2})
 
     def test_rawdata_changing_during_the_run_is_not_recorded(self):
         script = self.p.fakes / "fmriprep.py"
@@ -358,6 +589,11 @@ class QcReuse(PreprocessCase):
         self.refused(self.p.preprocess("check-qc"), bold.name)
         self.p.bold()
         self.ok(self.p.preprocess("check-qc"))
+        result = next(out.rglob("*_bold.json"))
+        text = result.read_text()
+        result.write_text("")
+        self.refused(self.p.preprocess("check-qc"), f"{result} is empty or damaged", bold.name)
+        result.write_text(text)
         new = self.p.bold(run="02")
         self.refused(self.p.preprocess("check-qc"), new.name)
 

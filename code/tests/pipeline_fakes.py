@@ -4,13 +4,17 @@ The stand-ins write small text files whose content says which attempt (STAMP), f
 so a test can tell a fresh output from a leftover one.
 """
 
+import contextlib
 import gzip
 import json
 import os
+import shutil
+import signal
 import struct
 import subprocess
 import sys
 import time
+import unittest
 from pathlib import Path
 
 CODE = Path(__file__).resolve().parents[1]
@@ -119,6 +123,12 @@ def put(rel, text=stamp):
 
 if name == "make_report":
     put(f"reports/sub-{sub}.html")
+if name == "shift_events":
+    put(f"events/sub-{sub}/events.tsv")
+if name == "check_outputs.record":
+    put(f"validation/sub-{sub}/inventory.tsv")
+if name == "lesion_seg.metrics":
+    put(f"lesion/sub-{sub}/anat/sub-{sub}_desc-lesion_qc.png")
 if name == "firstlevel":
     put(f"firstlevel/sub-{sub}/sub-{sub}_summary.tsv", f"subject\ttask\n{sub}\t{stamp}\n")
 if name == "surface_report":
@@ -134,9 +144,49 @@ if fail == name:
     sys.exit(int(code or 7))
 '''
 
+# Stands in for lesion_seg.py run in the nnU-Net image: a mask on the T1w's grid that depends on STAMP, and its metrics.
+FAKE_LESION = r'''
+import gzip, hashlib, json, os
+from pathlib import Path
+
+root = Path(os.environ["PROJECT"])
+t1w = sorted(root.glob("rawdata/sub-*/**/anat/*_T1w.nii.gz"))[0]
+sub = t1w.name.split("_")[0]
+image = bytearray(gzip.decompress(t1w.read_bytes()))
+image[400:440] = os.environ["STAMP"].encode().ljust(40)
+stem = root / f"derivatives/lesion/{sub}/anat/{sub}_space-T1w_desc-nnunet"
+stem.parent.mkdir(parents=True, exist_ok=True)
+Path(f"{stem}_mask.nii.gz").write_bytes(gzip.compress(bytes(image), mtime=0))
+Path(f"{stem}_metrics.json").write_text(json.dumps({
+    "mask_sha256": hashlib.sha256(Path(f"{stem}_mask.nii.gz").read_bytes()).hexdigest(),
+    "input_t1w": str(t1w), "input_t1w_sha256": hashlib.sha256(t1w.read_bytes()).hexdigest()}))
+'''
+
+# work/ on another disk than derivatives/, as far as Python can tell.
+OTHER_DISK = r'''
+import errno, os, pathlib
+
+work = pathlib.Path(os.environ["PROJECT"], "work")
+stat, rename = pathlib.Path.stat, os.rename
+
+
+def other_stat(self, **how):
+    found = stat(self, **how)
+    return os.stat_result((*found[:2], found.st_dev + 1, *found[3:])) if self == work else found
+
+
+def other_rename(source, target):
+    if (work in pathlib.Path(source).parents) != (work in pathlib.Path(target).parents):
+        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), str(source), None, str(target))
+    rename(source, target)
+
+
+pathlib.Path.stat, os.rename = other_stat, other_rename
+'''
+
 # The host's python3: the pipeline's own preprocess.py and lesion_seg.py run for real.
 PYTHON = r'''#!/usr/bin/env bash
-case "$(basename "$1")" in
+case "$(basename -- "$1")" in
     shift_events.py|make_report.py|group_tables.py) exec "$FAKE_PYTHON" "$FAKES/step.py" "$@" ;;
 esac
 exec "$FAKE_PYTHON" "$@"
@@ -146,17 +196,22 @@ APPTAINER = r'''#!/usr/bin/env bash
 mode=$1; shift
 while [[ "$1" == -* ]]; do case $1 in -B) shift 2 ;; *) shift ;; esac; done
 image=$(basename "$1"); shift
-case "$image" in mriqc*) exec "$FAKE_PYTHON" "$FAKES/mriqc.py" "$@" ;; esac
+case "$image" in
+    mriqc*) exec "$FAKE_PYTHON" "$FAKES/mriqc.py" "$@" ;;
+    nnunet*) exec "$FAKE_PYTHON" "$FAKES/lesion.py" ;;
+esac
 if [[ $mode == run ]]; then exec "$FAKE_PYTHON" "$FAKES/fmriprep.py" "$@"; fi
 shift 4  # sh -c '...' _
 exec "$FAKE_PYTHON" "$FAKES/step.py" "$@"
 '''
 
 FLOCK = r'''#!{python}
-"""flock(1) for machines without util-linux: flock [-n] (FD | FILE COMMAND...)"""
+"""flock(1) for machines without util-linux: flock [-n] (FD | FILE COMMAND...), flock -u FD"""
 import fcntl, os, subprocess, sys
 
 args = sys.argv[1:]
+if args[0] == "-u":
+    sys.exit(fcntl.flock(int(args[1]), fcntl.LOCK_UN))
 wait = args[0] != "-n"
 args = args if wait else args[1:]
 try:
@@ -188,8 +243,12 @@ class Project:
         (self.raw / "dataset_description.json").write_text('{"Name": "invented", "BIDSVersion": "1.8.0"}')
         self.fakes = self.root / "fakes"
         self.fakes.mkdir()
-        for name, text in (("fmriprep.py", FAKE_FMRIPREP), ("mriqc.py", FAKE_MRIQC), ("step.py", FAKE_STEP)):
+        for name, text in (("fmriprep.py", FAKE_FMRIPREP), ("mriqc.py", FAKE_MRIQC), ("step.py", FAKE_STEP),
+                           ("lesion.py", FAKE_LESION)):
             (self.fakes / name).write_text(text)
+        image = self.root / "software/containers/nnunet-lesion.sif"
+        image.parent.mkdir(parents=True)
+        image.touch()
         shims = self.root / "bin"
         shims.mkdir()
         for name, text in (("apptainer", APPTAINER), ("flock", FLOCK.replace("{python}", sys.executable)),
@@ -210,6 +269,12 @@ class Project:
         (self.root / "bin" / "apptainer").unlink()
         self.shim("fmriprep", '#!/usr/bin/env bash\nexec "$FAKE_PYTHON" "$FAKES/fmriprep.py" "$@"\n')
         self.shim("python", '#!/usr/bin/env bash\nexec "$FAKE_PYTHON" "$FAKES/step.py" "$@"\n')
+
+    def split_disks(self):
+        """From now on, renaming between work/ and derivatives/ fails in Python."""
+        (self.fakes / "site").mkdir()
+        (self.fakes / "site/sitecustomize.py").write_text(OTHER_DISK)
+        self.env["PYTHONPATH"] = str(self.fakes / "site")
 
     # ---- raw data
     def image(self, rel, meta=None, tag="", volumes=100):
@@ -268,7 +333,24 @@ class Project:
         """process_subject.sh in the foreground of a new session, for signals."""
         return subprocess.Popen(["bash", str(CODE / "process_subject.sh"), "--foreground", *flags, self.sub],
                                 env={**self.env, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, start_new_session=True)
+                                text=True, start_new_session=True,
+                                # Tests run with `&` ignore INT, and bash cannot trap what it inherits as ignored.
+                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+
+    @staticmethod
+    def power_cut(proc):
+        """End `proc` and everything it started, without any chance to clean up."""
+        if not shutil.which("ps"):
+            raise unittest.SkipTest("needs ps")
+        listed = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True, check=True).stdout
+        parents = [tuple(map(int, line.split())) for line in listed.splitlines()]
+        tree = [proc.pid]
+        for pid in tree:
+            tree += [child for child, parent in parents if parent == pid]
+        for pid in tree:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        proc.communicate()
 
     @staticmethod
     def alive(pids):

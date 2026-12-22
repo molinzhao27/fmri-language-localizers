@@ -1184,7 +1184,7 @@ private struct SeriesReviewRow: View {
                     Section("Behavior Runs") {
                         ForEach(behaviorRuns) { run in
                             Button {
-                                assignBehaviorRun(run)
+                                item.assign(log: run)
                             } label: {
                                 Text(behaviorRunMenuTitle(run))
                             }
@@ -1269,13 +1269,6 @@ private struct SeriesReviewRow: View {
         return "\(taskLabel) \(runStr) [\(statusStr)] — \(matchTag)"
     }
 
-    private func assignBehaviorRun(_ run: BehaviorRun) {
-        item.assignEvents(tsv: run.eventsTsv, json: run.eventsJson, confidence: "manual")
-        if item.task.isEmpty && !run.task.isEmpty && run.task != "hcprest" {
-            item.task = run.task
-        }
-    }
-
     @MainActor
     private func browseEventsTsv() {
         let panel = NSOpenPanel()
@@ -1300,23 +1293,11 @@ private struct SeriesReviewRow: View {
             siblingJsonPath = FileManager.default.fileExists(atPath: candidate) ? candidate : ""
         }
 
-        item.assignEvents(tsv: tsvPath, json: siblingJsonPath, confidence: "manual")
-        if item.task.isEmpty, let inferred = Self.inferTaskFromFilename(url.lastPathComponent), inferred != "hcprest" {
-            item.task = inferred
-        }
+        item.assignEventsFile(tsv: tsvPath, json: siblingJsonPath)
     }
 
     private func clearEvents() {
         item.assignEvents(tsv: "", json: "", confidence: "unmatched")
-    }
-
-    private static func inferTaskFromFilename(_ filename: String) -> String? {
-        let lower = filename.lowercased()
-        guard let range = lower.range(of: "task-") else { return nil }
-        let rest = lower[range.upperBound...]
-        let end = rest.firstIndex(where: { $0 == "_" || $0 == "." }) ?? rest.endIndex
-        let label = String(rest[..<end])
-        return label.isEmpty ? nil : label
     }
 
     @ViewBuilder

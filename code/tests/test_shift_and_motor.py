@@ -336,6 +336,30 @@ class MotorEventsTests(unittest.TestCase):
         self.assertEqual(attached.attrs["motor_source"], "recorded probe key time")
         np.testing.assert_allclose(attached.attrs["motor_onsets"], [5.95, 11.80])
 
+    def test_logged_presses_follow_onsets_corrected_at_import(self):
+        """AlignmentCorrection_s is already in the onsets, but not in the logs."""
+        raw = self.func / "sub-S1_ses-01_task-readinglocalizer_run-01_events.tsv"
+        self._write_reading_mat("kan_langloc_S1_fmri_run1_set1_data.mat", run_onset=100.0,
+                                trial_onsets=[102.0, 108.0, 114.0, 120.0], probe_onset=[106.5, 112.5, 118.5, 124.5],
+                                probe_response=[106.9, 0.0, 118.85, 124.9])
+        logged = pd.DataFrame({"onset": [2.0, 8.0, 14.0, 20.0], "duration": 5.0,
+                               "trial_type": ["sentence", "nonword", "sentence", "nonword"],
+                               "response": ["1!", 0, "2@", 1], "rt": [0.40, np.nan, 0.35, 0.40]})
+        # (correction, trials that shift_events.py keeps): moved later, moved earlier, and so early that the
+        # first two trials end before the first volume.
+        for moved, kept in ((1.25, slice(0, 4)), (-1.5, slice(0, 4)), (-13.5, slice(2, 4)), (1.25, slice(0, 3))):
+            with self.subTest(moved=moved, kept=kept):
+                raw.with_suffix(".json").write_text(json.dumps({"TriggerGetSecs": 100.0, "AlignmentCorrection_s": moved}))
+                ev = logged.assign(onset=logged.onset + moved)[kept].reset_index(drop=True)
+                attached = motor_events.attach(ev, raw)
+                self.assertEqual(attached.attrs["motor_source"], "recorded probe key time")
+                presses = np.array([6.9, np.nan, 18.85, 24.9])[kept] + moved
+                np.testing.assert_allclose(attached.attrs["motor_onsets"], presses[np.isfinite(presses)])
+        # Without the note in the sidecar, the times contradict each other: no presses rather than wrong ones.
+        raw.with_suffix(".json").write_text(json.dumps({"TriggerGetSecs": 100.0}))
+        attached = motor_events.attach(logged.assign(onset=logged.onset - 9.5), raw)
+        self.assertEqual(attached.attrs["motor_source"], "missing probe clock")
+
     def test_scored_2afc_multi_button_and_na_rt_safety(self):
         ev = pd.DataFrame(
             {
@@ -423,6 +447,18 @@ class MotorEventsTests(unittest.TestCase):
         attached = motor_events.attach(ev, raw)
         self.assertEqual(attached.attrs["motor_source"], "ALM diary including extra presses")
         np.testing.assert_allclose(attached.attrs["motor_onsets"], [1.0, 3.1, 5.75])
+
+    def test_diary_presses_follow_onsets_corrected_at_import(self):
+        raw, ev = self._alm_run()
+        raw.with_suffix(".json").write_text(json.dumps({"AlmRunId": 7, "AlignmentCorrection_s": -2.0}))
+        (self.logs / "a_diary.txt").write_text(
+            "runId 7 time 1.000 keyDown 2@\n"  # before the first volume
+            "runId 7 time 3.100 keyDown 4$\n"
+            "runId 7 time 5.750 keyDown 3#\n"
+        )
+        attached = motor_events.attach(ev.assign(onset=ev.onset - 2.0)[1:].reset_index(drop=True), raw)
+        self.assertEqual(attached.attrs["motor_source"], "ALM diary including extra presses")
+        np.testing.assert_allclose(attached.attrs["motor_onsets"], [1.1, 3.75])
 
     def test_diaries_that_disagree_about_a_run_stop_the_analysis(self):
         raw, ev = self._alm_run()

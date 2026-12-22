@@ -439,7 +439,7 @@ exec /bin/bash -c "$*"
         ssh.chmod(0o700)
         env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", PC_HOST="mock",
                    LOCAL_PROJECT=str(local), PC_DERIV=str(remote))
-        cmd = ["/bin/bash", ROOT / "code/sync_from_pc.sh", "X"]
+        cmd = ["/bin/bash", ROOT / "code/sync_from_pc.sh", "--delete", "X"]
         for options in (["--dry-run"], []):
             result = subprocess.run(cmd + options, env=env, text=True, capture_output=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

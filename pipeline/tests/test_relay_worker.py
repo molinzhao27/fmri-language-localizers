@@ -18,6 +18,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ENGINE_DIR = Path(__file__).resolve().parents[1] / "engine"
 if str(ENGINE_DIR) not in sys.path:
@@ -919,6 +920,16 @@ class WorkerIPCTest(unittest.TestCase):
                 os.environ.pop("FMRIPIPELINE_CONFIG_DIR", None)
             else:
                 os.environ["FMRIPIPELINE_CONFIG_DIR"] = orig
+
+    def test_inspect_raw_leaves_an_unknown_session_to_the_logs(self) -> None:
+        """A default of "01" would file every later visit under the first."""
+        with mock.patch.dict(os.environ, FMRIPIPELINE_CONFIG_DIR=self._tmpdir.name), \
+                mock.patch.object(worker._require_dicom_ingest(), "inspect_raw", return_value={}) as inspect:
+            for params, expected in (({}, ""), ({"session_id": "02"}, "02")):
+                resp = worker.handle_request_dict(
+                    {"id": "r", "cmd": "inspect_raw", "params": {"dicom_paths": ["/scans"], **params}})
+                self.assertTrue(resp["ok"], resp)
+                self.assertEqual(inspect.call_args.kwargs["session_id"], expected)
 
     def test_worker_cli_mode(self) -> None:
         env = os.environ.copy()

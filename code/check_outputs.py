@@ -678,7 +678,7 @@ def verify(sub, fast, skip_qc=False, allow_known_fail=False):
                             est / f"{prefix}_{ses}_task-{task}_contrast-{contrast}_hemi-{h}_stat-z.shape.gii"
                         )
         # Shuffling blocks takes more of them than a usable run must have (validate.block_runs).
-        shuffled = getattr(val, "block_runs", fl.usable_runs)(sub, task)
+        shuffled = val.block_runs(sub, task)
         domains = [f"{nm}_volume" for nm in val.NULL_NOISE_MODELS] + ([] if fast else ["surface"]) if shuffled else []
         for domain in domains:
             tab = pd.read_csv(require(checks / f"{prefix}_task-{task}_{domain}_draws.tsv"), sep="\t")
@@ -698,14 +698,13 @@ def verify(sub, fast, skip_qc=False, allow_known_fail=False):
             except ControlFailures as failures:  # reported below, once the outputs are known to be sound
                 controls += failures.failed
     check_preprocessing_table(require(checks / f"{prefix}_preprocessing.tsv"), sub, recipe=recipe)
-    viewer = D / "surface" / prefix / f"{prefix}_desc-3d_viewer.html"
-    # surface_report.py draws nothing for a participant without task maps.
-    rendered = not fast and (bool(tasks) or viewer.is_file())
+    # surface_report.py draws nothing for a participant without any maps.
+    rendered = not fast and bool(tasks or (rawrest and estimated_seeds(sub)))
     if not fast:
         if rendered:
             verify_viewer(sub, tasks)
         else:
-            print(f"NOTE: {prefix} has no task maps, so there are no surface panels and no 3D viewer")
+            print(f"NOTE: {prefix} has no maps, so there are no surface panels and no 3D viewer")
         if "production" in tasks:
             require(checks / f"{prefix}_block_visits.tsv")
             require(checks / f"{prefix}_spatial.tsv")

@@ -336,6 +336,29 @@ public struct SeriesItem: Codable, Sendable, Equatable, Identifiable {
         applyOnsetCorrection = false
         behaviorRun = nil
     }
+
+    /// Assign a log by hand. As in automatic matching, its task and run number replace the scan's.
+    public mutating func assign(log: BehaviorRun) {
+        assignEvents(tsv: log.eventsTsv, json: log.eventsJson, confidence: "manual")
+        adopt(task: log.task, run: log.run)
+    }
+
+    /// Assign an events file picked from disk, with the task and run number in its name.
+    public mutating func assignEventsFile(tsv: String, json: String) {
+        assignEvents(tsv: tsv, json: json, confidence: "manual")
+        let name = URL(fileURLWithPath: tsv).lastPathComponent
+        adopt(task: Self.entity("task", in: name) ?? "", run: Self.entity("run", in: name).flatMap { Int($0) } ?? 0)
+    }
+
+    private mutating func adopt(task logTask: String, run logRun: Int) {
+        if !logTask.isEmpty && logTask != "hcprest" { task = logTask }
+        if logRun > 0 { run = logRun }
+    }
+
+    private static func entity(_ key: String, in filename: String) -> String? {
+        let stem = filename.lowercased().prefix { $0 != "." }
+        return stem.split(separator: "_").first { $0.hasPrefix(key + "-") }.map { String($0.dropFirst(key.count + 1)) }
+    }
 }
 
 public struct BehaviorRun: Codable, Sendable, Equatable, Identifiable {

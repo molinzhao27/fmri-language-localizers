@@ -586,8 +586,9 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, re
 # Sample maps onto native pial surfaces, render 6-view PNG panels, and write the 3D viewer.
 def subject(sub):
     maps = maps_for(sub)
-    if not maps:
-        print(f"sub-{sub}: no z-maps; run firstlevel.py first", flush=True)
+    rest_dir = fl.ROOT / "derivatives" / "rest" / f"sub-{sub}"
+    if not maps and not any(rest_dir.glob(f"sub-{sub}_seed-*_hemi-L_{resting_state.SUFFIX}")):
+        print(f"sub-{sub}: no task or resting-state maps to draw", flush=True)
         return
     out = OUT / f"sub-{sub}"
     out.mkdir(parents=True, exist_ok=True)
@@ -661,9 +662,9 @@ def subject(sub):
                 inputs[h] = hemis[h]["counts"][task].astype(np.uint16)
     for task, inputs in viewer_inputs.items():
         np.savez_compressed(out / f"sub-{sub}_task-{task}_desc-coverage.npz", **inputs)
-    print(f"sub-{sub}: {len(sampled)} maps sampled; weak signal at "
-          + ", ".join(f"{h} {np.mean(d['weak'][d['cortex']]):.1%}" for h, d in hemis.items() if d["weak"] is not None)
-          + " of cortical vertices", flush=True)
+    weak = ", ".join(f"{h} {np.mean(d['weak'][d['cortex']]):.1%}" for h, d in hemis.items() if d["weak"] is not None)
+    print(f"sub-{sub}: {len(sampled)} task maps sampled"
+          + (f"; weak signal at {weak} of cortical vertices" if weak else ""), flush=True)
 
     views = [View(hemis, shown, d, u, 2 * PX_PER_MM) for _, shown, d, u in VIEWS]
     for task, contrast, title, paths in maps:
@@ -683,7 +684,7 @@ def subject(sub):
             panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  {title}  ({label})",
                          out / f"sub-{sub}_task-{task}_contrast-{contrast}{suffix}_surface.png", note=note)
     rest = rest_maps_for(sub, hemis)
-    if (fl.ROOT / "derivatives" / "rest" / f"sub-{sub}").is_dir():
+    if rest_dir.is_dir():
         drawn = {f"sub-{sub}_seed-{key}_surface.png" for key, *_ in rest}
         for old in out.glob(f"sub-{sub}_seed-*_surface.png"):
             if old.name not in drawn:  # a panel of a seed that no longer has maps

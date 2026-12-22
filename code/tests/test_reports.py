@@ -21,6 +21,7 @@ from scipy.spatial.transform import Rotation
 import firstlevel as fl
 import make_report
 import regional_qc
+import resting_state
 import surface_report as report
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "extras"))
@@ -132,6 +133,7 @@ class RunCoverage(unittest.TestCase):
 
     task, contrast = "production", "sprod_gt_wprod"
     dropped = [("run-02", ["missing condition: sprod", "contrast variance <3x & rising"])]
+    maps = True
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -140,7 +142,7 @@ class RunCoverage(unittest.TestCase):
         self.first = self.root / "derivatives/firstlevel"
         self.surface = self.root / "derivatives/surface"
 
-    def draw(self):
+    def draw(self, panels=None):
         stem = self.first / f"sub-X/sub-X_task-{self.task}"
         zmap = Path(f"{stem}_contrast-{self.contrast}_hemi-L_zmap.shape.gii")
         for h in "LR":
@@ -169,13 +171,13 @@ class RunCoverage(unittest.TestCase):
                 (fl, "runs_for", lambda sub, task: ["run-01", "run-02"]),
                 (fl, "filter_usable_runs", lambda sub, task, cache=None: (["run-01"], self.dropped)),
                 (fl, "usable_runs", lambda sub, task: ["run-01"]),
-                (report, "maps_for", lambda sub: [(self.task, self.contrast, "t", {"surface": zmap})]),
+                (report, "maps_for", lambda sub: [(self.task, self.contrast, "t", {"surface": zmap})] if self.maps else []),
                 (report, "load_hemi", lambda sub, h: tiny_hemi(-10.0 if h == "L" else 10.0)),
                 (report, "cortex_mask", lambda sub, h, n: np.ones(n, bool)),
                 (report, "signal_ratios", lambda sub, hemis: None),
                 (report, "viewer_tasks", lambda sub: [(self.task, spec["title"], [("sprod", "a"), ("wprod", "b")],
-                                                       ("sprod", "wprod"), found)]),
-                (report, "myelin", lambda sub: None), (report, "panel_figure", lambda *a, **k: None),
+                                                       ("sprod", "wprod"), found)] if self.maps else []),
+                (report, "myelin", lambda sub: None), (report, "panel_figure", lambda images, titles, title, path, **k: panels is not None and panels.append(path)),
             ):
                 s.enter_context(patch.object(target, name, value))
             s.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -201,6 +203,35 @@ class RunCoverage(unittest.TestCase):
         self.draw()
         self.assertFalse(panel.exists())
         self.assertNotIn("rest", viewer_meta(panel.parent / "sub-X_desc-3d_viewer.html"))
+
+    def test_rest_only_participant_gets_panels_and_a_viewer(self):
+        for h in "LR":
+            shape_gii(self.root / f"derivatives/rest/sub-X/sub-X_seed-ifg_L_hemi-{h}_{resting_state.SUFFIX}", [0.5, 0, 0, 0])
+        panels = []
+        with patch.object(self, "maps", False), patch.object(resting_state, "seeds_for", lambda sub: [("ifg_L", "Left IFG")]):
+            self.draw(panels)
+        self.assertEqual([p.name for p in panels], ["sub-X_seed-ifg_L_surface.png"])
+        page = self.surface / "sub-X/sub-X_desc-3d_viewer.html"
+        meta = viewer_meta(page)
+        self.assertEqual((meta["tasks"], [s["key"] for s in meta["rest"]["seeds"]]), ([], ["ifg_L"]))
+        if shutil.which("node"):
+            self.assertTrue(run_viewer(page)["ready"])
+
+    def test_no_maps_at_all_draws_nothing(self):
+        with patch.object(self, "maps", False):
+            self.draw()
+        self.assertFalse((self.surface / "sub-X").exists())
+        self.assertNotIn("viewer.html", self.page(f"{self.head}\n{self.ran.format('production', '01')}\n"))
+
+    def test_indeterminate_and_skipped_checks_are_shown_and_explained(self):
+        checks = self.root / "derivatives/validation/sub-X"
+        checks.mkdir(parents=True)
+        (checks / "sub-X_validation.tsv").write_text(
+            "check\tresult\tdetail\ntiming: production\tINDETERMINATE\tno clear peak\nnull: production (ar1)\tSKIP\ttoo few\n")
+        page = self.page(f"{self.head}\n{self.ran.format('production', '01')}\n")
+        self.assertIn("<td>INDETERMINATE</td>", page)
+        self.assertIn("INDETERMINATE means", page)
+        self.assertNotIn("Quality checks flagged", page)
 
     def page(self, run_qc):
         first = self.first / "sub-X"
@@ -237,6 +268,14 @@ class RunCoverage(unittest.TestCase):
         self.assertNotIn("Runs left out", new)
 
 
+def run_viewer(page):
+    run = subprocess.run([shutil.which("node"), Path(__file__).with_name("viewer_dom.js"), page],
+                         capture_output=True, text=True, timeout=60)
+    if run.returncode:
+        raise AssertionError(run.stderr)
+    return json.loads(run.stdout)
+
+
 @unittest.skipUnless(shutil.which("node"), "needs Node")
 class ViewerLifecycle(unittest.TestCase):
     def test_viewer_survives_the_back_forward_cache(self):
@@ -250,10 +289,8 @@ class ViewerLifecycle(unittest.TestCase):
             page = Path(tmp) / "viewer.html"
             report.viewer("X", hemis, tasks, {("production", "a_gt_b", "surface"): zero},
                           {("production", "a_gt_b", "surface"): never}, page, rest=[("s", "Seed", zero, never)])
-            run = subprocess.run([shutil.which("node"), Path(__file__).with_name("viewer_dom.js"), page],
-                                 capture_output=True, text=True, timeout=60)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(json.loads(run.stdout), {
+            seen = run_viewer(page)
+        self.assertEqual(seen, {
             "ready": True, "first": True, "afterCancelledLeave": True, "releasedInCache": False,
             "repaintedOnReturn": True, "turnsAfterReturn": True, "releasedWhenLeft": True, "turnsWhenLeft": False})
 
@@ -345,9 +382,9 @@ class AnimationFrames(unittest.TestCase):
 
     def test_modelled_baseline_blocks_are_task_not_nuisance(self):
         columns = ["language", "language_derivative", "control", "control_derivative", "trans_x", "drift_1", "constant"]
-        spec = {"labels": {"language": "language blocks"}, "baseline": ("control", "control blocks")}
-        self.assertEqual(animate.task_columns(columns, spec), [0, 1, 2, 3])
-        self.assertEqual(animate.task_columns(["language", "trans_x", "constant"], spec), [0])
+        self.assertEqual(animate.task_columns(columns, fl.TASKS["almrhymevisual"]), [0, 1, 2, 3])
+        columns = ["intact", "degraded", "press", "trans_x", "constant"]  # the fixation baseline is not modelled
+        self.assertEqual(animate.task_columns(columns, fl.TASKS["auditorylocalizer"]), [0, 1])
 
 
 if __name__ == "__main__":

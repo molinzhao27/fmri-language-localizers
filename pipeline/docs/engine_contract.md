@@ -261,7 +261,7 @@ Other fields:
 ```
 Allowed `state` values: `"NOT_STARTED"`, `"RUNNING"`, `"DONE"`, `"DONE_REVIEW"`, `"INCOMPLETE_QC"`, `"FAILED"`, `"UNKNOWN"`.
 - `RUNNING` means the subject's `flock` is held. The PID file never decides it, and `pid` is null in any other state.
-- `DONE_REVIEW` is a finished run whose output checks failed: all outputs are kept, at step 7/7.
+- `DONE_REVIEW` is a finished run with complete, consistent outputs in which a scientific control failed: all outputs are kept, at step 7/7.
 - `unprocessed_sessions` lists sessions the last run has not seen: absent from its plan, or stored or replaced after it started. `state` still describes the last run.
 - Progress restarts at each `=== <time> START sub-<label>` header (`1/7` in older logs), so an early failure reports step 0.
 
@@ -276,7 +276,7 @@ Allowed `state` values: `"NOT_STARTED"`, `"RUNNING"`, `"DONE"`, `"DONE_REVIEW"`,
 | `save_profile` | `{"profile": DatasetProfile, "set_active": true}` | `{"profile": DatasetProfile, "profiles": [DatasetProfile], "active_profile_id": "..."}` |
 | `delete_profile` | `{"profile_id": "..."}` | `{"profiles": [DatasetProfile], "active_profile_id": "..."}` |
 | `check_connectivity` | `{"profile_id": "..."}` | `{"dcm2niix": CheckItem, "viewer_app": CheckItem, "relay": CheckItem, "pc": CheckItem, "containers": {"fmriprep": bool, "mriqc": bool, "lesion": bool, "freesurfer_license": bool}, "pc_disk_free_gb": float\|null, "relay_disk_free_gb": float\|null, "all_ready": bool}` |
-| `inspect_raw` | `{"dicom_paths": [str], "behavior_path": str\|"", "subject_id": str\|"", "session_id": str\|"01", "population": str\|"stroke", "response_hand": str\|"n/a", "dcm2niix_path": str\|""}` | `IngestPlan` |
+| `inspect_raw` | `{"dicom_paths": [str], "behavior_path": str\|"", "subject_id": str\|"", "session_id": str\|"" (empty: from the logs, else `"01"`), "population": str\|"stroke", "response_hand": str\|"n/a", "dcm2niix_path": str\|""}` | `IngestPlan` |
 | `inspect_bids` | `{"bids_path": str, "subject_id": str\|"", "session_id": str\|"", "population": str\|"stroke", "response_hand": str\|"n/a"}` | `IngestPlan` |
 | `revalidate_plan` | `{"plan": IngestPlan}` | `IngestPlan` (recomputes `fmap_pairing`, `bids_relpath`, `warnings`, `errors`, `can_stage` after user edits in UI) |
 | `stage_bids` | `{"plan": IngestPlan, "profile_id": "..."}` | `StagedBundle` |

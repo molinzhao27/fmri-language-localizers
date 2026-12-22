@@ -41,8 +41,8 @@ def clear_frames(folder):
 
 
 def task_columns(columns, spec):
-    """Indices of the task's design columns, its baseline condition included where that is modelled."""
-    conditions = [*spec["labels"], spec["baseline"][0]]
+    """Indices of the design columns of the conditions the task compares, a modelled baseline included."""
+    conditions = fl.block_conditions(spec)
     return [i for i, col in enumerate(columns) if col.removesuffix("_derivative") in conditions]
 
 

@@ -164,7 +164,13 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 </ul>
 
 <h4>Timing tests</h4>
-<p>Refits task models with event onsets shifted in half-TR steps from −2 TR to +2 TR and averages the top 500 z-values in the brain at each shift. The peak normally falls at 0 s or slightly negative (around −1 to −2 s when real BOLD rises slightly faster than the SPM HRF). A peak near +1 TR or at the edge of the tested grid flags a likely trigger or onset alignment problem.</p>
+<p>Refits task models with event onsets shifted in nine steps from −4.5 s to +4.5 s and averages the top 500 z-values in the brain at each shift. The peak normally falls at 0 s or slightly negative (around −1 to −2 s when real BOLD rises slightly faster than the SPM HRF).</p>
+<ul>
+<li><b>PASS:</b> the best shift lies between −2.5 s and +0.5 s.</li>
+<li><b>WARN:</b> the best shift lies outside that range. Check the trigger and the onset alignment.</li>
+<li><b>FAIL:</b> the best shift is at the edge of the grid, so the true offset may be larger still.</li>
+<li><b>INDETERMINATE:</b> no shift stands out (best score below 5.5, or less than 1.0 above the median shift). The run or task has too little signal to judge its timing. This is neither a pass nor a failure.</li>
+</ul>
 
 <h3 id="r-checkfigs">Positive-control slice figures</h3>
 <div class="say"><b>Summary:</b> Three orthogonal T1w slices (coronal, sagittal, axial) showing the whole-brain z-map for each positive-control contrast. PASS/FAIL comes from the ROI table, not from these slices.</div>

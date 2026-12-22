@@ -169,6 +169,11 @@ def _viewer_has_block(viewer_path):
     return int((DERIV / "firstlevel" / viewer_path.parent.name / "temporal" / "surface").is_dir())
 
 
+def has_viewer(sub):
+    """Whether surface_report.py made this participant's 3D viewer (not with --fast, nor without any maps)."""
+    return (DERIV / "surface" / f"sub-{sub}" / f"sub-{sub}_desc-3d_viewer.html").exists()
+
+
 def viewer_page():
     """derivatives/reports/viewer.html: every participant's 3D viewer, one at a time, with a menu."""
     viewers = sorted((DERIV / "surface").glob("sub-*/sub-*_desc-3d_viewer.html"))
@@ -339,8 +344,8 @@ def rest_section(sub, rest_dir=None):
         sensitivity, coverage, corrob = rows("gsr_sensitivity"), rows("seed_coverage"), rows("rest_task_corrob")
         parts.append("<h2>Resting-state functional connectivity (hcprest)</h2><p>Task-free seed-based functional "
                      "connectivity computed on this participant's own cortical surface (5 mm surface smoothing). "
-                     "Also in the <a href='viewer.html#{sub}'>3D viewer</a> (under "
-                     "<i>Resting-state FC (hcprest)</i>).</p>".format(sub=frag(sub)))
+                     + (f"Also in the <a href='viewer.html#{frag(sub)}'>3D viewer</a> (under "
+                        "<i>Resting-state FC (hcprest)</i>)." if has_viewer(sub) else "") + "</p>")
         parts.append("<ul>" + "".join(f"<li>{html.escape(line)}</li>" for line in rest_method(runs, seeds)) + "</ul>")
         missing = [f"<li>{html.escape(r['title'])}: {html.escape(r['status'])}, no maps</li>"
                    for r in seeds if r.get("status", "ok") != "ok"]
@@ -424,8 +429,7 @@ def main(sub):
     sub_html = html.escape(sub)
     sub_frag = frag(sub)
     parts = [f"<h1>sub-{sub_html}</h1>"]
-    viewer = DERIV / "surface" / f"sub-{sub}" / f"sub-{sub}_desc-3d_viewer.html"
-    if viewer_page() and viewer.exists():
+    if viewer_page() and has_viewer(sub):
         parts.append(f"<p><a href='viewer.html#{sub_frag}'>3D viewer</a>: this participant's maps on a model that "
                      "turns and zooms, with a menu to switch to the other participants.</p>")
     guide = ROOT / "docs" / "report_guide.html"
@@ -517,7 +521,9 @@ def main(sub):
                      "Each synthetic design adds a shuffled block contrast to the real model. A null-test WARN means "
                      "that the mean fraction above threshold exceeds twice the expected fraction. These are "
                      "calibration diagnostics. They do not provide corrected significance for individual locations. "
-                     "Timing scores are exploratory and depend on the hemodynamic response.</p>"
+                     "Timing scores are exploratory and depend on the hemodynamic response. INDETERMINATE means that no "
+                     "onset shift stood out, so the timing was neither confirmed nor questioned. SKIP means that a check "
+                     "could not be run; the detail says why.</p>"
                      + table(rows, ["check", "result", "detail"]))
     for suffix, title, note in [
         ("behavior", "Recorded behavior",
@@ -605,8 +611,9 @@ def main(sub):
                          "<b>Hatching</b> marks incomplete run coverage on surface fits, missing data or weak BOLD signal (signal loss near the sinuses and "
                          "skull base, mostly ventral temporal and orbitofrontal): no color there does not mean "
                          "no activation. "
-                         f"The <a href='viewer.html#{sub_frag}'>3D viewer</a> can be turned and zoomed, and shows any "
-                         "two conditions of a task against each other, not only the contrasts pictured here.</p>")
+                         + (f"The <a href='viewer.html#{sub_frag}'>3D viewer</a> can be turned and zoomed, and shows any "
+                            "two conditions of a task against each other, not only the contrasts pictured here."
+                            if has_viewer(sub) else "") + "</p>")
             for r in rows:
                 pngs = [png for q, png in panels if q is r]  # fixed columns: volume, surface, unsmoothed
                 if not any(png.exists() for png in pngs):

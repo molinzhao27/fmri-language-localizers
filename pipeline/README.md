@@ -46,7 +46,7 @@ Native macOS (Swift 6 / SwiftUI, macOS 14+) companion app for ingesting raw MRI 
 3. **Participants & Jobs (`Cmd+R`)**
    - Track all subjects on the active profile with live 7-stage progress, auto-refresh polling while jobs are `RUNNING`, and live log tailing.
    - Upload a reviewed lesion mask (`--reuse-lesion`) and trigger one-click re-runs.
-   - A subject with scans the last run has not seen is marked as needing processing. `DONE_REVIEW` (orange) is a finished run whose output checks failed.
+   - A subject with scans the last run has not seen is marked as needing processing. `DONE_REVIEW` (orange) is a finished run in which a scientific control failed, such as activation on the wrong side: the results are kept and need review.
    - Sync derivatives/reports back to the MacBook and launch **Open Report**, **Open in fMRIViewer** (with `FMRI_DERIVATIVES` set to the profile's local derivatives directory), or **Finder**.
 
 ## What is never overwritten silently

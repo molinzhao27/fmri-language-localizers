@@ -141,6 +141,36 @@ final class AppStateTests: XCTestCase {
         XCTAssertNil(item.clockResidualSignedS)
     }
 
+    func testALogAssignedByHandBringsItsTaskAndRun() async throws {
+        let bold: [String: Any] = ["id": "s-009", "modality": "bold_task", "task": "production", "run": 1,
+                                   "clock_residual_signed_s": -9.5, "apply_onset_correction": true]
+        try await inspect("/scans/ana", finding: plan("P001", ["series": [bold]]))
+        let scan = try XCTUnwrap(state.ingestPlan?.series.first)
+
+        let wire: [String: Any] = ["id": "b2", "task": "almrhymevisual", "run": 2, "events_tsv": "/logs/b2.tsv",
+                                   "events_json": "/logs/b2.json"]
+        let log = try JSONDecoder().decode(BehaviorRun.self, from: JSONSerialization.data(withJSONObject: wire))
+        var item = scan
+        item.assign(log: log)
+        XCTAssertEqual([item.task, item.matchedEventsTsv, item.matchedEventsJson, item.matchConfidence],
+                       ["almrhymevisual", "/logs/b2.tsv", "/logs/b2.json", "manual"])
+        XCTAssertEqual(item.run, 2)
+        XCTAssertFalse(item.applyOnsetCorrection)
+
+        item = scan
+        item.assignEventsFile(tsv: "/task-x_run-9/sub-P001_ses-01_task-auditoryLocalizer_run-03_events.tsv", json: "")
+        XCTAssertEqual(item.task, "auditorylocalizer")
+        XCTAssertEqual(item.run, 3)
+
+        // Neither a name without entities nor a resting-state one changes what the scan is.
+        for name in ["/logs/events.tsv", "/logs/task-hcprest_events.tsv"] {
+            item = scan
+            item.assignEventsFile(tsv: name, json: "")
+            XCTAssertEqual(item.task, "production")
+            XCTAssertEqual(item.run, 1)
+        }
+    }
+
     func testAnUncheckedPlanCannotBeUploaded() async throws {
         try await inspect("/scans/ana", finding: plan("P001"))
         XCTAssertTrue(state.canStagePlan)

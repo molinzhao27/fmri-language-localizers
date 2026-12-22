@@ -30,12 +30,17 @@ def scored(events):
 
 
 def attach(ev, raw):
-    """Trial RT is probe-relative in EvLab. Use the recorded key clock, never trial onset + RT."""
+    """Trial RT is probe-relative in EvLab. Use the recorded key clock, never trial onset + RT.
+
+    The logs count seconds from the trigger. Onsets corrected at import (AlignmentCorrection_s, for a task
+    triggered well before or after the scan started) count from the first volume, so logged times are moved
+    by the same amount before they are compared or used."""
     reading = "_task-readinglocalizer_" in raw.name
     if not reading and "_task-alm" not in raw.name:
         return ev
     side = raw.with_suffix(".json")
     meta = json.loads(side.read_text()) if side.exists() else {}
+    moved = float(meta.get("AlignmentCorrection_s") or 0.0)
     root = next(p for p in raw.parents if p.name.startswith("sub-"))
     session = raw.parent.parent.name if raw.parent.parent != root else ""
     source = root.parent / "sourcedata" / root.name / session / "behavior" / "func"
@@ -60,18 +65,21 @@ def attach(ev, raw):
                 continue
             d = loadmat(path, simplify_cells=True)["subj_data"]
             start = float(d["run_onset"])
-            onsets = np.atleast_1d(d["trial_onsets"]).astype(float) - start
-            # Prefix-match truncated runs: len(onsets) >= n_trials and remaining trials start after last recorded trial
-            if len(onsets) < n_trials:
+            onsets = np.atleast_1d(d["trial_onsets"]).astype(float) - start + moved
+            # shift_events.py drops trials outside the scan. Those at the end may be missing because the scan
+            # was cut short, those at the start only if the onsets were moved to before the first volume.
+            first = int(np.argmin(abs(onsets - trial_onsets[0]))) if moved < 0 else 0
+            here = slice(first, first + n_trials)
+            if len(onsets[here]) < n_trials or not np.all(onsets[:first] < 0):
                 continue
-            if not np.allclose(onsets[:n_trials], trial_onsets, atol=0.003, rtol=0):
+            if not np.allclose(onsets[here], trial_onsets, atol=0.003, rtol=0):
                 continue
-            if len(onsets) > n_trials and not np.all(onsets[n_trials:] > float(trial_onsets[-1])):
+            if not np.all(onsets[here.stop:] > float(trial_onsets[-1])):
                 continue
             if "TriggerGetSecs" in meta and abs(float(meta["TriggerGetSecs"]) - start) > 0.003:
                 continue
-            press = np.atleast_1d(d["probe_response"]).astype(float)[:n_trials]
-            probe_onset = np.atleast_1d(d["probe_onset"]).astype(float)[:n_trials]
+            press = np.atleast_1d(d["probe_response"]).astype(float)[here]
+            probe_onset = np.atleast_1d(d["probe_onset"]).astype(float)[here]
             if len(press) != n_trials or len(probe_onset) != n_trials:
                 continue
             hit = press > 0
@@ -82,7 +90,7 @@ def attach(ev, raw):
                 raise ValueError(f"{raw.name}: probe clock mismatch")
             if origin != "missing probe clock":
                 raise ValueError(f"{raw.name}: multiple matched probe clocks")
-            times = press[hit] - start
+            times = press[hit] - start + moved
             origin = "recorded probe key time"
     # ALM tasks: pull all keyDown presses (including un-scored extras) from the diary log
     elif meta.get("AlmRunId") is not None and meta.get("AlmRunId") != "":
@@ -98,7 +106,7 @@ def attach(ev, raw):
             raise ValueError(f"{raw.name}: run {meta['AlmRunId']} has different button presses in "
                              f"{len(diaries)} diaries ({', '.join(diaries.values())})")
         if diaries:
-            keys = np.array(next(iter(diaries)))
+            keys = np.array(next(iter(diaries))) + moved
             if not len(times) or np.all(np.min(abs(keys[:, None] - times[None, :]), axis=0) <= 0.003):
                 times = keys[(keys >= 0) & (keys <= max_t)]
                 origin = "ALM diary including extra presses"

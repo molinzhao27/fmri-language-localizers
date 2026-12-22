@@ -168,7 +168,7 @@ def dispatch(
             dicom_paths,
             behavior_path=params.get("behavior_path", ""),
             subject_id=params.get("subject_id", ""),
-            session_id=params.get("session_id", "01"),
+            session_id=params.get("session_id", ""),
             population=params.get("population", "stroke"),
             response_hand=params.get("response_hand", "n/a"),
             dcm2niix_path=dcm_path,

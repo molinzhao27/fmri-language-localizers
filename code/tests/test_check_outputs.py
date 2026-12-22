@@ -1,7 +1,8 @@
 """check_outputs.py on small invented participants: which runs, seeds and changes it accepts.
 
-What firstlevel.py, motor_events.py and resting_state.py decide is replaced by stand-ins that follow the agreed
-interface: usable_runs/filter_usable_runs, the `used` column of run_qc.tsv, responded(), and the seed `status`.
+What firstlevel.py, validate.py, motor_events.py and resting_state.py decide is replaced by stand-ins that follow the
+agreed interface: usable_runs/filter_usable_runs, block_runs, the `used` column of run_qc.tsv, responded(), and the
+seed `status`.
 """
 
 import base64
@@ -51,7 +52,7 @@ class Participant(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.p = Project(temp.name, SUB)
         self.p.t1w()
-        self.deriv, self.dropped = self.p.deriv, {}
+        self.deriv, self.dropped, self.too_short = self.p.deriv, {}, set()
         self.checks = self.deriv / f"validation/sub-{SUB}"
         self.out = self.deriv / f"firstlevel/sub-{SUB}"
         self.rest = self.deriv / f"rest/sub-{SUB}"
@@ -63,7 +64,8 @@ class Participant(unittest.TestCase):
             (fl, "ROOT", self.p.root), (fl, "FMRIPREP", self.deriv / "fmriprep"), (fl, "OUT", self.deriv / "firstlevel"),
             (fl, "EVENTS", self.deriv / "events"), (val, "OUT", self.deriv / "validation"),
             (rs, "OUT", self.deriv / "rest"), (rs, "seeds_for", lambda sub: SEEDS),
-            (fl, "filter_usable_runs", self.filter_usable_runs), (co.temporal_checks, "verify", self.temporal),
+            (fl, "filter_usable_runs", self.filter_usable_runs), (val, "block_runs", self.block_runs),
+            (co.temporal_checks, "verify", self.temporal),
             (prep, "verify", Mock()), (prep, "check_manifest", Mock(return_value=self.record)),
         ):
             patcher = patch.object(target, name, value, create=True)
@@ -73,6 +75,10 @@ class Participant(unittest.TestCase):
     def filter_usable_runs(self, sub, task, cache=None):
         runs = [(b, self.dropped.get(b.name.split("_space-")[0])) for b in fl.runs_for(sub, task)]
         return [b for b, why in runs if not why], [(b, why) for b, why in runs if why]
+
+    def block_runs(self, sub, task):
+        """The usable runs with enough blocks for the block GLS and the shuffled-block tests."""
+        return [b for b in fl.usable_runs(sub, task) if b.name.split("_space-")[0] not in self.too_short]
 
     def preprocessed(self, raw):
         """fMRIPrep's outputs for a raw run."""
@@ -110,7 +116,7 @@ class Participant(unittest.TestCase):
                 if contrast in spec["contrasts"]:
                     rows.append({"subject": SUB, "task": task, "contrast": contrast, "runs": len(kept),
                                  "nvox_z>3.1": 0, "peak_z": 0.0})
-            for model in val.NULL_NOISE_MODELS:
+            for model in val.NULL_NOISE_MODELS if self.block_runs(SUB, task) else ():
                 tsv(self.checks / f"sub-{SUB}_task-{task}_{model}_volume_draws.tsv",
                     dict(draw=range(-1, val.N_PERMUTATIONS), fraction=0.0))
         tsv(self.out / f"sub-{SUB}_summary.tsv", rows)
@@ -147,6 +153,15 @@ class Runs(Participant):
         self.analyse()
         self.assertRegex(self.verify(), "readinglocalizer.*no usable run")
         self.assertEqual(self.temporal.call_args.args[1], {"production"})
+
+    def test_usable_run_with_too_few_blocks_to_shuffle(self):
+        run = self.task_run()
+        self.too_short.add(run)
+        self.analyse()
+        self.verify()
+        self.too_short.clear()
+        with self.assertRaisesRegex(FileNotFoundError, "draws"):
+            self.verify()
 
     def test_used_runs_are_not_checked_less(self):
         self.task_run()

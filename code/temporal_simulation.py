@@ -28,6 +28,7 @@ N_TEST = 65536
 N_TRAIN = 4096
 SEED = 379421
 INJECTION = 0.5
+RESPONSE = 3.0  # mean response to every block, in noise SDs (about what visual cortex shows in smoothed data)
 
 
 @lru_cache(maxsize=64)
@@ -42,8 +43,15 @@ def _mixed_cholesky(n):
     return np.linalg.cholesky(0.64 * np.eye(n) + 0.36 * 0.85**lag)
 
 
-# Generate synthetic time series for a given autocorrelation or block-variability scenario.
 def simulate(r, scenario, rng, n):
+    """Synthetic series: noise of the given scenario plus one response shared by every block of every
+    condition, control blocks included. The response cancels in a contrast between conditions, unless
+    the model leaves one of them out and lets it leak in."""
+    return noise_series(r, scenario, rng, n) + RESPONSE * r.b.sum(axis=1)[:, None]
+
+
+# Generate noise for a given autocorrelation or block-variability scenario.
+def noise_series(r, scenario, rng, n):
     u = rng.standard_normal((r.n, n))
     if scenario == "white":
         return u
@@ -88,6 +96,8 @@ def run(sub, task, n=N_TEST):
     runs, _ = temporal.designs(sub, task)
     if not runs:
         return
+    if any(abs(r.c[0].sum()) > 1e-9 for r in runs):
+        raise ValueError(f"The first contrast of {task} is not a difference between conditions; its null isn't simulated")
     rows = []
     for ix, scenario in enumerate(SCENARIOS):
         rng = np.random.default_rng([SEED, list(fl.TASKS).index(task), ix])

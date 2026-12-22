@@ -36,7 +36,7 @@ from pathlib import Path
 
 ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parent.parent)
 TRIGGER_DELAY_TR = 0
-BASELINE = {"fixation", "fix", "control", "control_match", "control_mismatch"}
+BASELINE = {"fixation", "fix"}  # losing these to the end of the scan costs no condition
 
 
 # Read volume count (4th dim) from a validated NIfTI-1 (LE/BE) or NIfTI-2 (LE/BE) header

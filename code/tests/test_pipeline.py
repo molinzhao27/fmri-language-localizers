@@ -272,7 +272,7 @@ class PipelineChecks(unittest.TestCase):
     def test_all_tasks_have_diagnostics(self):
         self.assertEqual(set(fl.TASKS), set(calibration.SPECS))
         for task, pair in calibration.SPECS.items():
-            self.assertFalse(set(pair) - {None} - set(fl.TASKS[task]["labels"]))
+            self.assertFalse(set(pair) - set(fl.block_conditions(fl.TASKS[task])))
 
     def image(self, rel, meta):
         image = self.sub / rel

@@ -63,8 +63,8 @@ def timing_status(best, shifts):
 
 SHIFTS = shifts_for(2.26)     # default reference grid for TR = 2.26 s ([-4.52..+4.52])
 TIMING_TASKS = {"readinglocalizer": "sentence + nonword", "auditorylocalizer": "intact + degraded",
-                "almsemanticvisual": "language", "almrhymevisual": "language",
-                "almsentencecompletion": "task", "almwordgeneration": "task",
+                "almsemanticvisual": "language - control", "almrhymevisual": "language - control",
+                "almsentencecompletion": "task - control", "almwordgeneration": "task - control",
                 "production": "sprod + wprod + artic + scomp + wcomp + evsem",
                 "syllableseq": "repeat_sequence + repeat_unit"}
 OCCIPITAL = [5, 11, 13, 21]      # cuneus, lateral occipital, lingual, pericalcarine
@@ -230,9 +230,9 @@ def hand_check(left, right, recorded, source):
     return "PASS", f"{note}; matches {source} ({recorded})"
 
 
-# Combine language blocks with button-press events for the motor positive control.
+# Combine the task's blocks with button-press events for the motor positive control.
 def press_events(run):
-    ev = fl.blocks(run.events, {"language": ["language_match", "language_mismatch"]})
+    ev = fl.blocks(run.events, run.spec["conditions"])
     return pd.concat([ev, fl.press_events(run.events)], ignore_index=True)
 
 
@@ -271,13 +271,13 @@ def split_merged(blocks):
     return pd.DataFrame(rows, columns=cols)
 
 
-def shuffled(run, conditions, keep, contrast_pair, rng, nuisance=None, model_presses=False):
+def shuffled(run, conditions, contrast_pair, rng, nuisance=None, model_presses=False):
     """Full-rank shuffled-label null regressor ('null') modelled alongside the real design.
 
     Block labels are permuted across this run's task blocks. All real modelled conditions (plus
     nuisance conditions and button presses, if modelled) stay in the design as `real_<condition>`
     with modulation 1.0, and a single `null` column carries +1 on shuffled positive blocks and -1
-    on shuffled negative blocks (or +1 vs 0 when contrasting against an unmodelled baseline).
+    on shuffled negative blocks.
     Using one null contrast column instead of all shuffled conditions avoids the exact rank
     deficiency caused by real and shuffled blocks summing to the same task indicator."""
     nuisance = nuisance or {}
@@ -289,7 +289,7 @@ def shuffled(run, conditions, keep, contrast_pair, rng, nuisance=None, model_pre
     pos, neg = contrast_pair
     for _ in range(200):
         perm = rng.permutation(labels)
-        v = (perm == pos).astype(int) - ((perm == neg).astype(int) if neg is not None else 0)
+        v = (perm == pos).astype(int) - (perm == neg).astype(int)
         # Reject permutations where `v` is constant within every real condition (collinear with real design).
         if not all(len(set(v[labels == c])) == 1 for c in set(labels)):
             break
@@ -297,8 +297,7 @@ def shuffled(run, conditions, keep, contrast_pair, rng, nuisance=None, model_pre
         raise ValueError("could not draw a non-collinear block permutation")
     null = pool.assign(trial_type="null", modulation=v.astype(float))
     null = null[null["modulation"] != 0]
-    real = real[real["trial_type"].isin([*keep, *nuisance])].assign(
-        trial_type=lambda df: "real_" + df["trial_type"], modulation=1.0)
+    real = real.assign(trial_type="real_" + real["trial_type"], modulation=1.0)
     parts = [real, null]
     if model_presses:
         presses = fl.press_events(run.events)

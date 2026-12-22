@@ -8,14 +8,14 @@ import firstlevel as fl
 import validate as val
 
 
-# Task contrast pairs (positive, negative or None for vs baseline) used for shuffled-block tests.
+# Task contrast pairs (positive, negative) used for shuffled-block tests.
 SPECS = {
     "readinglocalizer": ("sentence", "nonword"),
     "auditorylocalizer": ("intact", "degraded"),
-    "almsemanticvisual": ("language", None),
-    "almrhymevisual": ("language", None),
-    "almsentencecompletion": ("task", None),
-    "almwordgeneration": ("task", None),
+    "almsemanticvisual": ("language", "control"),
+    "almrhymevisual": ("language", "control"),
+    "almsentencecompletion": ("task", "control"),
+    "almwordgeneration": ("task", "control"),
     "production": ("sprod", "wprod"),
     "syllableseq": ("repeat_sequence", "repeat_unit"),
 }
@@ -40,11 +40,7 @@ def _build_design(run, ev, spec):
 def diagnostic(task, runs, series, noise, domain="volume"):
     spec = fl.TASKS[task]
     pos, neg = SPECS[task]
-    keep = list(spec["labels"])
-    cond = {k: spec["conditions"][k] for k in keep}
-    nuisance = {k: v for k, v in spec["conditions"].items() if k not in keep}
-    if neg is None:
-        cond["control"] = ["control_match", "control_mismatch"] if pos == "language" else ["control"]
+    cond, nuisance = fl.block_conditions(spec), fl.nuisance_conditions(spec)
     mp = spec.get("model_presses", False)
     needed = fl.contrast_conditions(spec)
     rng = np.random.default_rng(0)
@@ -64,7 +60,7 @@ def diagnostic(task, runs, series, noise, domain="volume"):
                     raise ValueError(
                         f"Truncated calibration run {run.bold.name} for {task}: missing {', '.join(missing)}"
                     )
-                expr = pos if neg is None else f"{pos} - {neg}"
+                expr = f"{pos} - {neg}"
                 dm = _build_design(run, ev, spec)
                 if np.linalg.matrix_rank(dm.to_numpy()) != dm.shape[1]:
                     raise ValueError(f"Rank deficient calibration model {task} draw {j}")
@@ -72,7 +68,7 @@ def diagnostic(task, runs, series, noise, domain="volume"):
                 expr = "null"
                 dm = None
                 for _attempt in range(MAX_SHUFFLE_RETRIES):
-                    ev = val.shuffled(run, cond, keep, (pos, neg), rng, nuisance, mp)
+                    ev = val.shuffled(run, cond, (pos, neg), rng, nuisance, mp)
                     cand = _build_design(run, ev, spec)
                     if np.linalg.matrix_rank(cand.to_numpy()) == cand.shape[1]:
                         dm = cand

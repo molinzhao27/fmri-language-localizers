@@ -207,6 +207,24 @@ class ShiftEventsTests(unittest.TestCase):
         # stdout should flag task events lost on the truncated readinglocalizer run.
         self.assertIn("TASK EVENTS LOST", buf.getvalue())
 
+    def test_lost_control_blocks_are_reported_as_task_events(self):
+        # The ALM control blocks are a modelled condition; only fixation can go missing quietly.
+        bids = self.root / "rawdata"
+        func = bids / "sub-01" / "func"
+        func.mkdir(parents=True)
+        (bids / "bold.json").write_text(json.dumps({"RepetitionTime": 2.0}))
+        for task, last in (("almwordgeneration", "control"), ("almrhymevisual", "control_match"), ("production", "fixation")):
+            (func / f"sub-01_task-{task}_bold.nii.gz").write_bytes(gzip.compress(_nifti1_header((2, 2, 2, 10), "<")))
+            (func / f"sub-01_task-{task}_events.tsv").write_text(
+                f"onset\tduration\ttrial_type\n0.0\t20.0\tx\n20.0\t20.0\t{last}\n")
+        buf = io.StringIO()
+        with patch.object(shift_events, "ROOT", self.root), patch.object(
+            sys, "argv", ["shift_events.py", str(bids), str(self.root / "derivatives" / "events")]
+        ), contextlib.redirect_stdout(buf):
+            shift_events.main()
+        lost = {line.split("_task-")[1].split()[0] for line in buf.getvalue().splitlines() if "TASK EVENTS LOST" in line}
+        self.assertEqual(lost, {"almwordgeneration", "almrhymevisual"})
+
 
 class MotorEventsTests(unittest.TestCase):
     def setUp(self):

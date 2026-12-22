@@ -369,7 +369,10 @@ class FirstLevelTests(unittest.TestCase):
         )
         nib.save(nib.Nifti1Image(np.full((*shape, n_vols), 100.0, dtype=np.float32), affine), bold_path)
         nib.save(nib.Nifti1Image(brain.astype(np.uint8), affine), mask_path)
-        ev.to_csv(func_ev / "sub-S1_task-almwordgeneration_events.tsv", sep="\t", index=False)
+        control = ev.assign(onset=ev.onset + 12.0, trial_type="control")
+        pd.concat([ev, control]).sort_values("onset").to_csv(
+            func_ev / "sub-S1_task-almwordgeneration_events.tsv", sep="\t", index=False
+        )
         # Constant-zero confound makes design matrix rank-deficient (collinear with constant intercept).
         pd.DataFrame({"trans_x": np.zeros(n_vols), "framewise_displacement": np.zeros(n_vols)}).to_csv(
             func_fp / "sub-S1_task-almwordgeneration_desc-confounds_timeseries.tsv", sep="\t", index=False
@@ -440,9 +443,9 @@ class SurfaceGlmTests(unittest.TestCase):
         rng = np.random.default_rng(7)
         ev = pd.DataFrame(
             {
-                "onset": [10.0, 34.0, 58.0, 82.0],
-                "duration": [10.0, 10.0, 10.0, 10.0],
-                "trial_type": ["task", "task", "task", "task"],
+                "onset": [2.0, 14.0, 26.0, 38.0, 50.0, 62.0, 74.0, 86.0],
+                "duration": [12.0] * 8,
+                "trial_type": ["task", "control"] * 4,
             }
         )
         ev.to_csv(ev_dir / "sub-S1_task-almwordgeneration_events.tsv", sep="\t", index=False)

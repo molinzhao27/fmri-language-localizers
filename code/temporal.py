@@ -132,11 +132,7 @@ def _interleaved_volume_folds(xyz):
 def designs(sub, task):
     spec = fl.TASKS[task]
     runs = [val.Run(b) for b in _usable_runs(sub, task)]
-    keep = list(spec["labels"])
-    cond = {k: spec["conditions"][k] for k in keep}
-    pos, neg = cal.SPECS[task]
-    if neg is None:
-        cond["control"] = ["control_match", "control_mismatch"] if pos == "language" else ["control"]
+    cond = fl.block_conditions(spec)
     mp = spec.get("model_presses", False)
     for r in runs:
         t = r.tr * (np.arange(r.n) + r.slice_ref)
@@ -173,8 +169,7 @@ def designs(sub, task):
 # Yield synthetic null regressors by shuffling block labels within each run.
 def stress_designs(task, runs, cond, seed, n):
     spec = fl.TASKS[task]
-    nuisance = {k: v for k, v in spec["conditions"].items() if k not in spec["labels"]}
-    labels = list(spec["labels"])
+    nuisance = fl.nuisance_conditions(spec)
     contrast_pair = cal.SPECS[task]
     mp = spec.get("model_presses", False)
     rng = np.random.default_rng(seed)
@@ -192,7 +187,7 @@ def stress_designs(task, runs, cond, seed, n):
         draw = []
         for r, (t, checks) in zip(runs, pre_checks):
             for _attempt in range(200):
-                ev = val.shuffled(r, cond, labels, contrast_pair, rng, nuisance, mp)
+                ev = val.shuffled(r, cond, contrast_pair, rng, nuisance, mp)
                 null = ev[ev.trial_type == "null"]
                 u = compute_regressor(
                     null[["onset", "duration", "modulation"]].to_numpy().T, fl.HRF_MODEL, t

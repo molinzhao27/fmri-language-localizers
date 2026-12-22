@@ -54,10 +54,13 @@ def derivatives_dir():
         return FMRIPREP.parent
     return ROOT / "derivatives"
 
-# Conditions not listed are left unmodelled and form the implicit baseline.
+# Fixation and rest are not listed: they stay unmodelled and form the implicit baseline.
+# The ALM tasks have no rest. Their control blocks fill half the run, so they are a condition of their
+# own: left unmodelled, the drift and nuisance terms absorb them unevenly and part of any response
+# common to both kinds of block ends up in language > control.
 # "contrasts" are the named maps that get a row in the summary table, figures and per-run maps.
-# "labels" names the conditions that can be compared and "baseline" the unmodelled one (key, name):
-# pairs() lists every pair of them, and each pair's z-map is written for the 3D viewer.
+# "labels" names the conditions that can be compared and "baseline" what they are compared with (key,
+# name). pairs() lists every pair of them, and each pair's z-map is written for the 3D viewer.
 TASKS = {
     "readinglocalizer": {
         "title": "Reading localizer",
@@ -76,31 +79,33 @@ TASKS = {
     },
     "almsemanticvisual": {
         "title": "ALM semantic",
-        "conditions": {"language": ["language_match", "language_mismatch"]},
-        "contrasts": {"language_gt_control": "language"},
+        "conditions": {"language": ["language_match", "language_mismatch"],
+                       "control": ["control_match", "control_mismatch"]},
+        "contrasts": {"language_gt_control": "language - control"},
         "labels": {"language": "language blocks"},
         "baseline": ("control", "control blocks"),
         "model_presses": True,
     },
     "almrhymevisual": {
         "title": "ALM rhyme",
-        "conditions": {"language": ["language_match", "language_mismatch"]},
-        "contrasts": {"language_gt_control": "language"},
+        "conditions": {"language": ["language_match", "language_mismatch"],
+                       "control": ["control_match", "control_mismatch"]},
+        "contrasts": {"language_gt_control": "language - control"},
         "labels": {"language": "language blocks"},
         "baseline": ("control", "control blocks"),
         "model_presses": True,
     },
     "almsentencecompletion": {
         "title": "ALM sentence completion",
-        "conditions": {"task": ["task"]},
-        "contrasts": {"task_gt_control": "task"},
+        "conditions": {"task": ["task"], "control": ["control"]},
+        "contrasts": {"task_gt_control": "task - control"},
         "labels": {"task": "sentence completion blocks"},
         "baseline": ("control", "control blocks"),
     },
     "almwordgeneration": {
         "title": "ALM word generation",
-        "conditions": {"task": ["task"]},
-        "contrasts": {"task_gt_control": "task"},
+        "conditions": {"task": ["task"], "control": ["control"]},
+        "contrasts": {"task_gt_control": "task - control"},
         "labels": {"task": "word generation blocks"},
         "baseline": ("control", "control blocks"),
     },
@@ -356,12 +361,13 @@ def run_labels(bolds):
 def pairs(spec):
     """Every pair of the task's labelled conditions and its baseline, as (a, b, contrast, expression)
     for the map a > b. A pair that is already one of the task's contrasts keeps that name and
-    direction; the others are named a_gt_b. The map for b > a is the same map with the sign flipped."""
+    direction; the others are named a_gt_b. The map for b > a is the same map with the sign flipped.
+    Against a baseline that is modelled (ALM control blocks) the expression is a - b, else just a."""
     base = spec["baseline"][0]
     named = {expr.replace(" ", ""): name for name, expr in spec["contrasts"].items()}
     out = []
     for a, b in combinations([*spec["labels"], base], 2):  # the baseline comes last, so it is always b
-        if b == base:
+        if b == base and base not in spec["conditions"]:
             out.append((a, b, named.get(a, f"{a}_gt_{b}"), a))
         elif f"{b}-{a}" in named:
             out.append((b, a, named[f"{b}-{a}"], f"{b} - {a}"))
@@ -373,6 +379,16 @@ def pairs(spec):
 def all_contrasts(spec):
     """The task's named contrasts plus one for every pair of conditions (see pairs)."""
     return {**spec["contrasts"], **{name: expr for _, _, name, expr in pairs(spec)}}
+
+
+def block_conditions(spec):
+    """The conditions whose blocks are compared with each other: those in "labels" and, where it is
+    modelled, the baseline. Whatever else a task models (instructions, cues) is nuisance."""
+    return {k: spec["conditions"][k] for k in [*spec["labels"], spec["baseline"][0]] if k in spec["conditions"]}
+
+
+def nuisance_conditions(spec):
+    return {k: v for k, v in spec["conditions"].items() if k not in block_conditions(spec)}
 
 
 def contrast_conditions(spec):

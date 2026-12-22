@@ -204,8 +204,8 @@ def section(sub, deriv, rel, table):
         out.append(
             f"""<details><summary>Known-null simulations with the original task design</summary>
         <p>Positive / negative tail ratios for the first named contrast of each task, using {n_desc}
-        simulated time series per scenario and separate covariance training data. No task effect was injected
-        in these checks. A shared condition shift is a random change in a condition’s response across runs.
+        simulated time series per scenario and separate covariance training data. Every block
+        evokes the same response, control blocks included, so the true difference between conditions is zero. A shared condition shift is a random change in a condition’s response across runs.
         It lies inside the fitted design and escapes within-run variance estimation. Shared visit shifts repeat across all runs of a visit and can also defeat the run t check. Single-run tasks have
         no run t check.</p>"""
             + table(sim, list(sim[0]))

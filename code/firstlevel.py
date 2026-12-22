@@ -390,10 +390,20 @@ def short_conditions(blks, scanned):
     return [f"{c} ({scanned[c]:.1f} of {usual:.0f} s)" for c in scanned.index if scanned[c] < FULL_LENGTH * usual]
 
 
+def design_matrix(events, spec, conf, tr, slice_ref, n_vols):
+    """The full AR(1) design of one run: task, drift and confounds."""
+    from nilearn.glm.first_level import make_first_level_design_matrix
+
+    return make_first_level_design_matrix(tr * (np.arange(n_vols) + slice_ref), events, hrf_model=HRF_MODEL,
+                                          drift_model="cosine", high_pass=high_pass(spec),
+                                          add_regs=conf.to_numpy(), add_reg_names=list(conf.columns))
+
+
 def filter_usable_runs(sub, task, cache=None):
     """Split a subject's runs for `task` into (kept_bolds, [(bold, reasons)]): the one rule for which
     runs every analysis uses. A run is left out when a contrast condition was not scanned or can't be
-    estimated, or when it was cut so short that pooling it would hurt (see select_runs).
+    estimated, or when it was cut so short that pooling it would hurt (see select_runs). Head motion
+    decides only where nothing can be fitted: a few frames of a condition, all of them censored.
 
     If `cache` (a dict) is provided, it maps each `bold` to `(raw_events, task_events_df)` to avoid
     re-reading events downstream.
@@ -403,11 +413,20 @@ def filter_usable_runs(sub, task, cache=None):
     for bold in runs_for(sub, task):
         raw_ev = events_for(bold)
         blks[bold] = _task_events_from_raw(raw_ev, spec["conditions"])
+        events = _task_events_from_raw(raw_ev, spec["conditions"], spec.get("model_presses", False))
         if cache is not None:
-            cache[bold] = (raw_ev, _task_events_from_raw(raw_ev, spec["conditions"], spec.get("model_presses", False)))
+            cache[bold] = (raw_ev, events)
         tr, slice_ref = timing(bold)
         n_vols = nib.load(bold).shape[3]
-        coverage[bold] = run_coverage(blks[bold], spec, tr * (np.arange(n_vols) + slice_ref), n_vols * tr)
+        variances, scanned, reasons = run_coverage(blks[bold], spec, tr * (np.arange(n_vols) + slice_ref), n_vols * tr)
+        if not reasons and short_conditions(blks[bold], scanned):
+            conf = confounds_for(str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv")[0]
+            x = design_matrix(events, spec, conf, tr, slice_ref, n_vols)
+            rank = int(np.linalg.matrix_rank(x.to_numpy()))
+            if rank < x.shape[1] or rank >= n_vols:
+                reasons = [f"too short to tell the task from its confounds ({n_vols} volumes, {x.shape[1]} regressors, "
+                           f"rank {rank})"]
+        coverage[bold] = variances, scanned, reasons
     kept, dropped = select_runs(coverage)
     for bold in kept:
         short = short_conditions(blks[bold], coverage[bold][1])
@@ -853,7 +872,6 @@ def excluded_run_qc(bold, reasons, trials, model_presses):
 
 # Fit smoothed and unsmoothed T1w-space GLMs for every task a subject completed
 def fit_subject(sub):
-    from nilearn.glm.first_level import make_first_level_design_matrix
     from nilearn.image import resample_to_img
     from nilearn.masking import intersect_masks
 
@@ -920,15 +938,7 @@ def fit_subject(sub):
             n_vols = int(nib.load(bold).shape[3])
             steady = steady_state_mask(conf, n_vols)
             steady_masks.append(steady)
-            dm = make_first_level_design_matrix(
-                t_r * (np.arange(n_vols) + sr),
-                ev,
-                hrf_model=HRF_MODEL,
-                drift_model="cosine",
-                high_pass=high_pass(spec),
-                add_regs=conf.to_numpy(),
-                add_reg_names=list(conf.columns),
-            )
+            dm = design_matrix(ev, spec, conf, t_r, sr, n_vols)
             rank = int(np.linalg.matrix_rank(dm.to_numpy()))
             if rank != dm.shape[1]:
                 raise ValueError(f"sub-{sub} {bold.name}: rank-deficient design matrix ({rank}/{dm.shape[1]})")

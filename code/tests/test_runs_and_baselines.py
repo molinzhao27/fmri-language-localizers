@@ -25,7 +25,7 @@ import temporal_model as tm
 import temporal_rest
 import temporal_simulation
 import validate as val
-from fake_subject import TR, FakeSubject
+from fake_subject import TR, FakeSubject, response
 
 
 @contextlib.contextmanager
@@ -114,6 +114,22 @@ class RunSelection(unittest.TestCase):
         self.assertTrue(any("less than one full block scanned of nonword" in str(w.message) for w in caught))
         qc = pd.read_csv(s.out / "sub-S1/sub-S1_run_qc.tsv", sep="\t")
         self.assertEqual((qc.used[0], qc.status[0]), ("yes", "WARN"))
+
+    def test_only_run_that_ended_in_head_motion_does_not_stop_the_other_tasks(self):
+        # 4 s of control, both volumes with a spike regressor: nothing is left to estimate control from.
+        s = FakeSubject(self)
+        s.run("readinglocalizer", fake.reading_blocks())
+        bold = s.run("almwordgeneration", fake.alm_blocks(12), seconds=24.0)
+        with s.project(), captured():
+            self.assertEqual(fl.usable_runs("S1", "almwordgeneration"), [bold])
+            confounds = str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv"
+            table = pd.read_csv(confounds, sep="\t")
+            table.loc[table.index[-2:], "framewise_displacement"] = 1.5
+            table.to_csv(confounds, sep="\t", index=False)
+            (_, reasons), = fl.filter_usable_runs("S1", "almwordgeneration")[1]
+            self.assertRegex(reasons[0], "too short to tell the task from its confounds")
+            fl.fit_subject("S1")
+        self.assertEqual(set(pd.read_csv(s.out / "sub-S1/sub-S1_summary.tsv", sep="\t").task), {"readinglocalizer"})
 
     def test_task_without_a_usable_run_is_reported(self):
         s = FakeSubject(self)
@@ -391,6 +407,30 @@ class ProductionBlocks(unittest.TestCase):
             found = visits.set_index(["hemi", "region", "contrast"]).loc[("L", "motor", "artic_gt_fix")]
             self.assertAlmostEqual(found["ses-02"], found["ses-01"], delta=0.6)
 
+    def test_a_cut_block_touches_no_other_estimate(self):
+        """The same noise with and without a strong response in the cut block."""
+        ev = fake.production_blocks()
+        found = []
+        for weight in (0.0, 30.0):
+            with patch.object(fake, "response", lambda events, weights, n, tr: response(ev[-1:], {"artic": weight}, n, tr)):
+                blocks, *_ = self.check(ev.onset.iloc[-1] + 10, artic=1.0)
+            found.append(blocks[blocks.used == "yes"].beta_pct.to_numpy())
+        self.assertEqual(len(found[0]), 11 * 4)
+        np.testing.assert_allclose(found[1], found[0], atol=0.05)
+
+    def test_a_spike_in_the_only_volume_of_the_last_block(self):
+        s = FakeSubject(self)
+        n = s.surfaces(side=6)
+        bold = s.run("production", fake.production_blocks(), surface=n, seconds=fake.production_blocks().onset.iloc[-1] + 1)
+        confounds = str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv"
+        table = pd.read_csv(confounds, sep="\t")
+        table.loc[table.index[-1], "framewise_displacement"] = 1.2
+        table.to_csv(confounds, sep="\t", index=False)
+        with s.project(), captured() as text, patch.object(block_check, "regions", return_value=(
+                {"motor": np.arange(n) < 18}, np.ones(n))):
+            block_check.check("S1")
+        self.assertIn("leaving out block 12", text.getvalue())
+
     def test_a_block_seen_for_half_its_length_counts(self):
         last = fake.production_blocks().onset.iloc[-1]
         blocks, visits, text = self.check(last + 18)
@@ -466,6 +506,11 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(val.timing_status(self.curve(2.0))[0], "WARN")
         self.assertEqual(val.timing_status(self.curve(-4.5))[0], "FAIL")
         self.assertEqual(val.timing_status(self.curve(4.5))[0], "FAIL")
+        # Mean scores of a single simulated run with 18-s blocks, on time and 2.25 s late: a broad peak.
+        self.assertEqual(val.timing_status([6.9, 7.8, 8.6, 8.8, 8.6, 8.0, 7.0, 6.0, 4.9])[0], "PASS")
+        self.assertEqual(val.timing_status([4.0, 4.9, 5.9, 6.9, 7.8, 8.5, 8.7, 8.5, 7.8])[0], "WARN")
+        # Weak scores can form a peak by chance.
+        self.assertEqual(val.timing_status(self.curve(2.0, height=3.0, floor=2.0))[0], "INDETERMINATE")
         # A strong response that hardly depends on the shift doesn't show the timing either.
         self.assertEqual(val.timing_status(8.0 + 0.1 * np.sin(np.arange(9)))[0], "INDETERMINATE")
 

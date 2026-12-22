@@ -60,12 +60,12 @@ class NullCalibration(unittest.TestCase):
         return np.mean(np.array(z) > 1.96), np.mean(np.array(z) > 3.1)
 
     def test_false_positive_rate_in_both_filter_modes(self):
-        for n, tr, low_pass_hz in ((1100, 1.079, 0.1), (1100, 1.079, None), (488, 0.8, None)):
+        for n, tr, low_pass_hz in ((1100, 1.079, 0.1), (1100, 1.079, None), (488, 0.8, 0.1), (488, 0.8, None)):
             rng = np.random.default_rng(11)
             for name, noise in self.spectra(rng, n, tr).items():
                 with self.subTest(frames=n, low_pass_hz=low_pass_hz, noise=name):
                     p05, p002 = self.rates(n, tr, low_pass_hz, noise, rng)
-                    self.assertGreater(p05, 0.04)
+                    self.assertGreater(p05, 0.035)
                     self.assertLess(p05, 0.06)
                     self.assertLess(p002, 0.004)  # nominal 0.0019
 

@@ -317,7 +317,8 @@ def rest_method(runs, seeds):
     if versions:
         out.append("Z maps divide the averaged Fisher z by its standard error, from the effective degrees of freedom "
                    "of each seed–vertex pair (z_dof_median is the median over cortex). They are "
-                   "standard normal for independent stationary series, and uncorrected for the number of vertices.")
+                   "about standard normal for independent stationary series, too large where both are confined to a "
+                   "narrow band, and uncorrected for the number of vertices.")
         out.append(f"Method version {', '.join(versions)}.")
     else:
         out.append("Method version not recorded: these maps come from an older version of resting_state.py."

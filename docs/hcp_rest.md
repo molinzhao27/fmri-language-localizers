@@ -54,6 +54,8 @@ Only usable runs contribute to signal, common coverage, duration and connectivit
 
 The Z map divides the averaged Fisher z by its standard error. The variance in each run follows from the effective degrees of freedom of that seed–vertex pair, estimated from the power of the two series in frequency bands of the residual space. Two low-frequency series share few independent samples, so the same r gives a smaller Z than for white noise. In simulations with independent series, |Z| > 1.96 occurred in 4–6% of pairs for white, low-frequency and mixed spectra, with the band-pass and with the high-pass alone (`code/tests/test_rest_status.py`). Truly correlated pairs lose up to about 6% of Z.
 
+Z is too large where both series have nearly all their power in one narrow band and few residual dimensions remain, because the frequency bands are then too coarse. For independent series confined below about 0.02 Hz or to a peak at 0.05 Hz, |Z| > 1.96 occurred in 9–12% of pairs with the band-pass and 488 frames of 0.8 s (34 residual dimensions), and |Z| > 3.1 in 3–6 times the nominal share. Pooling two runs does not reduce this.
+
 This holds for stationary Gaussian series. It covers neither residual motion and physiology nor the number of vertices, and says nothing about between-day stability. `z_dof_median` gives the median pooled degrees of freedom over the cortex for each seed.
 
 ## Seed status and method version

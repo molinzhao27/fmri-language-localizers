@@ -49,20 +49,21 @@ TIMING_MAX_S = 0.5
 SHIFTS = [float(s) for s in np.linspace(-4.5, 4.5, 9)]
 # The best shift is noise unless the score has a peak. In 168 simulated whole-brain runs without any
 # response (3 task schedules; AR noise with and without slow brain-wide fluctuations) the best score
-# reached 5.2 and stood at most 1.04 above the median shift, and the best shift alone would have given
-# 27 PASS, 54 WARN and 87 FAIL. No run met both floors.
+# reached 5.2, and the best shift alone would have given 27 PASS, 54 WARN and 87 FAIL. A strong response
+# can still say nothing about timing if its score hardly changes with the shift, hence the second floor. It
+# counts from the lowest score: with 18-20 s blocks, scores near the best one fall off slowly.
 TIMING_MIN_PEAK = 5.5         # mean z of the top 500 voxels
-TIMING_MIN_MARGIN = 1.0       # best score minus the median over shifts
+TIMING_MIN_DROP = 1.0         # best score minus the lowest over shifts
 
 
 def timing_status(scores, shifts=SHIFTS):
     """Classify the onset shift with the highest score as PASS, WARN or FAIL, or as INDETERMINATE when
     the scores have no clear peak."""
     scores = np.asarray(scores, dtype=float)
-    best, peak, margin = float(shifts[int(np.argmax(scores))]), float(scores.max()), float(scores.max() - np.median(scores))
-    if not (peak >= TIMING_MIN_PEAK and margin >= TIMING_MIN_MARGIN):
-        return "INDETERMINATE", (f"no clear peak: best score {peak:.2f} at {best:.2f} s, {margin:.2f} above the median shift "
-                                 f"(a verdict needs {TIMING_MIN_PEAK:g} and {TIMING_MIN_MARGIN:g})")
+    best, peak, drop = float(shifts[int(np.argmax(scores))]), float(scores.max()), float(np.ptp(scores))
+    if not (peak >= TIMING_MIN_PEAK and drop >= TIMING_MIN_DROP):
+        return "INDETERMINATE", (f"no clear peak: best score {peak:.2f} at {best:.2f} s, {drop:.2f} above the lowest "
+                                 f"(a verdict needs {TIMING_MIN_PEAK:g} and {TIMING_MIN_DROP:g})")
     limit = max(abs(float(s)) for s in shifts)
     if abs(best) >= limit - 1e-6:
         return "FAIL", f"best shift {best:.2f} s hit search boundary (±{limit:.2f} s)"

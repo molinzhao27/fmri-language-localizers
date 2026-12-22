@@ -74,6 +74,10 @@ response into the GLS contrast, and 2.4% and 4.4% into an unweighted fit. With c
 leak is zero to rounding error, the degrees of freedom stay at 18 and 10, and the GLS standard error
 rises by 2% and 4%.
 
+The AR(1) maps become slightly more liberal in exchange. On pure AR(1) noise (coefficient 0.3, one
+run) the share of voxels above z = 3.1 rose from 2.8 to 3.1 times nominal with 20 blocks and from 3.2
+to 3.8 times with 12. A single short run can therefore get a WARN in the shuffle test on ideal noise.
+
 ### Folds are not independent
 
 Neighbouring sites share noise through smoothing and physiology, and interleaved folds put

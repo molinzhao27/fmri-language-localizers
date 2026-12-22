@@ -130,10 +130,11 @@ def check(sub):
             nuisance = conf
             for i in np.flatnonzero(~enough):
                 # Keep the response it did evoke out of the other estimates. No derivative: over one or
-                # two frames the two columns are the same. In the last frame there may be no response.
+                # two frames the two columns are the same. In the last frame there may be no response, or
+                # a motion spike has taken that frame out already.
                 start, dur = ev.loc[ix].iloc[i][["onset", "duration"]]
                 cut = compute_regressor(([start], [dur], [1.0]), "spm", frames)[0][:, 0]
-                if np.any(cut != 0):
+                if np.linalg.matrix_rank(np.column_stack([nuisance, cut])) > np.linalg.matrix_rank(nuisance):
                     nuisance = nuisance.assign(**{f"cut_block_{i + 1:02d}": cut})
             left_out = [names[i] for i in np.flatnonzero(~enough)]
             x = make_first_level_design_matrix(

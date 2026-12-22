@@ -158,7 +158,7 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 
 <h4>AR shuffle tests and production block checks</h4>
 <ul>
-<li><b>AR(1)/AR(3) synthetic draws:</b> For each original task model, 100 draws append a shuffled block contrast to the real design (retaining recorded presses and instructions) across up to 8,192 common voxels (AR(1) and AR(3)) and up to 4,096 vertices per hemisphere (AR(1)). WARN triggers when the mean fraction above z &gt; 3.1 exceeds twice the nominal one-sided rate (0.097%). This checks calibration; it does not yield a corrected p-value for a selected cluster.</li>
+<li><b>AR(1)/AR(3) synthetic draws:</b> For each original task model, 100 draws append a shuffled block contrast to the real design (retaining recorded presses and instructions) across up to 8,192 common voxels (AR(1) and AR(3)) and up to 4,096 vertices per hemisphere (AR(1)). WARN triggers when the mean fraction above z &gt; 3.1 exceeds twice the nominal one-sided rate (0.097%). With a single short run, AR(1) reaches 3 to 4 times nominal even on ideal noise, so a WARN there is expected: prefer the Block GLS maps. This checks calibration; it does not yield a corrected p-value for a selected cluster.</li>
 <li><b>Production block table:</b> Estimates unsmoothed, area-weighted responses per block in native anatomical regions and averages runs within visit. A sign check flips whole visits across contrasts; with two visits, the minimum possible two-sided p-value is 0.5.</li>
 <li><b>Regional alignment and dropout:</b> Reports local signal dropout fractions and sensitivity of cortical sampling to small shifts along the phase-encoding axis, which is rotated into T1w space with fMRIPrep's BOLD-to-T1w registration.</li>
 </ul>
@@ -169,7 +169,7 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <li><b>PASS:</b> the best shift lies between −2.5 s and +0.5 s.</li>
 <li><b>WARN:</b> the best shift lies outside that range. Check the trigger and the onset alignment.</li>
 <li><b>FAIL:</b> the best shift is at the edge of the grid, so the true offset may be larger still.</li>
-<li><b>INDETERMINATE:</b> no shift stands out (best score below 5.5, or less than 1.0 above the median shift). The run or task has too little signal to judge its timing. This is neither a pass nor a failure.</li>
+<li><b>INDETERMINATE:</b> no shift stands out (best score below 5.5, or less than 1.0 above the lowest one). There is too little signal, or it depends too little on the shift, to judge the timing. This is neither a pass nor a failure.</li>
 </ul>
 
 <h3 id="r-checkfigs">Positive-control slice figures</h3>

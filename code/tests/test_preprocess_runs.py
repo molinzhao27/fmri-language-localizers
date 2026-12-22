@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 import preprocess as prep
-from pipeline_fakes import CODE, Project
+from pipeline_fakes import Project
 
 
 class PreprocessCase(unittest.TestCase):
@@ -84,7 +84,7 @@ class Rerun(PreprocessCase):
         self.p.fieldmap("1", [bold])
         self.ok(self.p.preprocess("run", "--fast", stamp="B"))
         self.assertEqual(self.p.output(bold)["stamp"], "B")
-        self.assertFalse(list(self.p.deriv.rglob(f"sub-*/**/*fsnative*")))
+        self.assertFalse(list(self.p.deriv.rglob("sub-*/**/*fsnative*")))
         self.assertFalse(list((self.p.deriv / "fmriprep_hcprest").glob(f"sub-{self.p.sub}")))
         self.assertTrue(self.in_work(rest.name.replace("_bold.nii.gz", "_hemi-L_space-fsnative_bold.func.gii")))
         self.ok(self.p.preprocess("verify", "--fast"))

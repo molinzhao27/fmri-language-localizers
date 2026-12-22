@@ -467,13 +467,16 @@ def made_outputs(sub, fast):
     return {str(p.relative_to(DERIV)): [p.stat().st_size, p.stat().st_mtime_ns] for p in sorted(files) if p.is_file()}
 
 
-def write_manifest(sub, recipe, fast, inputs, version, status, **notes):
+def new_record(sub, recipe, fast, inputs, version, **notes):
     lesion = lesion_registration_path(sub)
-    record = dict(
-        status=status, date=f"{datetime.now():%Y-%m-%d %H:%M:%S}", fast=fast, fmriprep=version,
-        anatomy=recipe["passes"][0]["anatomy"], runs=run_settings(recipe, fast), inputs=inputs,
+    return dict(
+        fast=fast, fmriprep=version, anatomy=recipe["passes"][0]["anatomy"], runs=run_settings(recipe, fast),
         lesion_mask_sha256=json.loads(lesion.read_text()).get("mask_sha256") if lesion.is_file() else None,
-        outputs=made_outputs(sub, fast), **notes)
+        inputs=inputs, outputs=made_outputs(sub, fast), **notes)
+
+
+def write_manifest(sub, status, record):
+    record = {**record, "status": status, "date": f"{datetime.now():%Y-%m-%d %H:%M:%S}"}
     path = DERIV / "fmriprep" / f"sub-{sub}" / MANIFEST
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(record, indent=1))
@@ -485,8 +488,8 @@ def changes(record, recipe, fast=False, version=None):
     found = []
     if record["fast"] and not fast:
         found.append("it was a --fast run, without surfaces and resting-state scans")
-    if version and record["fmriprep"] != version:
-        found.append(f"it was made with fMRIPrep {record['fmriprep']}, not {version}")
+    if version and record["fmriprep"] != version and record["status"] != "adopted":
+        found.append(f"it was made with fMRIPrep {record['fmriprep']}, not {version} (adopt --force accepts this)")
     anatomy = recipe["passes"][0]["anatomy"]
     if record["anatomy"] != anatomy:
         found.append(f"the reference anatomy was {record['anatomy']}, now {anatomy}")
@@ -536,10 +539,11 @@ def check_manifest(sub, recipe, fast=False, version=None):
     if found:
         raise ValueError(f"The fMRIPrep outputs of sub-{sub} do not match the current data:{listed(found)}{advice}")
     if record["status"] == "adopted":
-        print(f"NOTE: the fMRIPrep outputs of sub-{sub} were adopted on {record['date']}, not recorded by the run "
-              f"itself. Not proven:{listed(record['unproven'])}")
-        if record["accepted_problems"]:
-            print(f"Accepted with --force despite:{listed(record['accepted_problems'])}")
+        print(f"NOTE: the outputs of fMRIPrep {record['fmriprep']} for sub-{sub} were adopted on {record['date']}, not "
+              "recorded by the run itself")
+        for title, lines in (("Not proven", record["unproven"]), ("Accepted despite", record["accepted_problems"])):
+            if lines:
+                print(f"{title}:{listed(lines)}")
     return record
 
 
@@ -594,7 +598,7 @@ class Previous:
         except BlockingIOError:
             raise ValueError(f"The fMRIPrep outputs of sub-{sub} are in use by another preprocess.py") from None
         if self.old.exists():
-            print("The last fMRIPrep run was killed before it could clean up.", flush=True)
+            print("NOTE: the last fMRIPrep run was killed before it could clean up", flush=True)
             self.restore()
 
     def _outputs(self, root, surfaces=False):
@@ -638,7 +642,7 @@ class Previous:
             self._move(self.old, DERIV)
             self._move(self.old, DERIV, surfaces=True)
             shutil.rmtree(self.old)
-        print(("Put back the earlier fMRIPrep outputs. " if back else "")
+        print("NOTE: " + ("the earlier fMRIPrep outputs are back in place. " if back else "")
               + f"The unfinished ones are in {self.failed}", flush=True)
 
     def discard(self):
@@ -729,7 +733,7 @@ def run(args, recipe):
         try:
             matches, note = surfaces_match(sub, inputs, previous.old / "fmriprep" / f"sub-{sub}")
             if not matches:
-                print("The anatomy changed: its FreeSurfer surfaces are made again", flush=True)
+                print("NOTE: the anatomy changed, so its FreeSurfer surfaces are made again", flush=True)
                 previous.set_aside_surfaces(structural(inputs))
             elif note:
                 print(f"NOTE: keeping the existing FreeSurfer surfaces. Not proven: {note}", flush=True)
@@ -742,7 +746,8 @@ def run(args, recipe):
             changed = list(changed_inputs(inputs, raw_inputs(after, args.fast, inputs)))
             if changed or after["passes"] != recipe["passes"]:
                 raise RuntimeError(f"rawdata changed while fMRIPrep was running, run it again:{listed(changed)}")
-            write_manifest(sub, recipe, args.fast, inputs, version, "complete", notes=[note] if note else [])
+            write_manifest(sub, "complete", new_record(sub, recipe, args.fast, inputs, version,
+                                                       unproven=[note] if note else []))
         except BaseException:
             previous.restore()
             raise
@@ -947,9 +952,14 @@ def adopt(sub, recipe, fast, force):
     main = DERIV / "fmriprep" / f"sub-{sub}"
     differences = []
     if (main / MANIFEST).is_file():
-        differences = changes(json.loads((main / MANIFEST).read_text()), recipe, fast)
+        record = json.loads((main / MANIFEST).read_text())
+        differences = changes(record, recipe, fast)
         if not differences:
-            print(f"The fMRIPrep outputs of sub-{sub} already have a matching record")
+            made = f"made with fMRIPrep {record['fmriprep']}"
+            print(f"The fMRIPrep outputs of sub-{sub} already have a matching record, {made}")
+            if force and record["status"] != "adopted":
+                write_manifest(sub, "adopted", {**record, "accepted_problems": [f"{made}, whichever version is in use now"]})
+                print("Adopted them for use with other versions")
             return
     problems, unproven, version = evidence(sub, recipe, fast)
     problems = [d for d in differences if not d.endswith("is no longer in rawdata")] + problems
@@ -986,8 +996,9 @@ def adopt(sub, recipe, fast, force):
     inputs = raw_inputs(recipe, fast)
     if not fast:
         surfaces_record(sub).write_text(json.dumps(structural(inputs)))
-    write_manifest(sub, recipe, fast, inputs, version, "adopted", unproven=unproven, accepted_problems=problems)
-    print(f"Adopted the fMRIPrep outputs of sub-{sub}")
+    write_manifest(sub, "adopted", new_record(sub, recipe, fast, inputs, version, unproven=unproven,
+                                              accepted_problems=problems))
+    print(f"Adopted the fMRIPrep {version} outputs of sub-{sub}")
 
 
 def check_qc(sub, recipe):

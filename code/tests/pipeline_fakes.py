@@ -117,6 +117,8 @@ def put(rel, text=stamp):
     path.write_text(text)
 
 
+if name == "make_report":
+    put(f"reports/sub-{sub}.html")
 if name == "firstlevel":
     put(f"firstlevel/sub-{sub}/sub-{sub}_summary.tsv", f"subject\ttask\n{sub}\t{stamp}\n")
 if name == "surface_report":
@@ -130,6 +132,14 @@ if os.environ.get("SLEEP_STEP") == name:  # a container whose worker outlives a 
 fail, _, code = os.environ.get("FAIL_STEP", "").partition(":")
 if fail == name:
     sys.exit(int(code or 7))
+'''
+
+# The host's python3: the pipeline's own preprocess.py and lesion_seg.py run for real.
+PYTHON = r'''#!/usr/bin/env bash
+case "$(basename "$1")" in
+    shift_events.py|make_report.py|group_tables.py) exec "$FAKE_PYTHON" "$FAKES/step.py" "$@" ;;
+esac
+exec "$FAKE_PYTHON" "$@"
 '''
 
 APPTAINER = r'''#!/usr/bin/env bash
@@ -183,14 +193,23 @@ class Project:
         shims = self.root / "bin"
         shims.mkdir()
         for name, text in (("apptainer", APPTAINER), ("flock", FLOCK.replace("{python}", sys.executable)),
-                           ("python3", f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')):
-            (shims / name).write_text(text)
-            (shims / name).chmod(0o755)
+                           ("python3", PYTHON)):
+            self.shim(name, text)
         (self.root / "license.txt").write_text("x")
         self.env = {**os.environ, "PROJECT": str(self.root), "SOFTWARE": str(self.root / "software"),
                     "FS_LICENSE": str(self.root / "license.txt"), "FAKES": str(self.fakes),
                     "FAKE_PYTHON": sys.executable, "PATH": f"{shims}:{os.environ['PATH']}",
                     "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def shim(self, name, text):
+        (self.root / "bin" / name).write_text(text)
+        (self.root / "bin" / name).chmod(0o755)
+
+    def without_apptainer(self):
+        """As inside the fMRIPrep container: its tools are called directly, and there is no MRIQC."""
+        (self.root / "bin" / "apptainer").unlink()
+        self.shim("fmriprep", '#!/usr/bin/env bash\nexec "$FAKE_PYTHON" "$FAKES/fmriprep.py" "$@"\n')
+        self.shim("python", '#!/usr/bin/env bash\nexec "$FAKE_PYTHON" "$FAKES/step.py" "$@"\n')
 
     # ---- raw data
     def image(self, rel, meta=None, tag="", volumes=100):
@@ -261,6 +280,10 @@ class Project:
             except ProcessLookupError:
                 pass
         return found
+
+    def steps(self):
+        log = self.root / "steps.log"
+        return [line.split()[0] for line in log.read_text().splitlines()] if log.exists() else []
 
     def status(self):
         return (self.root / "logs" / f"sub-{self.sub}_status").read_text().strip()

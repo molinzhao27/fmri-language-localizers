@@ -323,11 +323,11 @@ class MotorEventsTests(unittest.TestCase):
             {
                 "onset": [1.0, 5.0, 9.0, 13.0, 17.0, 21.0],
                 "duration": [2.0] * 6,
-                "response": ["1!", 2, "2!", 0, "n/a", 2],
+                "response": ["1!", 2, "2@", 0, "n/a", 2],
                 "rt": ["0.4", 0.55, "0.25", "n/a", "0.3", "n/a"],
             }
         )
-        # Rows 0 ("1!", 0.4), 1 (2, 0.55), 2 ("2!", 0.25) are valid; 0/n/a response and n/a RT are skipped safely.
+        # Rows 0 ("1!", 0.4), 1 (2, 0.55), 2 ("2@", 0.25) are valid; 0/n/a response and n/a RT are skipped safely.
         np.testing.assert_allclose(motor_events.scored(ev), [1.4, 5.55, 9.25])
 
     def test_alm_run_id_zero_and_empty_scored_diary_recovery(self):
@@ -338,7 +338,7 @@ class MotorEventsTests(unittest.TestCase):
             "runId 0 time 1.250 keyDown 1!\n"
             "runId 0 time 4.500 keyDown 2\n"
             "runId 0 time 6.000 keyDown 0\n"       # keyDown 0 is not a button press
-            "runId 0 time 25.000 keyDown 2!\n"     # beyond scan max_t (12.0) => excluded
+            "runId 0 time 25.000 keyDown 2@\n"     # beyond scan max_t (12.0) => excluded
             "runId 1 time 2.000 keyDown 1!\n"      # different runId => ignored
         )
 
@@ -369,6 +369,54 @@ class MotorEventsTests(unittest.TestCase):
         attached2 = motor_events.attach(ev_2afc.copy(), raw)
         self.assertEqual(attached2.attrs["motor_source"], "ALM diary including extra presses")
         np.testing.assert_allclose(attached2.attrs["motor_onsets"], [1.25, 4.50])
+
+    def test_every_button_name_counts_and_triggers_do_not(self):
+        pressed = ["1", "1!", "2", "2@", "3", "3#", "4", "4$", "5%", "9(", 3, 2.0, "1.0", " 4$ "]
+        other = [0, "0", "0)", 0.0, "0.0", "n/a", np.nan, None, "", "t", "T", "5t", "11", "12!", "space", "1.5", -1]
+        got = motor_events.responded(pd.Series(pressed + other, index=range(5, 5 + len(pressed + other)), dtype=object))
+        self.assertEqual(got.dtype, bool)
+        self.assertEqual(got.tolist(), [True] * len(pressed) + [False] * len(other))
+        self.assertEqual(got.index[0], 5)
+        # Numeric columns as pandas reads them, with and without gaps.
+        self.assertEqual(motor_events.responded(pd.Series([1, 0, 4])).tolist(), [True, False, True])
+        self.assertEqual(motor_events.responded(pd.Series([1.0, np.nan, 0.0])).tolist(), [True, False, False])
+        self.assertEqual(motor_events.responded(pd.Series([], dtype=object)).tolist(), [])
+        ev = pd.DataFrame({"onset": [0.0, 5.0, 10.0, 15.0, 20.0], "duration": 5.0,
+                           "response": ["2@", "3#", "4$", "t", "n/a"], "rt": [0.5] * 5})
+        np.testing.assert_allclose(motor_events.scored(ev), [0.5, 5.5, 10.5])
+
+    def _alm_run(self, run_id=7):
+        raw = self.func / "sub-S1_ses-01_task-almrhymevisual_run-01_events.tsv"
+        raw.with_suffix(".json").write_text(json.dumps({"AlmRunId": run_id}))
+        return raw, pd.DataFrame({"onset": [0.0, 5.0], "duration": [5.0, 5.0],
+                                  "trial_type": ["language_match", "control_match"],
+                                  "response": ["2@", "3#"], "rt": [1.0, 0.75]})
+
+    def test_diary_presses_with_shifted_key_names(self):
+        raw, ev = self._alm_run()
+        (self.logs / "a_diary.txt").write_text(
+            "runId 7 time 0.000 keyDown t\n"
+            "runId 7 time 1.000 keyDown 2@\n"
+            "runId 7 time 2.260 keyDown T\n"
+            "runId 7 time 3.100 keyDown 4$\n"  # an extra, unscored press
+            "runId 7 time 5.750 keyDown 3#\n"
+            "runId 71 time 6.000 keyDown 1!\n"
+        )
+        attached = motor_events.attach(ev, raw)
+        self.assertEqual(attached.attrs["motor_source"], "ALM diary including extra presses")
+        np.testing.assert_allclose(attached.attrs["motor_onsets"], [1.0, 3.1, 5.75])
+
+    def test_diaries_that_disagree_about_a_run_stop_the_analysis(self):
+        raw, ev = self._alm_run()
+        log = "runId 7 time 1.000 keyDown 2@\nrunId 7 time 5.750 keyDown 3#\n"
+        (self.logs / "a_diary.txt").write_text(log)
+        (self.logs / "b_diary.txt").write_text("header of a copy\n" + log)  # the same presses: no conflict
+        (self.logs / "c_diary.txt").write_text("runId 7 time 0.000 keyDown t\n")  # never got to a press
+        np.testing.assert_allclose(motor_events.attach(ev.copy(), raw).attrs["motor_onsets"], [1.0, 5.75])
+        # Another session's program restarted its run numbers.
+        (self.logs / "b_diary.txt").write_text("runId 7 time 2.500 keyDown 1!\n")
+        with self.assertRaisesRegex(ValueError, r"run 7 has different button presses in 2 diaries \(a_diary.txt, b_diary.txt\)"):
+            motor_events.attach(ev.copy(), raw)
 
 
 if __name__ == "__main__":

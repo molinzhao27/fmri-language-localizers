@@ -7,17 +7,22 @@ import numpy as np
 import pandas as pd
 
 
-def _responded(series):
-    """True for any valid non-zero numeric response key (stripping trailing '!')."""
-    resp = pd.to_numeric(series.astype(str).str.rstrip("!"), errors="coerce")
-    return resp.notna() & (resp != 0)
+# Psychtoolbox names a number-row key by both of its symbols ("1!", "2@", "3#", "4$"), a keypad or
+# response-box button by the digit alone; pandas reads a column with gaps as "1.0".
+_BUTTON = re.compile(r"[1-9](?:\.0+)?[!@#$%^&*(]?")
+
+
+def responded(series):
+    """True where a logged key is one of the buttons 1-9, under any of its names. False for no
+    response (0, n/a) and for the scanner trigger (t)."""
+    return pd.Series(series).map(lambda key: bool(_BUTTON.fullmatch(str(key).strip()))).astype(bool)
 
 
 # Fallback button-press times from scored events.tsv rows (onset + RT)
 def scored(events):
     if not {"response", "rt"} <= set(events):
         return np.array([])
-    hit = _responded(events.response)
+    hit = responded(events.response)
     rt = pd.to_numeric(events.rt, errors="coerce")
     onset = pd.to_numeric(events.onset, errors="coerce")
     ok = hit & rt.notna() & (rt >= 0) & onset.notna()
@@ -70,7 +75,7 @@ def attach(ev, raw):
             if len(press) != n_trials or len(probe_onset) != n_trials:
                 continue
             hit = press > 0
-            if not np.array_equal(hit, _responded(trials.response).to_numpy()):
+            if not np.array_equal(hit, responded(trials.response).to_numpy()):
                 raise ValueError(f"{raw.name}: response log mismatch")
             rt_hit = pd.to_numeric(trials.rt.iloc[np.flatnonzero(hit)], errors="coerce").to_numpy(float)
             if not (np.isfinite(rt_hit).all() and np.allclose((press - probe_onset)[hit], rt_hit, atol=0.003)):
@@ -81,18 +86,22 @@ def attach(ev, raw):
             origin = "recorded probe key time"
     # ALM tasks: pull all keyDown presses (including un-scored extras) from the diary log
     elif meta.get("AlmRunId") is not None and meta.get("AlmRunId") != "":
-        pat = re.compile(
-            r"^runId " + re.escape(str(meta["AlmRunId"])) + r" time ([\d.]+) keyDown [1-9]\d*!?\s*$", re.M
-        )
+        pat = re.compile(r"^runId " + re.escape(str(meta["AlmRunId"])) + r" time ([\d.]+) keyDown (\S+)\s*$", re.M)
         max_t = float((pd.to_numeric(ev.onset, errors="coerce") + pd.to_numeric(ev.duration, errors="coerce").fillna(0.0)).max()) if len(ev) else np.inf
+        diaries = {}  # press times -> diary; a second copy of the same log is no conflict
         for diary in sorted(source.glob("*diary*.txt")):
-            keys = np.array([float(t) for t in pat.findall(diary.read_text(errors="replace"))])
-            if not len(keys):
-                continue
+            logged = pd.DataFrame(pat.findall(diary.read_text(errors="replace")), columns=["time", "key"])
+            keys = tuple(logged.time[responded(logged.key)].astype(float))
+            if keys:
+                diaries.setdefault(keys, diary.name)
+        if len(diaries) > 1:
+            raise ValueError(f"{raw.name}: run {meta['AlmRunId']} has different button presses in "
+                             f"{len(diaries)} diaries ({', '.join(diaries.values())})")
+        if diaries:
+            keys = np.array(next(iter(diaries)))
             if not len(times) or np.all(np.min(abs(keys[:, None] - times[None, :]), axis=0) <= 0.003):
                 times = keys[(keys >= 0) & (keys <= max_t)]
                 origin = "ALM diary including extra presses"
-                break
     ev.attrs.update(motor_onsets=times.tolist(), motor_source=origin)
     return ev
 

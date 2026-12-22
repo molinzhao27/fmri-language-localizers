@@ -483,7 +483,10 @@ def rest_maps_for(sub, hemis):
     out = []
     for key, title, *_ in resting_state.seeds_for(sub):
         paths = {h: rdir / f"sub-{sub}_seed-{key}_hemi-{h}_{resting_state.SUFFIX}" for h in "LR"}
-        if not all(p.exists() for p in paths.values()):
+        found = [p.exists() for p in paths.values()]
+        if not all(found):  # a seed without usable cortex has no maps (status in the rest summary)
+            if any(found):
+                print(f"WARNING: sub-{sub} seed {key}: map missing for one hemisphere; seed left out", file=sys.stderr)
             continue
         r_vals, nd = {}, {}
         for h in "LR":
@@ -527,7 +530,7 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, re
         entry = {"title": title, "levels": levels, "first": first, "pairs": []}
         counts = hemis["L"].get("counts", {})
         if task in counts:
-            entry["runs"] = len(fl.runs_for(sub,task))
+            entry["runs"] = len(fl.usable_runs(sub, task))  # the counts cover only the runs in the maps
             entry["counts"] = {h: chunk(parts, f"{task}.runs.{h}", d["counts"][task].astype(np.uint16))
                                for h,d in hemis.items()}
         for a, b, contrast, paths in found:
@@ -615,6 +618,8 @@ def subject(sub):
             count_path = fl.OUT/f"sub-{sub}"/"estimates"/f"sub-{sub}_task-{task}_hemi-{h}_desc-runs.shape.gii"
             if count_path.exists():
                 d["counts"][task] = nib.load(count_path).darrays[0].data
+    # Full coverage means every run in the maps. Preprocessed runs left out of them do not count.
+    usable = {task: len(fl.usable_runs(sub, task)) for task in {t for h in "LR" for t in hemis[h]["counts"]}}
     wanted = {(task, contrast): paths for task, contrast, _, paths in maps}
     wanted.update({(task, contrast): paths for task, _, _, _, found in tasks for _, _, contrast, paths in found})
     sampled, no_data, coverage = {}, {}, {}
@@ -651,7 +656,7 @@ def subject(sub):
     for task, *_ in tasks:
         if all(task in hemis[h]["counts"] for h in "LR"):
             inputs = viewer_inputs.setdefault(task, {})
-            inputs["runs"] = len(fl.runs_for(sub, task))
+            inputs["runs"] = usable[task]
             for h in "LR":
                 inputs[h] = hemis[h]["counts"][task].astype(np.uint16)
     for task, inputs in viewer_inputs.items():
@@ -668,9 +673,8 @@ def subject(sub):
             images = []
             mark = no_data[task,contrast,v].copy()
             if v=="surface" and task in hemis["L"]["counts"]:
-                n = len(fl.runs_for(sub,task))
                 for h in hemis:
-                    mark[h] = mark[h] | (hemis[h]["cortex"] & (hemis[h]["counts"][task]<n))
+                    mark[h] = mark[h] | (hemis[h]["cortex"] & (hemis[h]["counts"][task] < usable[task]))
             for view in views:
                 rgb = np.vstack([map_colors(hemis[h],sampled[task,contrast,v][h],
                                             mark[h],table)
@@ -679,6 +683,11 @@ def subject(sub):
             panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  {title}  ({label})",
                          out / f"sub-{sub}_task-{task}_contrast-{contrast}{suffix}_surface.png", note=note)
     rest = rest_maps_for(sub, hemis)
+    if (fl.ROOT / "derivatives" / "rest" / f"sub-{sub}").is_dir():
+        drawn = {f"sub-{sub}_seed-{key}_surface.png" for key, *_ in rest}
+        for old in out.glob(f"sub-{sub}_seed-*_surface.png"):
+            if old.name not in drawn:  # a panel of a seed that no longer has maps
+                old.unlink()
     if rest:
         rcols = lut().copy()
         vals = np.linspace(-REST_VMAX, REST_VMAX, 256)
@@ -1488,8 +1497,10 @@ function start(buffer) {
       try { renderer.forceContextLoss(); } catch (_) {}
     }
   }
-  window.addEventListener("pagehide", cleanup);
-  window.addEventListener("beforeunload", cleanup);
+  // Release the graphics memory only when the page is really gone. A page kept in the back/forward cache
+  // (persisted) is shown again as it was, and a navigation announced by beforeunload can be cancelled.
+  window.addEventListener("pagehide", e => { if (!e.persisted) cleanup(); });
+  window.addEventListener("pageshow", e => { if (e.persisted) resize(); });
 
   // The all-participants page (derivatives/reports/viewer.html) shows this page in a frame. When
   // the participant is switched it asks the page on screen for its settings and hands them to the

@@ -74,6 +74,24 @@ class LesionTestCase(unittest.TestCase):
                          ls.brain_volume(self.deriv, "X"), 7, True)
         return mask
 
+    def model_tree(self):
+        """Minimal fake model files: (results folder, SynthStrip weights)."""
+        res = self.root / "results"
+        base = res / "Dataset013_ATLASv2"
+        for config in ls.CONFIGS:
+            folder = base / f"nnUNetTrainer__nnUNetPlans__{config}"
+            for f in ls.FOLDS:
+                (folder / f"fold_{f}").mkdir(parents=True)
+                (folder / f"fold_{f}" / "checkpoint_final.pth").write_bytes(b"w")
+            (folder / "dataset.json").write_text("{}")
+            (folder / "plans.json").write_text(json.dumps({"configurations": {c: {} for c in ls.CONFIGS}}))
+        (base / "ensembles" / ENS).mkdir(parents=True)
+        (base / "ensembles" / ENS / "postprocessing.pkl").write_bytes(b"pp")
+        (base / "ensembles" / ENS / "plans.json").write_text("{}")
+        strip = self.root / "synthstrip.1.pt"
+        strip.write_bytes(b"s")
+        return res, strip
+
 
 class NnunetReplica(LesionTestCase):
     def test_chronic_commands_match_upstream(self):
@@ -272,21 +290,7 @@ class NnunetReplica(LesionTestCase):
             self.assertEqual(ls.pick_device("auto"), "cpu")
 
     def test_run_atomic_staging_header_preservation_and_clip_warning(self):
-        # Build minimal fake model tree.
-        res = self.root / "results"
-        base = res / "Dataset013_ATLASv2"
-        for config in ls.CONFIGS:
-            folder = base / f"nnUNetTrainer__nnUNetPlans__{config}"
-            for f in ls.FOLDS:
-                (folder / f"fold_{f}").mkdir(parents=True)
-                (folder / f"fold_{f}" / "checkpoint_final.pth").write_bytes(b"w")
-            (folder / "dataset.json").write_text("{}")
-            (folder / "plans.json").write_text(json.dumps({"configurations": {c: {} for c in ls.CONFIGS}}))
-        (base / "ensembles" / ENS).mkdir(parents=True)
-        (base / "ensembles" / ENS / "postprocessing.pkl").write_bytes(b"pp")
-        (base / "ensembles" / ENS / "plans.json").write_text("{}")
-        strip = self.root / "synthstrip.1.pt"
-        strip.write_bytes(b"s")
+        res, strip = self.model_tree()
 
         # Save input T1w with explicit spatial units so header copying is observable.
         ref_hdr = nib.Nifti1Header()
@@ -348,6 +352,77 @@ class NnunetReplica(LesionTestCase):
         self.assertEqual(rec_nb["voxel_count"], 64)
         self.assertIsNone(rec_nb["brain_mask_voxels_removed"])
         self.assertNotIn("brain_mask_clipped_gt25pct", rec_nb["caution_flags"])
+
+    def test_inference_sees_xyz_axes_and_outputs_return_to_the_stored_grid(self):
+        res, strip = self.model_tree()
+        shape = (18, 24, 22)
+        ramp = np.random.default_rng(4).permutation(np.prod(shape)).reshape(shape).astype(np.int16)
+
+        def oriented(axcodes, tilt=0.0):
+            """Affine of a volume stored with these axes, turned by `tilt` degrees and centred on 0."""
+            sin, cos = np.sin(np.radians(tilt)), np.cos(np.radians(tilt))
+            affine = np.eye(4)
+            directions = nib.orientations.inv_ornt_aff(nib.orientations.axcodes2ornt(axcodes), shape)[:3, :3].T
+            turn = np.array([[1, 0, 0], [0, cos, -sin], [0, sin, cos]]) @ np.array([[cos, -sin, 0], [sin, cos, 0], [0, 0, 1]])
+            affine[:3, :3] = turn @ directions * [1.0, 0.9, 1.2]
+            affine[:3, 3] = -affine[:3, :3] @ ((np.array(shape) - 1) / 2) + [3.0, -7.0, 11.0]
+            self.assertEqual(nib.aff2axcodes(affine), tuple(axcodes))
+            return affine
+
+        staged = {}
+
+        def fake_subproc(argv, check=True, env=None):
+            """A "model" that labels bright voxels, so its answer can be checked voxel by voxel."""
+            out_dir = Path(argv[argv.index("-o") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            source = out_dir.parent / "input/sub-X_0000.nii.gz"
+            img = nib.load(source)
+            staged["bytes"], staged["axes"] = source.read_bytes(), "".join(nib.aff2axcodes(img.affine))
+            data = np.asarray(img.dataobj, np.float32)
+            if argv[0] == "nnUNetv2_predict":
+                p = (data / data.max()).transpose(2, 1, 0)
+                np.savez_compressed(out_dir / "sub-X.npz", probabilities=np.stack([1 - p, p]))
+                lps = np.diag([-1.0, -1.0, 1.0, 1.0]) @ img.affine
+                spacing = np.linalg.norm(lps[:3, :3], axis=0)
+                (out_dir / "sub-X.pkl").write_bytes(pickle.dumps({"sitk_stuff": {
+                    "spacing": tuple(spacing), "origin": tuple(lps[:3, 3]),
+                    "direction": tuple((lps[:3, :3] / spacing).ravel())}}))
+            elif argv[0] == "nnUNetv2_apply_postprocessing":
+                nib.save(nib.Nifti1Image((data > 9000).astype(np.uint8), img.affine), out_dir / "sub-X.nii.gz")
+
+        def fake_synthstrip(image, folder, model, threads):
+            img = nib.load(image)
+            out = Path(folder) / "T1_brain_mask.nii.gz"
+            nib.save(nib.Nifti1Image((np.asarray(img.dataobj) > 100).astype(np.uint8), img.affine), out)
+            return out
+
+        for axcodes, tilt, seen in (("PSR", 0, "RAS"), ("ASL", 14, "RAS"), ("SPR", 0, "RAS"), ("IRA", -20, "RAS"),
+                                    ("LIP", 9, "RAS"), ("RAS", 11, "RAS"), ("LAS", 0, "LAS"), ("RPI", -12, "RPI")):
+            with self.subTest(stored=axcodes, tilt=tilt):
+                affine = oriented(axcodes, tilt)
+                source = nib.Nifti1Image(ramp * 2.5 + 3, affine)
+                source.header.set_data_dtype(np.int16)  # stored with a scale factor, as scanners often do
+                nib.save(source, self.t1w)
+                stored = np.asarray(nib.load(self.t1w).dataobj)
+                with patch("lesion_seg.subprocess.run", side_effect=fake_subproc), \
+                        patch("lesion_seg.synthstrip_brain", side_effect=fake_synthstrip), patch("sys.stdout"):
+                    rec = ls.run("X", device="cpu", threads=2, deriv=self.deriv, results=res, synthstrip=strip,
+                                 work=self.root / "work_axes")
+                self.assertEqual(staged["axes"], seen)
+                if axcodes == seen:  # nothing changes for images already stored in x, y, z order
+                    self.assertEqual(staged["bytes"], self.t1w.read_bytes())
+                self.assertEqual(rec["inference_axes"], {"stored": axcodes, "used": seen})
+                outputs = {"mask": ls.mask_path(self.deriv, "X", "nnunet"), "prob": ls.probseg_path(self.deriv, "X"),
+                           "brain": ls.mask_path(self.deriv, "X", "synthstrip")}
+                images = {k: nib.load(v) for k, v in outputs.items()}
+                for img in images.values():
+                    self.assertEqual(img.shape, shape)
+                    np.testing.assert_allclose(img.affine, affine, atol=1e-5)
+                np.testing.assert_array_equal(np.asarray(images["mask"].dataobj), stored > 9000)
+                np.testing.assert_array_equal(np.asarray(images["brain"].dataobj), stored > 100)
+                np.testing.assert_allclose(np.asarray(images["prob"].dataobj), stored / stored.max(), atol=1e-6)
+                with patch("sys.stdout"):
+                    self.assertEqual(ls.metrics("X", self.deriv)["inference_axes"]["used"], seen)  # kept on refresh
 
     def test_run_lesion_seg_sh_launcher_hardening(self):
         import os
@@ -486,6 +561,35 @@ class Metrics(LesionTestCase):
         # reviewed_from_sha256 and input_t1w MUST remain from the original review, not the newer rerun!
         self.assertEqual(rev2["reviewed_from_sha256"], h1)
         self.assertEqual(rev2["input_t1w"], orig_t1w_rel)
+
+    def test_redrawn_review_takes_provenance_from_the_current_segmentation(self):
+        self.nnunet_outputs()
+        self.lesion_mask("reviewed", (slice(4, 9), slice(5, 10), slice(5, 10)))
+        with patch("sys.stdout"):
+            ls.metrics("X", self.deriv)
+        # The T1w is exported again and segmented again. The old review no longer belongs to it.
+        save(np.random.default_rng(5).random(self.shape).astype(np.float32) * 100 + 50, self.t1w, self.affine)
+        auto = self.nnunet_outputs(region=(slice(2, 8), slice(5, 10), slice(5, 10)))
+        with patch("sys.stdout"), self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            ls.metrics("X", self.deriv)
+        # A new review of the new segmentation needs no manual clean-up, and says what it was drawn from.
+        self.lesion_mask("reviewed", (slice(3, 9), slice(5, 10), slice(5, 10)))
+        with patch("sys.stdout") as out:
+            record = ls.metrics("X", self.deriv)
+        self.assertEqual(record["reviewed_from_sha256"], ls.sha256(auto))
+        self.assertEqual(record["input_t1w_sha256"], ls.sha256(self.t1w))
+        self.assertIn("reviewed mask changed", "".join(c.args[0] for c in out.write.call_args_list))
+        self.assertFalse(ls.active_lesion_metrics(self.deriv, "X")["stale"])
+
+    def test_redrawn_hand_mask_without_segmentation_keeps_its_t1w(self):
+        self.lesion_mask("reviewed")
+        path = ls.metrics_path(self.deriv, "X", "reviewed")
+        other = save(np.full(self.shape, 9.0, np.float32), self.root / "scans/custom_T1w.nii.gz", self.affine)
+        path.write_text(json.dumps({"input_t1w": str(other), "input_t1w_sha256": "old", "mask_sha256": "old",
+                                    "reviewed_from_sha256": None}))
+        with patch("sys.stdout"):
+            record = ls.metrics("X", self.deriv)
+        self.assertEqual(record["input_t1w_sha256"], ls.sha256(other))
 
     def test_qc_png_bitmap_markers_and_probseg_contour(self):
         import struct
@@ -1030,6 +1134,14 @@ class AnalysisConsumers(LesionTestCase):
         self.assertIn("&lt; 10 cm³", page)
         self.assertIn("periventricular", page)
         self.assertIn("sub-X_desc-lesion_qc.png", page)
+        self.assertIn("restricted to a SynthStrip brain mask", page)
+        # The fixture's brain mask is centred on x = 0, so move the split to tell the two rules apart.
+        metrics = ls.metrics_path(self.deriv, "X", "nnunet")
+        metrics.write_text(json.dumps({**json.loads(metrics.read_text()), "hemisphere_x_mid_mm": 6.24}))
+        with patch.object(make_report, "DERIV", self.deriv):
+            page = "".join(make_report.lesion_section("X", self.deriv))
+        self.assertIn("<th>left, x &lt; 6.2 mm (cm³)</th><th>right, x ≥ 6.2 mm (cm³)</th>", page)
+        self.assertIn("centre of the brain mask", page)
         self.lesion_mask("reviewed")
         with patch.object(make_report, "DERIV", self.deriv):
             stale = "".join(make_report.lesion_section("X", self.deriv))
@@ -1038,6 +1150,23 @@ class AnalysisConsumers(LesionTestCase):
                 ls.metrics("X", self.deriv)
             reviewed = "".join(make_report.lesion_section("X", self.deriv))
         self.assertIn("Reviewed (human-edited mask)", reviewed)
+
+    def test_report_lesion_wording_without_brain_mask(self):
+        mask = self.lesion_mask()
+        ls.write_metrics(self.deriv, "X", "nnunet", mask, self.t1w, None, None, None, False)
+        with patch.object(make_report, "DERIV", self.deriv):
+            page = "".join(make_report.lesion_section("X", self.deriv))
+            self.assertNotIn("restricted to a SynthStrip brain mask", page)
+            self.assertIn("without a brain mask", page)
+            self.assertIn("<th>left, x &lt; 0.0 mm (cm³)</th><th>right, x ≥ 0.0 mm (cm³)</th>", page)
+            self.assertIn("scanner x = 0", page)
+            # A hand-drawn mask says nothing about how the automated one was made.
+            self.lesion_mask("reviewed")
+            ls.metrics_path(self.deriv, "X", "nnunet").unlink()
+            with patch("sys.stdout"):
+                ls.metrics("X", self.deriv)
+            page = "".join(make_report.lesion_section("X", self.deriv))
+        self.assertNotIn("brain mask.", page)
 
     def test_rest_table_lesion_columns_only_with_lesion(self):
         rest = self.deriv / "rest/sub-X"

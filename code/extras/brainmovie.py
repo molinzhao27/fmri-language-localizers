@@ -28,6 +28,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # code/
 import firstlevel as fl
+from animate import clear_frames
 
 FRAMES_PER_VOLUME = 2
 CYCLE_STEP_S = 0.5
@@ -232,7 +233,8 @@ def main():
     # Light 3-volume edge-replicated temporal smoothing for the full-run animation.
     smooth = {h: smooth_timeseries(d, kernel=(0.25, 0.5, 0.25)) for h, d in data.items()}
     times = np.arange(0, n * tr, tr / FRAMES_PER_VOLUME)
-    (out / "run").mkdir(parents=True, exist_ok=True)
+    for kind in ("run", "cycle"):  # both, because not every run has a cycle to replace an old one
+        clear_frames(out / kind)
     for i, t in enumerate(times):
         tex = {h: at([t], s)[:, 0] for h, s in smooth.items()}
         jobs.append((out / "run" / f"frame_{i:04d}.png", tex, "run", t))
@@ -260,7 +262,6 @@ def main():
             if onsets and np.isfinite(length) and length > 0:
                 offsets = np.arange(0, length, CYCLE_STEP_S)
                 cycle = {h: np.mean([at(o + offsets, d) for o in onsets], axis=0) for h, d in data.items()}
-                (out / "cycle").mkdir(parents=True, exist_ok=True)
                 for i, t in enumerate(offsets):
                     jobs.append((out / "cycle" / f"frame_{i:04d}.png", {h: c[:, i] for h, c in cycle.items()}, "cycle", t))
                 ctx["cycle"] = dict(

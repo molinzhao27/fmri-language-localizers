@@ -22,10 +22,10 @@ See [Harms et al.](https://doi.org/10.1016/j.neuroimage.2018.09.060) for the des
 
 1. Use the reference series and its matching field maps together. Check image orientation and polarity in reconstructed images and converted BIDS metadata. The export uses the sequence polarity inversion for PA. Console names and an AP label in the routine settings alone can mislead.
 2. Verify the NIfTI matrix, voxel spacing, frame count and BIDS sidecars against the table. Inspect effective echo spacing and total readout from the actual export. Do not overwrite metadata to make an acquisition match. Check field map links, shim, coverage, registration and dropout, especially in temporal cortex. Review motion, physiology recordings, alertness, fixation and retained duration.
-3. Record the acquisition version and keep the old long-TE runs in a separate stratum. Estimate AP/PA agreement within each session and independent agreement between sessions. Preserve single-run summaries. A comparison of the first two runs only cannot establish cross-session stability.
+3. Record the acquisition version and keep the old long-TE runs in a separate stratum. Estimate AP/PA agreement within each session and independent agreement between sessions. Preserve single-run summaries. The pipeline's split-half value compares phase-encoding polarities across all runs, so it cannot establish cross-session stability.
 4. The native-surface connectivity branch here uses fMRIPrep, nuisance regression, censoring and band-pass filtering. Its seeds are study-specific. For processing parity, also retain the correct structural and field-map inputs and plan a separate validated [HCP pipeline](https://github.com/Washington-University/HCPpipelines) branch. The [2026 AABC release](https://www.humanconnectome.org/study/hcp-lifespan-aging/data-releases) recommends multimodal registration and cleaning of spatially and temporally structured noise. That data release does not imply a new scanner prescription.
 
-Run this read-only check once per AP/PA pair, in acquisition order, with converted NIfTI files and their adjacent JSON sidecars. It flags missing fields for review. It does not validate the spin echoes or certify equivalence to HCP.
+Run this read-only check once per AP/PA pair, in acquisition order, with converted NIfTI files and their adjacent JSON sidecars. It flags missing fields for review, except partial Fourier and in-plane acceleration, which converters write only when they are in use. It does not validate the spin echoes or certify equivalence to HCP.
 
 ```bash
 python3 code/check_hcp_rest.py path/to/AP_bold.nii.gz path/to/PA_bold.nii.gz
@@ -33,21 +33,43 @@ python3 code/check_hcp_rest.py path/to/AP_bold.nii.gz path/to/PA_bold.nii.gz
 
 ## Run quality and pooling
 
-A 488-frame run at TR 0.8 s has 71 cosine dimensions in the 0.01–0.10 Hz pass band. With 37 independent nuisance terms, only 34 dimensions remain before censoring. Inspect each run in `sub-*_rest_runs.tsv`. The table reports the actual residual dimension, flags values below 40 and lists the censoring mode, nuisance counts and reason for each fallback or exclusion.
+A 488-frame run at TR 0.8 s has 71 cosine dimensions in the 0.01–0.10 Hz pass band. With 37 independent nuisance terms, only 34 dimensions remain before censoring. `resting_state.py --high-pass-only` drops the 0.10 Hz limit and keeps far more dimensions on fast-TR runs. `--low-pass-hz HZ` moves it. Inspect each run in `sub-*_rest_runs.tsv`. The table reports the filter band (`high_pass_hz`, `low_pass_hz`, empty without a low-pass), the residual dimension, the run weight, the censoring mode, the nuisance counts and the reason for each fallback or exclusion. Dimensions below 40 are noted.
 
-The standard model censors startup frames and each FD > 0.5 mm or standardized DVARS > 1.5 spike with one neighboring frame on each side. Runs losing more than 30% of frames under that rule are skipped before fitting. Otherwise the pipeline keeps the first joint projection with at least 20 residual dimensions.
+The standard model censors startup frames and each FD > 0.5 mm or standardized DVARS > 1.5 spike with one neighboring frame on each side. The pipeline keeps the first of these joint projections that censors at most 30% of the frames and leaves at least 20 residual dimensions:
 
-1. Use padded censoring, 10 combined-mask aCompCor components and 24 motion terms.
-2. Remove neighbor padding. Continue to censor startup frames and spikes.
-3. Keep padding off and use the first five aCompCor components.
-4. Also drop squared motion terms, keeping the six parameters and their derivatives.
+1. Padded censoring, 10 combined-mask aCompCor components and 24 motion terms.
+2. No neighbor padding. Startup frames and spikes are still censored.
+3. No padding and the first five aCompCor components.
+4. As 3, without squared motion terms, keeping the six parameters and their derivatives.
+
+A run with more than 30% of its frames censored even without padding, or with fewer than 20 dimensions under every model, is skipped. If no run qualifies, the analysis stops.
 
 Each attempt retains the same pass band, linear trend, cortical global signal and its derivative. Sensitivity fits reuse the selected model while omitting global signal terms or DVARS censoring. Reduced nuisance control can leave more motion artifact. Compare the run notes and sensitivity results before interpreting pooled maps.
 
-Runs still below 20 dimensions are skipped. If none qualify, the analysis stops. Only usable runs contribute to signal, common coverage, duration and connectivity. Pooling weights each Fisher z by that run’s residual dimension and converts the mean back to Pearson r. The first two usable runs supply the split-half comparison.
+Only usable runs contribute to signal, common coverage, duration and connectivity. Pooling averages Fisher z over runs and converts the mean back to Pearson r. Each run is weighted by `run_weight`, its cortex-wide effective degrees of freedom minus 3 and at least 1. The effective number is below the residual dimension when power is concentrated at a few frequencies. A second r map (`desc-fcNoGsr`) repeats this without the global signal terms.
+
+`split_half_r` is the spatial correlation over both hemispheres, without the seed and its 5 mm buffer, between maps pooled within two halves of the runs. With exactly two phase-encoding directions, the halves are all runs of one against all runs of the other. Otherwise they are alternate runs. `split_half` in the summary states which was used.
+
+## Z maps
+
+The Z map divides the averaged Fisher z by its standard error. The variance in each run follows from the effective degrees of freedom of that seed–vertex pair, estimated from the power of the two series in frequency bands of the residual space. Two low-frequency series share few independent samples, so the same r gives a smaller Z than for white noise. In simulations with independent series, |Z| > 1.96 occurred in 4–6% of pairs for white, low-frequency and mixed spectra, with the band-pass and with the high-pass alone (`code/tests/test_rest_status.py`). Truly correlated pairs lose up to about 6% of Z.
+
+This holds for stationary Gaussian series. It covers neither residual motion and physiology nor the number of vertices, and says nothing about between-day stability. `z_dof_median` gives the median pooled degrees of freedom over the cortex for each seed.
+
+## Seed status and method version
+
+`sub-*_rest_summary.tsv` has one row per seed, each seed being one region in one hemisphere (`hemi`).
+
+| Column | Meaning |
+|---|---|
+| `status` | `ok`: maps were written for both hemispheres. `empty` or `lesioned_empty`: fewer than 5 usable seed vertices in every usable run, so there are no maps. `lesioned_empty` means that the lesion covers part of the seed. |
+| `runs`, `lost_runs` | Runs the seed was estimated in, and usable runs that had too little seed signal. Duration, frames and FD in the row describe the estimated runs. |
+| `method_version` | Raised when the same scans would give different numbers. Tables without it predate version 2, and their Z maps used one effective number for the whole cortex. |
+
+`sub-*_seed_coverage.tsv` has one row per usable run and seed, with `estimated` = `no` where the seed was lost. The HTML report and 3D viewer show maps only for seeds with status `ok`. The method paragraph of the report is written from these tables.
 
 ## Seed definitions
 
 The original seven keys are retained for comparison. Their missing contralateral partners bring the bilateral set to 12. Left and right posterior middle temporal, posterior superior temporal and supramarginal seeds bring it to 18. With both HCP-MMP1 annotations, bilateral projected 55b, precentral 55b and 6v bring it to 24. The anatomical posterior boundary matches the task block analysis. The original posterior temporal seed also includes the banks of the superior temporal sulcus. The broader and narrower seeds overlap.
 
-The seed mask archive stores anatomical masks and midthickness vertex areas. Connectivity averages standardized vertex signals over usable seed vertices in each run. The coverage TSV counts valid and weak vertices, which can overlap. Treat signal loss as missing evidence. Map-to-map comparisons exclude the corresponding seed and a 5 mm mesh buffer. Seed maps describe correlations and do not establish functional necessity or decoding performance.
+The seed mask archive stores anatomical masks and midthickness vertex areas. Connectivity averages the standardized signals of usable seed vertices in each run, weighted by vertex area. The coverage TSV counts valid and weak vertices, which can overlap. Treat signal loss as missing evidence. Map-to-map comparisons exclude the corresponding seed and a 5 mm mesh buffer. Seed maps describe correlations and do not establish functional necessity or decoding performance.

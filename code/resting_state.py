@@ -10,15 +10,19 @@ preprocessed resting-state BOLD runs:
     cosine bandpass at 0.01–0.10 Hz or high-pass-only >= 0.01 Hz via --high-pass-only,
     non-steady-state and FD > 0.5 mm or standardized DVARS > 1.5 frame-censoring regressors)
   - Joint projection, normally censoring one adjacent frame on each side (fallbacks in rest_runs.tsv)
-  - Fisher-z averaged across runs (weighted by spectral effective DOF max(n_eff - 3, 1)), converted
-    back to Pearson r and calibrated fixed-effects Z
+  - Fisher-z averaged across runs (weighted by the cortex-wide effective DOF, max(n_eff - 3, 1)),
+    converted back to Pearson r, and to a fixed-effects Z whose variance uses the effective DOF of each
+    seed-vertex pair (standard normal for independent, stationary Gaussian series)
 
 Outputs in derivatives/rest/sub-<label>/:
   sub-<label>_seed-<key>_hemi-{L,R}_space-fsnative_desc-fc_stat-r.shape.gii       (NaN = no data/medial wall)
   sub-<label>_seed-<key>_hemi-{L,R}_space-fsnative_desc-fcNoGsr_stat-r.shape.gii  pooled no-GSR Pearson r
-  sub-<label>_seed-<key>_hemi-{L,R}_space-fsnative_desc-fc_stat-z.shape.gii       calibrated fixed-effects Z
-  sub-<label>_rest_runs.tsv           run QC, censoring, effective DOF, reduced models and exclusions
-  sub-<label>_rest_summary.tsv        per-seed AP/PA (or odd/even) split-half reliability & contralateral coupling
+  sub-<label>_seed-<key>_hemi-{L,R}_space-fsnative_desc-fc_stat-z.shape.gii       fixed-effects Z
+  sub-<label>_rest_runs.tsv           run QC, filter band, censoring, run weights, reduced models and exclusions
+  sub-<label>_seed_coverage.tsv       usable seed vertices per run, and whether the seed was estimated there
+  sub-<label>_rest_summary.tsv        one row per seed: status ("ok"; "empty" or "lesioned_empty" = fewer than
+                                      5 usable seed vertices in every run, so no maps), the runs that lost it,
+                                      split-half reliability, contralateral coupling and the method version
   sub-<label>_rest_task_corrob.tsv    spatial correlation r between each rest-FC map and surface task maps
   sub-<label>_rest_lesion.json        only with a stroke lesion projection (lesion_seg.py): per-seed lesion
                                       overlap (flagged at >= 25%) and the lesioned vertices left out of the
@@ -57,6 +61,11 @@ FD_CENSOR_MM = 0.5
 DVARS_CENSOR = 1.5
 SEED_BUFFER_MM = 5.0
 MIN_RESIDUAL_DIM = 20
+BAND_DIMS, BAND_RATIO = 5.0, 1.25  # least retained dimensions and frequency ratio of a spectral band
+# Recorded in the summary table; raise it whenever the same scans would give different numbers.
+# No column: earlier code, whose Z used one effective dof for the whole cortex.
+# 2: effective dof behind Z estimated for each seed-vertex pair.
+METHOD_VERSION = 2
 # In order: pad spikes, maximum combined-mask components, include motion squares.
 REST_MODELS = ((True, 10, True), (False, 10, True), (False, 5, True), (False, 5, False))
 
@@ -355,14 +364,25 @@ def clean_timeseries(y_dict, valid_dict, Q, bad, tr):
     return cleaned
 
 
+def dct_loadings(Q):
+    """DCT frequency indices kept by the residual subspace Q and their loadings on its axes."""
+    n = len(Q)
+    k = np.arange(1, n)
+    B = np.sqrt(2.0 / n) * np.cos(np.pi * (np.arange(n)[:, None] + 0.5) * k / n)
+    R = B.T @ Q
+    keep = np.sum(R ** 2, axis=1) > 1e-6
+    return k[keep], R[keep]
+
+
 def effective_dof(cleaned, Q):
-    """Bartlett/spectral effective degrees of freedom inside the residual subspace Q.
+    """Spectral effective degrees of freedom of the whole cortex, used to weight runs.
 
     Estimates the cortical power spectrum across retained DCT frequencies (with Daniell
     frequency smoothing) and evaluates tr(Sigma)^2 / tr(Sigma^2) for Sigma = R^T diag(S) R,
     bounded in [1, Q.shape[1]]. Equals Q.shape[1] for white noise in the passband.
+    Z uses pair_dof instead: one pooled spectrum misstates most seed-vertex pairs.
     """
-    n, d = Q.shape
+    d = Q.shape[1]
     if d <= 1:
         return float(d)
     parts = []
@@ -378,15 +398,10 @@ def effective_dof(cleaned, Q):
     if len(C) > 4096:
         C = C[np.linspace(0, len(C) - 1, 4096, dtype=int)]
     C = C.astype(np.float64, copy=False)
-    k = np.arange(1, n)
-    B = np.sqrt(2.0 / n) * np.cos(np.pi * (np.arange(n)[:, None] + 0.5) * k / n)
-    R = B.T @ Q
-    h_lev = np.sum(R ** 2, axis=1)
-    keep = h_lev > 1e-6
-    if not keep.any():
+    _, R = dct_loadings(Q)
+    if not len(R):
         return float(d)
-    R = R[keep]
-    h_lev = h_lev[keep]
+    h_lev = np.sum(R ** 2, axis=1)
     psd = np.mean((C @ R.T) ** 2, axis=0)
     S = psd / h_lev
     w = min(7, len(S))
@@ -400,6 +415,46 @@ def effective_dof(cleaned, Q):
     tr1 = float(np.trace(Sigma))
     tr2 = float(np.sum(Sigma ** 2))
     return float(np.clip((tr1 * tr1) / max(tr2, 1e-30), 1.0, float(d)))
+
+
+def spectral_bands(Q):
+    """Projection onto DCT frequencies, their membership in bands, and the inverse band moments.
+
+    A series with power s_j per retained dimension of band j has expected band powers u = M s.
+    M includes the leakage between frequencies that censoring and nuisance removal cause.
+    """
+    k, R = dct_loadings(Q)
+    lev = np.sum(R ** 2, axis=1)
+    band, held, first = np.zeros(len(k), int), 0.0, k[0]
+    for i in range(len(k)):
+        if held >= BAND_DIMS and k[i] >= BAND_RATIO * first:
+            band[i:] += 1
+            held, first = 0.0, k[i]
+        held += lev[i]
+    if held < BAND_DIMS and band[-1]:
+        band[band == band[-1]] -= 1  # too few dimensions left for a band of their own
+    member = np.eye(band[-1] + 1)[band]
+    return R, member, np.linalg.inv(member.T @ (R @ R.T) ** 2 @ member)
+
+
+def band_powers(unit, bands):
+    """Power of unit-length residual vectors (rows) in each spectral band. Rows sum to 1."""
+    R, member, _ = bands
+    out = np.empty((len(unit), member.shape[1]), dtype=np.float32)
+    loadings = R.T.astype(np.float32)
+    for i in range(0, len(unit), 8192):
+        out[i:i + 8192] = (unit[i:i + 8192] @ loadings) ** 2 @ member
+    return out
+
+
+def pair_dof(seed_power, power, bands, dim):
+    """Effective dof of the correlation of a seed with each series, were they independent.
+
+    Independent series with residual covariances A and B give var(r) = tr(AB) / (tr A tr B) = 1 / dof.
+    With the band powers u of unit vectors, tr(AB) = u_a' M^-1 u_b. This is dim if either is white,
+    and smaller the more both series keep their power at the same few frequencies.
+    """
+    return 1.0 / np.clip(power @ (bands[2] @ seed_power), 1.0 / dim, 1.0)
 
 
 # Dilate each seed by SEED_BUFFER_MM along the mesh to exclude local autocorrelation in QC
@@ -416,6 +471,19 @@ def corr_map(cleaned, valid_dict, n_verts, seed_hemi, seed_mask, weights=None):
 
     Optionally weights intact seed vertices by vertex surface area (`weights`).
     """
+    ts = seed_series(cleaned, valid_dict, seed_hemi, seed_mask, weights)
+    if ts is None:
+        return None
+    out = {}
+    for h in "LR":
+        r = np.full(n_verts[h], np.nan, dtype=np.float32)
+        r[valid_dict[h]] = cleaned[h] @ ts
+        out[h] = r
+    return out
+
+
+def seed_series(cleaned, valid_dict, seed_hemi, seed_mask, weights=None):
+    """Unit-length mean residual vector of a seed, or None with fewer than 5 usable vertices."""
     valid_seed = seed_mask[valid_dict[seed_hemi]]
     if int(valid_seed.sum()) < 5:
         return None
@@ -437,13 +505,7 @@ def corr_map(cleaned, valid_dict, n_verts, seed_hemi, seed_mask, weights=None):
     norm = float(np.linalg.norm(ts))
     if not np.isfinite(norm) or norm < 1e-10:
         return None
-    ts = (ts / norm).astype(np.float32)
-    out = {}
-    for h in "LR":
-        r = np.full(n_verts[h], np.nan, dtype=np.float32)
-        r[valid_dict[h]] = cleaned[h] @ ts
-        out[h] = r
-    return out
+    return (ts / norm).astype(np.float32)
 
 
 def global_signal(y, valid, lesion=None):
@@ -460,25 +522,39 @@ def fisher_average(entries, hemi):
     return np.tanh(mean).astype(np.float32)
 
 
-def fisher_z_stat(entries, hemi):
-    """Calibrated fixed-effects standard-normal Z map from weighted per-run Fisher z maps."""
+def pooled_dof(entries, dofs, hemi):
+    """Inverse variance of the weighted Fisher z mean, from the per-run dof of each seed-vertex pair."""
+    total = sum(w for w, _ in entries)
+    variance = sum(w ** 2 / np.maximum(n[hemi] - 3.0, 1.0) for (w, _), n in zip(entries, dofs)) / total ** 2
+    return 1.0 / variance
+
+
+def fisher_z_stat(entries, dofs, hemi):
+    """Fixed-effects Z of the pooled Fisher z map: standard normal for independent stationary series."""
     total = sum(w for w, _ in entries)
     mean = sum(w * z[hemi] for w, z in entries) / total
-    return (mean * np.sqrt(total)).astype(np.float32)
+    return (mean * np.sqrt(pooled_dof(entries, dofs, hemi))).astype(np.float32)
+
+
+def split_halves(pes):
+    """What separates the two halves, and the runs in each: phase encoding if two exist, else run order."""
+    unique = sorted(set(pes))
+    if len(unique) == 2:
+        halves = [[i for i, pe in enumerate(pes) if pe == u] for u in unique]
+        label = "phase encoding {} ({} run(s)) vs {} ({} run(s))".format(
+            unique[0], len(halves[0]), unique[1], len(halves[1]))
+    else:
+        halves = [list(range(0, len(pes), 2)), list(range(1, len(pes), 2))]
+        label = "alternate runs ({} vs {})".format(*map(len, halves))
+    return label if len(pes) > 1 else "", halves
 
 
 def split_half_correlation(entries_with_pe, valid_all, exclude_mask, seed_hemi):
-    """Pool all AP vs all PA runs when opposite PE polarities exist, else even vs odd runs."""
+    """Whole-cortex correlation, without the seed, between maps pooled within each half of the runs."""
     if len(entries_with_pe) < 2:
         return np.nan
-    pes = [pe for _, _, pe in entries_with_pe]
-    unique_pes = sorted(set(pes))
-    if len(unique_pes) == 2:
-        half_a = [(w, fz) for w, fz, pe in entries_with_pe if pe == unique_pes[0]]
-        half_b = [(w, fz) for w, fz, pe in entries_with_pe if pe == unique_pes[1]]
-    else:
-        half_a = [(w, fz) for i, (w, fz, _) in enumerate(entries_with_pe) if i % 2 == 0]
-        half_b = [(w, fz) for i, (w, fz, _) in enumerate(entries_with_pe) if i % 2 == 1]
+    _, halves = split_halves([pe for _, _, pe in entries_with_pe])
+    half_a, half_b = [[entries_with_pe[i][:2] for i in half] for half in halves]
     v1, v2 = [], []
     for h in "LR":
         r1 = fisher_average(half_a, h)
@@ -576,6 +652,8 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
         exclude.update(buffered_masks(sub, h, {key: seed_masks[key] for key, _, sh, _, _ in seeds if sh == h}))
     run_fc = {}        # key -> list of (weight, {L, R} fisher_z, pe)
     run_fc_nogsr = {}  # key -> list of (weight, {L, R} fisher_z)
+    run_dof = {}       # key -> list of (run_info row, {L, R} effective dof per vertex)
+    lost_runs = {}     # key -> runs in which the seed had too few usable vertices
     run_info = []
     valid_all = {h: (cortex[h] & ~lesion[h]) if lesion is not None else cortex[h].copy() for h in "LR"}
 
@@ -633,7 +711,8 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
         Q, bad, fd_mean, fd_thr, qc = confounds_matrix(pL, n_trs, tr, gs, low_pass_hz=low_pass_hz)
         n_good = int((~bad).sum())
         row = {
-            "run": run_label, "pe": pe, **qc, "effective_dof": None,
+            "run": run_label, "pe": pe, **qc, "high_pass_hz": HIGH_PASS_HZ,
+            "effective_dof": None, "run_weight": None,
             "tr_s": round(tr, 3), "n_trs": n_trs,
             "duration_min": round(n_trs * tr / 60.0, 1),
             "good_trs": n_good, "censored_trs": int(bad.sum()),
@@ -652,7 +731,9 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
         cleaned = clean_timeseries(y_raw, valid_run, Q, bad, tr)
         n_eff = effective_dof(cleaned, Q)
         run_weight = max(n_eff - 3.0, 1.0)
-        row["effective_dof"] = round(n_eff, 2)
+        row["effective_dof"], row["run_weight"] = round(n_eff, 2), round(run_weight, 2)
+        bands = spectral_bands(Q)
+        powers = {h: band_powers(cleaned[h], bands) for h in "LR"}
         # Refit without GSR and without DVARS censoring to quantify denoising sensitivity
         Q0, *_ = confounds_matrix(pL, n_trs, tr, None, model=qc["model"], low_pass_hz=low_pass_hz)
         no_gsr = clean_timeseries(y_raw, valid_run, Q0, bad, tr)
@@ -680,7 +761,7 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
             coverage.append(dict(
                 run=run_label, seed=key, hemi=sh, vertices=int(m.sum()),
                 valid=n_valid_seed,
-                weak=int((m & (ratios[sh][-1] < 0.4)).sum()),
+                weak=int((m & (ratios[sh][-1] < 0.4)).sum()), estimated="yes",
             ))
             rmap = corr_map(cleaned, valid_run, n_verts, sh, eff_m, weights=areas[sh])
             alt = corr_map(no_gsr, valid_run, n_verts, sh, eff_m, weights=areas[sh])
@@ -693,6 +774,8 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
                     file=sys.stderr,
                     flush=True,
                 )
+                coverage[-1]["estimated"] = "no"
+                lost_runs.setdefault(key, []).append(run_label)
                 sensitivity.append(dict(
                     run=run_label, seed=key,
                     map_r_with_vs_without_gsr=np.nan,
@@ -715,12 +798,18 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
             fz_nogsr = {h: np.arctanh(np.clip(alt[h], -0.999, 0.999)).astype(np.float32) for h in "LR"}
             run_fc.setdefault(key, []).append((run_weight, fz, pe))
             run_fc_nogsr.setdefault(key, []).append((nogsr_weight, fz_nogsr))
+            seed_power = band_powers(seed_series(cleaned, valid_run, sh, eff_m, areas[sh])[None], bands)[0]
+            dof = {h: np.full(n_verts[h], np.nan, dtype=np.float32) for h in "LR"}
+            for h in "LR":
+                dof[h][valid_run[h]] = pair_dof(seed_power, powers[h], bands, Q.shape[1])
+            run_dof.setdefault(key, []).append((row, dof))
         del cleaned, no_gsr, fd_only
     run_table = pd.DataFrame(run_info).convert_dtypes()
     run_table.to_csv(out / f"sub-{sub}_rest_runs.tsv", sep="\t", index=False)
     used_runs = [row for row in run_info if row["status"] == "used"]
     if not used_runs:
-        raise ValueError(f"sub-{sub}: no usable resting runs after censoring and bandpass")
+        raise ValueError(f"sub-{sub}: no usable resting runs after censoring and bandpass; "
+                         f"any maps and summary still in {out} are from an earlier fit")
     pd.DataFrame(coverage).to_csv(out / f"sub-{sub}_seed_coverage.tsv", sep="\t", index=False)
     pd.DataFrame(sensitivity).to_csv(out / f"sub-{sub}_gsr_sensitivity.tsv", sep="\t", index=False)
     for h in "LR":
@@ -728,12 +817,19 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
         nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(signal)]),
                  out / f"sub-{sub}_hemi-{h}_desc-restSignal.shape.gii")
 
-    # Average Fisher-z across runs, save Pearson r, no-GSR r & calibrated Z GIFTIs, compute QC
+    # Average Fisher-z across runs, save Pearson r, no-GSR r & Z GIFTIs, compute QC
     summary_rows = []
     corrob_rows = []
-    total_good = sum(r["good_trs"] for r in used_runs)
-    total_min = round(sum(r["duration_min"] for r in used_runs), 1)
-    mean_fd = round(float(np.mean([r["fd_mean_mm"] for r in used_runs])), 3)
+
+    def summary_row(key, title, sh, status):
+        rows = [row for row, _ in run_dof.get(key, [])]  # the runs this seed was estimated in
+        return {
+            "subject": sub, "seed": key, "hemi": sh, "title": title, "status": status,
+            "runs": len(rows), "lost_runs": "; ".join(lost_runs.get(key, [])),
+            "total_min": round(sum(r["duration_min"] for r in rows), 1),
+            "good_trs": sum(r["good_trs"] for r in rows),
+            "mean_fd_mm": round(float(np.mean([r["fd_mean_mm"] for r in rows])), 3) if rows else np.nan,
+        }
 
     # Preload available surface task z-maps for corroboration
     task_maps = {}
@@ -769,12 +865,15 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
                 file=sys.stderr,
                 flush=True,
             )
+            for h in "LR":  # maps left by an earlier fit would pass for this one's
+                for suffix in (SUFFIX, NOGSR_SUFFIX, Z_SUFFIX):
+                    (out / f"sub-{sub}_seed-{key}_hemi-{h}_{suffix}").unlink(missing_ok=True)
             srow = {
-                "subject": sub, "seed": key, "title": title, "status": seed_status,
-                "runs": 0, "total_min": total_min, "good_trs": total_good,
-                "mean_fd_mm": mean_fd, "split_half_r": np.nan,
+                **summary_row(key, title, sh, seed_status),
+                "split_half_r": np.nan, "split_half": "",
                 "contra_homolog_mean_r": np.nan, "contra_homolog_peak_r": np.nan,
                 "pct_cortex_r>0.25": np.nan, "top_task_match": "",
+                "z_dof_median": np.nan, "method_version": METHOD_VERSION,
             }
             if lesion is not None:
                 srow.update(lesion_seg.lesion_columns(seed_masks[key], lesion[sh]))
@@ -785,6 +884,7 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
 
         entries = [(w, fz) for w, fz, _ in entries_pe]
         entries_nogsr = run_fc_nogsr[key]
+        dofs = [dof for _, dof in run_dof[key]]
         r_avg = {}
         for h in "LR":
             r_h = fisher_average(entries, h)
@@ -798,12 +898,11 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
             nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(r_ng)]),
                      out / f"sub-{sub}_seed-{key}_hemi-{h}_{NOGSR_SUFFIX}")
 
-            z_h = fisher_z_stat(entries, h)
+            z_h = fisher_z_stat(entries, dofs, h)
             z_h[~valid_all[h]] = np.nan
             nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(z_h)]),
                      out / f"sub-{sub}_seed-{key}_hemi-{h}_{Z_SUFFIX}")
 
-        # Pool all AP vs all PA runs (when both polarities exist) or even vs odd runs across all runs
         split_r = split_half_correlation(entries_pe, valid_all, exclude[key], sh)
 
         c_ok = cmask & valid_all[ch]
@@ -865,12 +964,13 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
         all_r = np.concatenate([r_avg[h][valid_all[h]] for h in "LR"])
         fin_r = all_r[np.isfinite(all_r)]
         pct_pos = round(100.0 * float(np.mean(fin_r > 0.25)), 1) if len(fin_r) else np.nan
+        z_dof = np.concatenate([pooled_dof(entries, dofs, h)[valid_all[h]] for h in "LR"])
         srow = {
-            "subject": sub, "seed": key, "title": title, "status": "ok",
-            "runs": len(entries), "total_min": total_min, "good_trs": total_good,
-            "mean_fd_mm": mean_fd, "split_half_r": split_r,
+            **summary_row(key, title, sh, "ok"),
+            "split_half_r": split_r, "split_half": split_halves([pe for *_, pe in entries_pe])[0],
             "contra_homolog_mean_r": contra_mean, "contra_homolog_peak_r": contra_peak,
             "pct_cortex_r>0.25": pct_pos, "top_task_match": f"{best_task} (r={best_r})" if best_task else "",
+            "z_dof_median": round(float(np.nanmedian(z_dof)), 1), "method_version": METHOD_VERSION,
         }
         if lesion is not None:
             srow.update(lesion_seg.lesion_columns(seed_masks[key], lesion[sh]))
@@ -897,8 +997,13 @@ def fit_subject(sub, *, low_pass_hz=LOW_PASS_HZ):
                 for r in summary_rows
             },
         }, indent=2, allow_nan=False))
+    else:
+        (out / f"sub-{sub}_rest_lesion.json").unlink(missing_ok=True)
+    corrob = out / f"sub-{sub}_rest_task_corrob.tsv"
     if corrob_rows:
-        pd.DataFrame(corrob_rows).to_csv(out / f"sub-{sub}_rest_task_corrob.tsv", sep="\t", index=False)
+        pd.DataFrame(corrob_rows).to_csv(corrob, sep="\t", index=False)
+    else:
+        corrob.unlink(missing_ok=True)
     print(f"sub-{sub}: resting-state FC done ({out})", flush=True)
 
 

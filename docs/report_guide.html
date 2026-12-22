@@ -95,8 +95,9 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <li><b>Preprocessing</b>: links to the <b>fMRIPrep report</b> for each pass (Part 3).</li>
 <li><b>Scan quality (MRIQC)</b>: summary table with one row per scan, linking to each scan's <b>MRIQC report</b> (Part 4).</li>
 <li><b>AR model diagnostics and controls</b>: positive controls, timing checks, shuffle diagnostics, production block checks, and regional alignment/coverage tables from <code>code/validate.py</code>, <code>code/surface_validation.py</code>, <code>code/block_check.py</code>, and <code>code/regional_qc.py</code>.</li>
+<li><b>Task regressors</b>: modeled key presses, motion spikes, and nuisance terms per run, with any runs left out of the task maps and the reasons.</li>
 <li><b>Original AR(1) activation summary and overlap</b>: voxel counts, peaks, laterality indices, and cross-task Dice overlap from <code>code/firstlevel.py</code>.</li>
-<li><b>Maps on the cortical surface</b>: six-view pial surface panels (5 mm smoothed and unsmoothed) from <code>code/surface_report.py</code>.</li>
+<li><b>Maps on the cortical surface</b>: six-view pial surface panels (smoothed 5 mm in the volume, fit and smoothed 5 mm on the surface, and unsmoothed) from <code>code/surface_report.py</code>.</li>
 <li><b>Myelin map (T1w/T2w)</b>: cortical T1w/T2w ratio proxy on the native pial surface.</li>
 <li><b>Resting-state functional connectivity (hcprest)</b>: run quality, GSR/DVARS sensitivity, seed coverage, summary metrics, task corroboration, and seed panels from <code>code/resting_state.py</code>.</li>
 </ol>
@@ -147,7 +148,7 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 </ul>
 
 <h4>Block GLS and repeatability</h4>
-<p>The report presents the Block GLS temporal uncertainty analysis ahead of the original AR(1) summary. Block GLS estimates a pooled cross-hemisphere temporal covariance shape (white noise, AR terms, Gaussian kernels, and per-condition block components) and scales variance from block-level residuals. Only voxels or vertices with coverage in every run of a task are included in GLS and run-t maps, whereas original AR(1) surface maps pool available runs per vertex.</p>
+<p>The report presents the Block GLS temporal uncertainty analysis ahead of the original AR(1) summary. Block GLS whitens each run with a temporal covariance shape learned at other locations. Sites in both hemispheres are split into two interleaved folds (a checkerboard of voxels, or alternate vertices), and each fold uses the shape fitted on the other. The shape is a mixture of white noise, exponential kernels (time constants 0.6–30 s), Matérn-3/2 kernels (2 and 8 s), and one block component per condition, fitted by iterative profiled restricted maximum likelihood (REML) in the residual space of the design. Lags are in seconds, so the kernels mean the same at every TR. The variance scale at each site comes from its residuals at the block timescale, and runs are averaged with equal weights and Welch–Satterthwaite degrees of freedom. The ALM control blocks are modeled as a condition of their own, so language or task blocks are compared with control blocks and not with whatever else is unmodeled. Only voxels or vertices with coverage in every run of a task are included in GLS and run-t maps, whereas original AR(1) surface maps pool available runs per vertex.</p>
 <ul>
 <li>Read the positive and negative tails of the GLS synthetic stress test separately. A ratio near 1 means the observed exceedance fraction matches the nominal reference rate; values below 1 indicate conservative statistics.</li>
 <li>Because ProdLoc uses mirrored block ordering, the main task contrast compares condition averages while shuffled block labels primarily stress early-versus-late differences.</li>
@@ -159,7 +160,7 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <ul>
 <li><b>AR(1)/AR(3) synthetic draws:</b> For each original task model, 100 draws append a shuffled block contrast to the real design (retaining recorded presses and instructions) across up to 8,192 common voxels (AR(1) and AR(3)) and up to 4,096 vertices per hemisphere (AR(1)). WARN triggers when the mean fraction above z &gt; 3.1 exceeds twice the nominal one-sided rate (0.097%). This checks calibration; it does not yield a corrected p-value for a selected cluster.</li>
 <li><b>Production block table:</b> Estimates unsmoothed, area-weighted responses per block in native anatomical regions and averages runs within visit. A sign check flips whole visits across contrasts; with two visits, the minimum possible two-sided p-value is 0.5.</li>
-<li><b>Regional alignment and dropout:</b> Reports local signal dropout fractions and sensitivity of cortical sampling to small single-axis shifts.</li>
+<li><b>Regional alignment and dropout:</b> Reports local signal dropout fractions and sensitivity of cortical sampling to small shifts along the phase-encoding axis, which is rotated into T1w space with fMRIPrep's BOLD-to-T1w registration.</li>
 </ul>
 
 <h4>Timing tests</h4>
@@ -179,7 +180,7 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <table>
 <tr><th>Column</th><th>Definition</th></tr>
 <tr><td>task, contrast</td><td>Task name and comparison (<code>gt</code> means "greater than").</td></tr>
-<tr><td>runs</td><td>Number of runs pooled for the task.</td></tr>
+<tr><td>runs</td><td>Number of runs pooled for the task. Preprocessed runs that miss a condition, or are so incomplete that including them would make the pooled estimate noisier, are left out. They are listed with the reason above the Task regressors table, and marked <code>used</code> = no in it.</td></tr>
 <tr><td>fd_spikes</td><td>Count of volumes with FD &gt; 0.9 mm given individual spike regressors.</td></tr>
 <tr><td>nvox_z&gt;3.1</td><td>Whole-brain voxel count with z &gt; 3.1.</td></tr>
 <tr><td>peak_z</td><td>Maximum z-value inside the brain mask.</td></tr>
@@ -218,13 +219,13 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <h3 id="r-surface">Surface maps: reading a panel</h3>
 <div class="say"><b>Summary:</b> Six orthographic views of the participant's native pial surface showing warm (positive z) and cool (negative z) clusters, with diagonal gray hatching over missing, weak-signal, or partially covered cortex.</div>
 <ul>
-<li><b>Pair layout:</b> Each contrast displays the 5 mm smoothed map on the left and the unsmoothed volume map on the right.</li>
+<li><b>Three-panel layout:</b> Each contrast shows the map smoothed 5 mm in the volume on the left, the map fit on the surface and smoothed 5 mm along the cortex in the middle, and the unsmoothed volume map on the right. A gap means that this version was not computed.</li>
 <li><b>Six views (shared mm-per-pixel scale):</b> Left lateral (anterior left), Right lateral (anterior right), Left medial (anterior right), Right medial (anterior left), Dorsal/Top (anterior left, right hemisphere up), and Ventral/Bottom (anterior left, left hemisphere up).</li>
 <li><b>Geometry and shading:</b> Full-resolution native pial surface in native T1w coordinates (not inflated or normalized). Gray shading encodes FreeSurfer sulcal depth (lighter on gyral crowns, darker in sulci) plus directional lighting. The flat gray midline patch is the non-cortical medial wall.</li>
 <li><b>Color scale:</b> Warm colors from z = +3.1 (dark red) to +10 (yellow-white); cool colors from z = −3.1 (dark blue) to −10 (cyan-white); |z| ≤ 3.1 is uncolored.</li>
-<li><b>Hatching:</b> Diagonal gray stripes (4 mm spacing) flag cortex with missing data, weak BOLD signal (below 40% of cortical median), or incomplete run coverage. Stripes remain visible over active vertices so coverage warnings are never obscured.</li>
+<li><b>Hatching:</b> Diagonal gray stripes (4 mm spacing) flag cortex with missing data, weak BOLD signal (below 40% of cortical median), or, on surface fits, data in only some of the runs in the map. Stripes remain visible over active vertices so coverage warnings are never obscured.</li>
 <li><b>Sampling:</b> Volume z-maps are sampled at six evenly spaced depths between the white and pial surfaces and averaged per vertex. Native surface GLM and GLS maps are fitted directly on the surface mesh.</li>
-<li><b>Interpretation:</b> Sulcal walls are partially hidden on pial surfaces. Compare smoothed and unsmoothed panels to check whether a cluster is localized or blurred across a sulcus. Cool clusters against fixation often reflect default-mode regions more active at rest rather than task suppression.</li>
+<li><b>Interpretation:</b> Sulcal walls are partially hidden on pial surfaces. Compare the three panels to check whether a cluster is localized or blurred across a sulcus: volume smoothing mixes facing sulcal walls, and surface smoothing does not. Cool clusters against fixation often reflect default-mode regions more active at rest rather than task suppression.</li>
 </ul>
 
 <h3 id="r-maps">Expected task patterns</h3>
@@ -248,10 +249,12 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <h3 id="r-rest">Resting-state functional connectivity (hcprest)</h3>
 <div class="say"><b>Summary:</b> Native-surface seed-based Pearson correlation maps with run-level quality diagnostics, nuisance fallback notes, sensitivity checks, and spatial comparison against AR(1) task maps.</div>
 <ul>
-<li><b>Run quality table (<code>sub-*_rest_runs.tsv</code>):</b> Lists each resting run's status, residual degrees of freedom (flagged below 40), censoring mode, motion and aCompCor term counts, phase-encoding direction, startup/DVARS/FD censoring counts, and retained duration. Runs losing &gt; 30% of frames or falling below 20 residual dimensions after fallback are skipped. Usable runs are combined by Fisher-z averaging weighted by residual dimension.</li>
+<li><b>Method list:</b> Written from the result tables of this participant: the filter band (band-pass or high-pass only), nuisance terms, censoring, fallback models, skipped runs, run weights, how runs were split into halves, and the method version. The same scans can give different numbers under different method versions.</li>
+<li><b>Run quality table (<code>sub-*_rest_runs.tsv</code>):</b> Lists each resting run's status, residual dimensions (noted below 40), effective degrees of freedom, run weight, filter band, censoring mode, motion and aCompCor term counts, phase-encoding direction, startup/DVARS/FD censoring counts, and retained duration. If padded censoring removes more than 30% of frames or leaves fewer than 20 residual dimensions, smaller models are tried in turn: no padding, then fewer aCompCor components, then no squared motion terms. A run is skipped only if none of them fits. Usable runs are averaged as Fisher z, weighted by the effective degrees of freedom of the whole cortex minus 3.</li>
 <li><b>Sensitivity table:</b> Reports spatial correlations between standard maps and variants omitting global signal regression (GSR) or DVARS censoring.</li>
-<li><b>Seed coverage table:</b> Reports total, valid (&gt; 10% hemisphere median), and weak (&lt; 40% hemisphere median or missing) vertex counts per run and seed.</li>
-<li><b>Summary and corroboration tables:</b> Report total retained minutes, split-half spatial correlation across the first two usable runs (excluding the seed and a 5 mm mesh buffer), contralateral homolog correlation, percent cortex with r &gt; 0.25, and spatial correlations against AR(1) surface task maps. Same-visit split-half agreement reflects short-term repeatability only.</li>
+<li><b>Seed coverage table:</b> Reports total, valid (&gt; 10% hemisphere median), and weak (&lt; 40% hemisphere median or missing) vertex counts per run and seed, and whether the seed could be estimated in that run.</li>
+<li><b>Seeds with too little usable cortex:</b> A seed with fewer than 5 usable vertices in a run is not estimated from that run. If this holds for every run, its <code>status</code> is <code>empty</code> (or <code>lesioned_empty</code> when a lesion covers part of it), and it has no maps, no panel, and no entry in the 3D viewer.</li>
+<li><b>Summary and corroboration tables:</b> Report total minutes of the runs used, split-half spatial correlation (all runs of one phase-encoding direction against the other when there are two, otherwise alternate runs; excluding the seed and a 5 mm mesh buffer), contralateral homolog correlation, percent cortex with r &gt; 0.25, and spatial correlations against AR(1) surface task maps. Same-visit split-half agreement reflects short-term repeatability only.</li>
 <li><b>Seed panels:</b> Six-view native pial surface panels per seed, with hatching marking weak resting BOLD signal in any usable run relative to that hemisphere's median.</li>
 </ul>
 
@@ -263,7 +266,7 @@ dl dd{margin:2px 0 0 18px;max-width:78ch}
 <dl>
 <dt>Task and conditions</dt><dd>Select a task and pair of conditions (Condition 1 minus Condition 2). Warm colors indicate higher response to Condition 1; cool colors indicate higher response to Condition 2. <b>Swap</b> reverses the sign.</dd>
 <dt>Task versions</dt><dd>Choose among <b>Block GLS · surface</b> (default when available), <b>Block GLS · volume</b>, <b>Run t · surface</b>, <b>AR(1) · volume</b>, <b>AR(1) · surface</b>, and <b>AR(1) · unsmoothed</b>. Unavailable options are disabled. Block GLS and Run t require coverage in every run; Run t requires repeated runs.</dd>
-<dt>Resting-state FC (hcprest)</dt><dd>Displays seed-to-cortex Pearson r maps (default threshold |r| &gt; 0.25, color scale ±0.8). Condition 2, Swap, and task model radios are disabled.</dd>
+<dt>Resting-state FC (hcprest)</dt><dd>Displays seed-to-cortex Pearson r maps (default threshold |r| &gt; 0.25, color scale ±0.8). Seeds without maps are not listed. Condition 2, Swap, and task model radios are disabled.</dd>
 <dt>Myelin (T1w/T2w)</dt><dd>Displays the T1w/T2w myelin proxy on its own inferno scale. Condition menus, task versions, threshold, scale sliders, and hatching are disabled.</dd>
 <dt>Threshold and Color scale sliders</dt><dd>Threshold controls display masking only (no model refitting or multiplicity correction; default |z| &gt; 3.1). Color scale sets the saturation ceiling (default ±10). Clicking a vertex always prints the exact unclipped value.</dd>
 <dt>Hemispheres and Hatching</dt><dd>Toggle left/right hemispheres independently (hiding one exposes the medial face of the other). Keep <b>Hatch no data / weak signal</b> enabled so dropout and partial-coverage warnings remain visible over colored cortex.</dd>

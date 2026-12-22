@@ -21,9 +21,23 @@ outputs do not change.
 | Probability map | Mean of `probabilities[1]` from both models, as float32 | same |
 | Brain restriction | `ants.abp_n4` on the input, SynthStrip (`synthstrip.1.pt`), then `(pred * brain > 0)` as uint8 | same, on the DWI trace |
 
-Here, `nnUNetv2_predict` runs with `-npp`, `-nps` and `-np` set to `min(TOTAL_THREADS, 12)` (upstream
-used 12). `-device` is `cuda` when PyTorch sees a GPU and `cpu` otherwise. Choose it explicitly with
-`--device`. As upstream, `OMP`, `OPENBLAS` and `GOTO` threads are set to 2.
+Here, the nnU-Net worker counts `-npp`, `-nps` and `-np` are at most 2, because one case is segmented at
+a time (upstream used 12). `-device` is `cuda` when PyTorch can run on the GPU and `cpu` otherwise.
+Choose it explicitly with `--device`. `OPENBLAS` and `GOTO` threads are set to 2 as upstream. `OMP`
+threads are 2 on a GPU and `--threads` (default 12) on the CPU.
+
+`--no-brain-mask` skips N4 and SynthStrip and keeps the postprocessed prediction as it is. Use it when
+SynthStrip cuts into the lesion. The run warns when masking removes more than 25% of the predicted
+voxels. The metrics and the report then say that no brain mask was applied, and % brain is not
+available.
+
+**Voxel order.** nnU-Net ignores the image affine and was trained on volumes stored in x, y, z order. A
+T1w stored in another axis order, such as sagittal slices first, is therefore permuted to RAS for
+inference. The mask, probability map and brain mask are put back on the stored grid by the inverse
+permutation, without resampling. Images that differ only by mirrored axes, such as LAS, are passed on
+unchanged. `inference_axes` in the metrics records both orientations, for example
+`{"stored": "PSR", "used": "RAS"}`. Masks made from permuted images before this was added have no
+`inference_axes` and should be segmented again.
 
 This replica fixes two upstream path bugs. Upstream, `probabilities_to_file.py` reads
 `$tmpdir/MODEL_1` instead of `$tmpdir/$sub/MODEL_1`. Upstream, `mask_prediction.py` masks a file in
@@ -35,7 +49,7 @@ which is the `sitk.GetArrayFromImage` order. The `(2, 1, 0)` transpose gives the
 order. The affine is built from `sitk_stuff` (spacing, origin and an LPS direction, converted to RAS).
 This matches upstream's `GetImageFromArray`, then `WriteImage`, then `nib.load`. When SimpleITK is
 installed, the tests check this. Inference fails if the probability map, the prediction or the brain
-mask are not on the input voxel grid.
+mask are not on the voxel grid given to the models.
 
 The acute model is included for completeness. The upstream acute script is not in the public
 repository. Here, the acute model uses the same ensemble and masking, with SynthStrip applied to the
@@ -54,8 +68,9 @@ to the project root.
 | `anat/sub-<label>_space-T1w_desc-synthstrip_mask.nii.gz` | SynthStrip brain mask (the % brain denominator) |
 | `anat/sub-<label>_space-T1w_desc-reviewed_mask.nii.gz` | Optional human-edited mask. It always takes precedence and is never written or deleted by the pipeline |
 | `anat/sub-<label>_space-T1w_desc-{nnunet,reviewed}_metrics.json` | Metrics for that mask (schema below) |
-| `anat/sub-<label>_desc-lesion_qc.png` | Axial, coronal and sagittal T1w slices through the largest component of the active mask (red fill, yellow outline) |
+| `anat/sub-<label>_desc-lesion_qc.png` | Axial, coronal and sagittal T1w slices through the largest component of the active mask (red fill, yellow outline, and a cyan contour where the probability reaches 0.2) |
 | `surf/sub-<label>_hemi-{L,R}_space-fsnative_desc-lesion_mask.func.gii` | Float32 0/1 per fsnative vertex (see below) |
+| `surf/sub-<label>_hemi-{L,R}_space-fsnative_desc-lesionFraction_stat-frac.func.gii` | Fraction of the sampled depths in the lesion |
 
 The metrics JSON contains these keys:
 
@@ -64,14 +79,17 @@ The metrics JSON contains these keys:
 - Brain mask: `brain_masked`, `brain_mask_voxels_removed`, `brain_volume_cm3` and `pct_brain_volume`.
 - Files: `input_t1w`, `input_t1w_sha256`, `mask_path`, `mask_sha256`, `probseg_path` and
   `probseg_sha256`.
-- Size: `voxel_count`, `volume_mm3`, `volume_cm3` and `hemisphere_cm3` (scanner RAS, x < 0 is left).
+- Size: `voxel_count`, `volume_mm3`, `volume_cm3` and `hemisphere_cm3`. Left and right are split at
+  `hemisphere_x_mid_mm`, the centre of the brain mask (`hemisphere_basis` = `brain_centroid_ras_x`), or
+  at scanner x = 0 without a brain mask (`scanner_ras_x`).
 - Components: `component_count` and `components` (26-connected, largest first, each with its centroid
   in scanner RAS).
 - Cautions: `small_lesion_lt20cm3`, `very_small_lesion_lt10cm3` and `caution_flags`.
 - Scan quality: `mriqc_t1w`, the MRIQC values `snr_total`, `cnr`, `efc`, `fber`, `fwhm_avg`, `inu_med`,
   `qi_1` and `cjv` when Step 1 produced them.
 
-Automated runs also record the exact `nnunet_commands`, the `device` and the input hashes.
+Automated runs also record the exact `nnunet_commands`, the `device`, the input hashes and
+`inference_axes`. Reviewed metrics record `reviewed_from_sha256`, the automated mask that was reviewed.
 
 **Surface projection.** `lesion_seg.py project` samples the active mask at 5 points along each vertex's
 white-to-pial line (fractions 0, 0.25, 0.5, 0.75 and 1). It uses scanner RAS, the inverse mask
@@ -88,12 +106,15 @@ is regenerated.
   The plan JSON gains `lesion_mask` and `lesion_source`. Preprocessing stops if the mask was segmented
   from a different T1w or is on another grid.
 - **Resting state:** When a lesion projection exists, the cortical global signal used for GSR is
-  computed from unsmoothed normalized vertices outside the lesion so smoothed CSF/necrotic signal
-  cannot diffuse across the lesion boundary into GSR (lesion-free runs retain the original
-  smoothed-cortex GSR). `rest_summary.tsv` gains `lesion_overlap_pct` and `lesion_flagged` (overlap
-  of at least 25%). `sub-<label>_rest_lesion.json` records the same values and the excluded vertex
-  counts.
-- **Regional QC:** `spatial.tsv` gains `lesion_pct`, the percentage of parcel vertices in the lesion.
+  computed from the vertices outside the lesion. Lesioned cortex is also left out before smoothing, so
+  CSF or necrotic signal cannot spread into intact cortex, and out of the seeds. All participants use
+  the unsmoothed signal for GSR, with or without a lesion. `rest_summary.tsv` gains
+  `lesion_overlap_pct` and `contra_lesion_overlap_pct` (percentages of the vertices of the seed and of
+  its homolog) and `lesion_flagged` (seed overlap of at least 25%). A seed with fewer than 5 intact
+  vertices in every run gets `status` = `lesioned_empty` and no maps.
+  `sub-<label>_rest_lesion.json` records the same values and the excluded vertex counts.
+- **Regional QC:** `spatial.tsv` gains `lesion_pct`, the percentage of parcel cortical area in the
+  lesion.
 - **Surface panels and 3D viewer:** Lesioned cortex gets purple cross-hatching, distinct from the gray
   hatching for no data or weak BOLD signal (below 40% of the median). The viewer has a **Lesion**
   checkbox and a `Lesion: yes/no` readout.
@@ -170,6 +191,9 @@ the fsnative projection after fMRIPrep.
    the QC figure. Then run `code/process_subject.sh --reuse-lesion …` (without `--reuse-preproc` if
    registration must use the updated mask). Stale metrics, missing projections, or mismatched
    registration provenance are refused until regenerated.
+4. If the T1w was exported or segmented again, an existing reviewed mask is refused because it was drawn
+   on the earlier image. Review the new segmentation and save it over the old file. `metrics` then
+   records it as a review of the current nnU-Net mask and says so. Nothing has to be deleted by hand.
 
 ## Caveats (from the paper and this implementation)
 

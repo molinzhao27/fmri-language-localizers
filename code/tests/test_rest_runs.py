@@ -234,6 +234,8 @@ class RestRuns(unittest.TestCase):
                 return val
 
             replace(rest, "effective_dof", spy_neff)
+            # Pairwise dof of the two used runs, for hemispheres L and R in turn.
+            stack.enter_context(patch.object(rest, "pair_dof", side_effect=[np.full(8, n) for n in (12, 12, 8, 8)]))
             stack.enter_context(patch.object(rest, "corr_map", side_effect=[maps[0]] * 3 + [maps[1]] * 3))
             scans = stack.enter_context(patch.object(rest, "rest_runs", return_value=runs))
             rest.fit_subject("X")
@@ -262,12 +264,15 @@ class RestRuns(unittest.TestCase):
             actual = nib.load(out / f"sub-X_seed-lang_ifg_hemi-L_{rest.SUFFIX}").darrays[0].data
             fz_mean = np.average(np.arctanh([m["L"] for m in maps]), axis=0, weights=w_gsr)
             np.testing.assert_allclose(actual, np.tanh(fz_mean), atol=1e-6)
-            # Pooled no-GSR r and calibrated Z GIFTIs are also emitted with exact DOF weighting.
+            # The no-GSR r keeps its own run weights. Z divides the same weighted mean by its own standard error.
             nogsr = nib.load(out / f"sub-X_seed-lang_ifg_hemi-L_{rest.NOGSR_SUFFIX}").darrays[0].data
             fz_nogsr = np.average(np.arctanh([m["L"] for m in maps]), axis=0, weights=w_nogsr)
             np.testing.assert_allclose(nogsr, np.tanh(fz_nogsr), atol=1e-6)
             zmap = nib.load(out / f"sub-X_seed-lang_ifg_hemi-L_{rest.Z_SUFFIX}").darrays[0].data
-            np.testing.assert_allclose(zmap, fz_mean * np.sqrt(w_gsr.sum()), atol=1e-5)
+            standard_error = np.sqrt(w_gsr[0] ** 2 / (12 - 3) + w_gsr[1] ** 2 / (8 - 3)) / w_gsr.sum()
+            np.testing.assert_allclose(zmap, fz_mean / standard_error, atol=1e-5)
+            self.assertAlmostEqual(summary.z_dof_median, 1 / standard_error ** 2, places=1)
+            np.testing.assert_allclose(qc.run_weight.iloc[2:].to_numpy(float), w_gsr, atol=0.006)
             html = "".join(make_report.rest_section("X", out))
             self.assertIn("Low residual DOF (&lt;40)", html)
             self.assertIn("Fallback without padding", html)

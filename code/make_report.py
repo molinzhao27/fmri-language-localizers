@@ -201,10 +201,15 @@ def lesion_section(sub, deriv=None):
         return []
     reviewed = m["source"] == "reviewed"
     source = "Reviewed (human-edited mask)" if reviewed else "nnU-Net ATLASv2 (automated, unreviewed)"
+    # The segmentation's own record says whether it was brain-masked. A reviewed mask never is.
+    auto_path = lesion_seg.metrics_path(deriv, sub, "nnunet")
+    auto = json.loads(auto_path.read_text()) if auto_path.is_file() else {}
+    masking = {True: " and restricted to a SynthStrip brain mask", False: ", without a brain mask"}.get(
+        auto.get("brain_masked"), "")
     parts = ["<h2 id=\"lesion\">Lesion Segmentation &amp; QC</h2>",
              f"<p>Source: <b>{html.escape(source)}</b>. Chronic T1w model of Truzman, Lambon Ralph &amp; Halai (2026): "
              "nnU-Net v2.3.1 ensemble of 3d_fullres and 3d_fullres_resenc (ATLAS v2, folds 0–4), "
-             "postprocessed and restricted to a SynthStrip brain mask. A reviewed mask "
+             f"postprocessed{masking}. A reviewed mask "
              "(<code>desc-reviewed_mask.nii.gz</code>) always takes precedence. The mask is passed to fMRIPrep "
              "as a cost-function mask for template registration and is drawn with purple cross-hatching on the "
              "surface panels and in the 3D viewer.</p>"]
@@ -224,14 +229,18 @@ def lesion_section(sub, deriv=None):
                  "the model can label ventricular CSF or ex vacuo dilatation as lesion and miss periventricular "
                  "white-matter damage. Masks from healthy controls are expected false positives. FreeSurfer "
                  "surfaces may cross or skip lesion cavities. Research use only.</p>")
-    hemi = m.get("hemisphere_cm3") or {}
+    hemi, x_mid = m.get("hemisphere_cm3") or {}, float(m.get("hemisphere_x_mid_mm") or 0)
     rows = [{"volume (cm³)": fmt(m.get("volume_cm3")), "% brain": fmt(m.get("pct_brain_volume")),
-             "left RAS x<0 (cm³)": fmt(hemi.get("left")), "right RAS x≥0 (cm³)": fmt(hemi.get("right")),
+             f"left, x < {x_mid:.1f} mm (cm³)": fmt(hemi.get("left")),
+             f"right, x ≥ {x_mid:.1f} mm (cm³)": fmt(hemi.get("right")),
              "components": m.get("component_count", ""), "brain volume (cm³)": fmt(m.get("brain_volume_cm3"), "{:.0f}"),
              "voxels removed by brain mask": "n/a" if m.get("brain_mask_voxels_removed") is None
              else m["brain_mask_voxels_removed"],
              "caution flags": ", ".join(m.get("caution_flags", [])) or "none"}]
     parts.append(table(rows, list(rows[0])))
+    parts.append("<p>Left and right are split at the "
+                 + ("centre of the brain mask" if m.get("hemisphere_basis") == "brain_centroid_ras_x" else "scanner x = 0")
+                 + " (x increases to the right).</p>")
     components = [{"id": c["id"], "volume (cm³)": fmt(c["volume_cm3"], "{:.3f}"), "voxels": c["voxel_count"],
                    "centroid RAS (mm)": ", ".join(f"{v:.1f}" for v in c["centroid_ras"])}
                   for c in m.get("components", [])[:10]]

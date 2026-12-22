@@ -562,6 +562,35 @@ class Metrics(LesionTestCase):
         self.assertEqual(rev2["reviewed_from_sha256"], h1)
         self.assertEqual(rev2["input_t1w"], orig_t1w_rel)
 
+    def test_redrawn_review_takes_provenance_from_the_current_segmentation(self):
+        self.nnunet_outputs()
+        self.lesion_mask("reviewed", (slice(4, 9), slice(5, 10), slice(5, 10)))
+        with patch("sys.stdout"):
+            ls.metrics("X", self.deriv)
+        # The T1w is exported again and segmented again. The old review no longer belongs to it.
+        save(np.random.default_rng(5).random(self.shape).astype(np.float32) * 100 + 50, self.t1w, self.affine)
+        auto = self.nnunet_outputs(region=(slice(2, 8), slice(5, 10), slice(5, 10)))
+        with patch("sys.stdout"), self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            ls.metrics("X", self.deriv)
+        # A new review of the new segmentation needs no manual clean-up, and says what it was drawn from.
+        self.lesion_mask("reviewed", (slice(3, 9), slice(5, 10), slice(5, 10)))
+        with patch("sys.stdout") as out:
+            record = ls.metrics("X", self.deriv)
+        self.assertEqual(record["reviewed_from_sha256"], ls.sha256(auto))
+        self.assertEqual(record["input_t1w_sha256"], ls.sha256(self.t1w))
+        self.assertIn("reviewed mask changed", "".join(c.args[0] for c in out.write.call_args_list))
+        self.assertFalse(ls.active_lesion_metrics(self.deriv, "X")["stale"])
+
+    def test_redrawn_hand_mask_without_segmentation_keeps_its_t1w(self):
+        self.lesion_mask("reviewed")
+        path = ls.metrics_path(self.deriv, "X", "reviewed")
+        other = save(np.full(self.shape, 9.0, np.float32), self.root / "scans/custom_T1w.nii.gz", self.affine)
+        path.write_text(json.dumps({"input_t1w": str(other), "input_t1w_sha256": "old", "mask_sha256": "old",
+                                    "reviewed_from_sha256": None}))
+        with patch("sys.stdout"):
+            record = ls.metrics("X", self.deriv)
+        self.assertEqual(record["input_t1w_sha256"], ls.sha256(other))
+
     def test_qc_png_bitmap_markers_and_probseg_contour(self):
         import struct
         import zlib
@@ -1105,6 +1134,14 @@ class AnalysisConsumers(LesionTestCase):
         self.assertIn("&lt; 10 cm³", page)
         self.assertIn("periventricular", page)
         self.assertIn("sub-X_desc-lesion_qc.png", page)
+        self.assertIn("restricted to a SynthStrip brain mask", page)
+        # The fixture's brain mask is centred on x = 0, so move the split to tell the two rules apart.
+        metrics = ls.metrics_path(self.deriv, "X", "nnunet")
+        metrics.write_text(json.dumps({**json.loads(metrics.read_text()), "hemisphere_x_mid_mm": 6.24}))
+        with patch.object(make_report, "DERIV", self.deriv):
+            page = "".join(make_report.lesion_section("X", self.deriv))
+        self.assertIn("<th>left, x &lt; 6.2 mm (cm³)</th><th>right, x ≥ 6.2 mm (cm³)</th>", page)
+        self.assertIn("centre of the brain mask", page)
         self.lesion_mask("reviewed")
         with patch.object(make_report, "DERIV", self.deriv):
             stale = "".join(make_report.lesion_section("X", self.deriv))
@@ -1113,6 +1150,23 @@ class AnalysisConsumers(LesionTestCase):
                 ls.metrics("X", self.deriv)
             reviewed = "".join(make_report.lesion_section("X", self.deriv))
         self.assertIn("Reviewed (human-edited mask)", reviewed)
+
+    def test_report_lesion_wording_without_brain_mask(self):
+        mask = self.lesion_mask()
+        ls.write_metrics(self.deriv, "X", "nnunet", mask, self.t1w, None, None, None, False)
+        with patch.object(make_report, "DERIV", self.deriv):
+            page = "".join(make_report.lesion_section("X", self.deriv))
+            self.assertNotIn("restricted to a SynthStrip brain mask", page)
+            self.assertIn("without a brain mask", page)
+            self.assertIn("<th>left, x &lt; 0.0 mm (cm³)</th><th>right, x ≥ 0.0 mm (cm³)</th>", page)
+            self.assertIn("scanner x = 0", page)
+            # A hand-drawn mask says nothing about how the automated one was made.
+            self.lesion_mask("reviewed")
+            ls.metrics_path(self.deriv, "X", "nnunet").unlink()
+            with patch("sys.stdout"):
+                ls.metrics("X", self.deriv)
+            page = "".join(make_report.lesion_section("X", self.deriv))
+        self.assertNotIn("brain mask.", page)
 
     def test_rest_table_lesion_columns_only_with_lesion(self):
         rest = self.deriv / "rest/sub-X"

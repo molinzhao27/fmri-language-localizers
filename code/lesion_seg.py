@@ -900,6 +900,12 @@ def metrics(sub, deriv=DERIV):
     rev_path = metrics_path(deriv, sub, "reviewed")
     prev_rev = json.loads(rev_path.read_text()) if (active.source == "reviewed" and rev_path.is_file()) else {}
 
+    if prev_rev and prev_rev.get("mask_sha256") != sha256(active.path):
+        # The record describes an earlier drawing. This one reviews the current segmentation, if there is one.
+        print(f"sub-{sub}: reviewed mask changed since its metrics were written; "
+              + ("recording it as a review of the current nnU-Net mask" if auto else "refreshing its record"), flush=True)
+        prev_rev = {} if auto else {"input_t1w": prev_rev.get("input_t1w")}
+
     if active.source == "reviewed" and prev_rev.get("input_t1w"):
         t1w = resolve(prev_rev["input_t1w"])
         expected_t1w_sha = prev_rev.get("input_t1w_sha256")
@@ -909,7 +915,9 @@ def metrics(sub, deriv=DERIV):
     if not t1w.is_file():
         raise FileNotFoundError(f"Source T1w not found: {t1w}; cannot validate mask grid or render QC figure")
     if expected_t1w_sha and sha256(t1w) != expected_t1w_sha:
-        raise ValueError(f"Source T1w {t1w} changed since lesion segmentation (SHA-256 mismatch)")
+        raise ValueError(f"Source T1w {t1w} changed since lesion segmentation (SHA-256 mismatch); "
+                         + ("review the mask again on the current T1w" if active.source == "reviewed"
+                            else f"rerun lesion_seg.py run {sub}"))
 
     probseg = probseg_path(deriv, sub)
     probseg_for_active = probseg if (probseg.is_file() and grids_match_header(probseg, active.path)) else None

@@ -572,9 +572,10 @@ class Adopt(PreprocessCase):
 
     def test_motion_references_written_before_the_anatomy_are_normal(self):
         self.forget()
-        os.utime(self.b1, (0, 0))
+        for f in self.p.raw.rglob("*"):
+            os.utime(f, (0, 0))
         name = self.b1.name.replace("_bold.nii.gz", "_desc-hmc_boldref.nii.gz")
-        self.write(self.p.main / "ses-01/func" / name)
+        (self.p.main / "ses-01/func" / name).write_text("made while the anatomy was still running")
         self.age(1, name)
         self.assertNotIn("PROBLEM", self.ok(self.p.preprocess("adopt")))
 

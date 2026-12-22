@@ -12,6 +12,7 @@
 #   PC_DERIV         Remote derivatives root (default: /mnt/bigd/fMRI/derivatives)
 #   LOCAL_PROJECT    Local fMRI project root (default: repo root containing code/)
 #   LOCAL_DERIV      Local derivatives folder (default: $LOCAL_PROJECT/derivatives)
+#   SOURCE_NAME      What to call the source in messages (default: "the PC")
 #   SSH_USE_CONFIG   1 = read ~/.ssh/config even when PC_HOST is an IP address
 
 set -euo pipefail
@@ -57,6 +58,7 @@ Environment:
   PC_DERIV         Remote derivatives path (default: /mnt/bigd/fMRI/derivatives)
   LOCAL_PROJECT    Local project root (default: parent of code/)
   LOCAL_DERIV      Local derivatives folder (default: LOCAL_PROJECT/derivatives)
+  SOURCE_NAME      What to call the source in messages (default: "the PC")
   SSH_USE_CONFIG   1 = read ~/.ssh/config even when PC_HOST is an IP address
 EOF
 }
@@ -133,6 +135,7 @@ local_sha256() {
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCAL_ROOT="${LOCAL_PROJECT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 LOCAL_DERIV="${LOCAL_DERIV:-${LOCAL_ROOT}/derivatives}"
+SOURCE_NAME="${SOURCE_NAME:-the PC}"
 BACKUP_ROOT="${LOCAL_ROOT}/sync_backups"
 BACKUP_DIR="${BACKUP_ROOT}/$(date +%Y%m%d-%H%M%S)"
 while [[ -e "$BACKUP_DIR" ]]; do BACKUP_DIR+="b"; done
@@ -191,6 +194,8 @@ CTRL_SOCK="${SYNC_TMPDIR}/s"
 EXISTING_PATHS_FILE="${SYNC_TMPDIR}/paths"
 EMPTY_DIR="${SYNC_TMPDIR}/empty"
 mkdir -p "$EMPTY_DIR"
+# openrsync puts --backup-dir unquoted into the remote command, so hand it a path without special characters.
+ln -s "$BACKUP_DIR" "${SYNC_TMPDIR}/backup"
 
 cleanup() {
   trap - EXIT INT TERM
@@ -242,6 +247,12 @@ else
   RSYNC_STATS_FLAG="--stats"
 fi
 
+# openrsync and rsync before 3.2.4 let the remote shell split the path, so quote one that needs it.
+REMOTE_RSYNC="$REMOTE_DERIV"
+if [[ ! "$REMOTE_DERIV" =~ ^[A-Za-z0-9_./-]+$ && "$RSYNC_HELP_OUT" != *"--old-args"* ]]; then
+  REMOTE_RSYNC="$REMOTE_DERIV_Q"
+fi
+
 RSYNC_BASE=(-a "$RSYNC_STATS_FLAG" --itemize-changes -e "$RSYNC_RSH")
 
 ensure_dir() {
@@ -285,7 +296,8 @@ run_rsync() {
   local args=("$@")
   local last_idx=$((${#args[@]} - 1))
   local dest="${args[$last_idx]%/}"
-  local backup="${BACKUP_DIR}/${dest#"${LOCAL_DERIV}"/}"
+  local rel="${dest#"${LOCAL_DERIV}"/}"
+  local backup="${BACKUP_DIR}/${rel}"
   if ((DRY_RUN)) && [[ ! -d "$dest" ]]; then
     args[$last_idx]="${EMPTY_DIR}/"
   fi
@@ -308,7 +320,7 @@ run_rsync() {
     run_args+=(--dry-run)
   else
     mkdir -p "$backup"
-    run_args+=(--backup "--backup-dir=${backup}")
+    run_args+=(--backup "--backup-dir=${SYNC_TMPDIR}/backup/${rel}")
   fi
   out="$("$RSYNC_BIN" "${RSYNC_BASE[@]}" "${run_args[@]}" "${args[@]}" 2>&1)" || rc=$?
   if ((rc != 0)); then
@@ -371,16 +383,16 @@ run_rsync() {
       list_names "removed (moved to the backup)" "$t/only_here"
     fi
   fi
-  list_names "kept, newer than the PC copy" "$t/kept"
+  list_names "kept, newer than on ${SOURCE_NAME}" "$t/kept"
   if ((!(mirror && DO_DELETE))); then
-    list_names "only here, not on the PC" "$t/only_here" 40
+    list_names "only here, not on ${SOURCE_NAME}" "$t/only_here" 40
   fi
 
   # Tables describe the maps beside them, so say when the two may no longer belong together.
   local stale=$((n_kept))
   ((mirror && !DO_DELETE)) && stale=$((n_kept + n_only))
   if ((stale && n_new + n_replaced)); then
-    warn "${label} now holds files from different versions: $((n_new + n_replaced)) taken from the PC beside ${stale} kept local file(s) listed above. A summary table may not match its maps."
+    warn "${label} now holds files from different versions: $((n_new + n_replaced)) taken from ${SOURCE_NAME} beside ${stale} kept local file(s) listed above. A summary table may not match its maps."
   fi
   TOTAL_NEW=$((TOTAL_NEW + n_new))
   TOTAL_REPLACED=$((TOTAL_REPLACED + n_replaced))
@@ -415,7 +427,7 @@ if ((${#PC_SUBJECTS[@]} > 0)); then
     SUBJECTS=("${REQ_SUBJECTS[@]}")
     for s in "${SUBJECTS[@]}"; do
       if [[ " ${PC_SUBJECTS[*]} " != *" $s "* ]]; then
-        echo "ERROR: no outputs for subject '$s' on the PC. It has: ${PC_SUBJECTS[*]}. Nothing was synced." >&2
+        echo "ERROR: no outputs for subject '$s' on ${SOURCE_NAME}. It has: ${PC_SUBJECTS[*]}. Nothing was synced." >&2
         exit 2
       fi
     done
@@ -459,9 +471,9 @@ echo "Syncing from ${SSH_TARGET}:${REMOTE_DERIV} -> ${LOCAL_DERIV}"
 echo "Subjects (${#SUBJECTS[@]}): ${SUBJECTS[*]}"
 ((DRY_RUN)) && echo "Mode: DRY RUN (no files will be modified)"
 if ((DO_DELETE)); then
-  echo "Local files the PC no longer has: moved to the backup folder (--delete)"
+  echo "Local files ${SOURCE_NAME} no longer has: moved to the backup folder (--delete)"
 else
-  echo "Local files the PC no longer has: listed and kept (pass --delete to move them to the backup folder)"
+  echo "Local files ${SOURCE_NAME} no longer has: listed and kept (pass --delete to move them to the backup folder)"
 fi
 
 ensure_dir "$LOCAL_DERIV"
@@ -499,7 +511,7 @@ REMOTE_EOF
 remote_dir_exists() {
   grep -Fxq "$1" "$EXISTING_PATHS_FILE" && return 0
   if [[ -n "$(find "$LOCAL_DERIV/$1" -type f 2>/dev/null | head -n 1)" ]]; then
-    warn "$1 is present here but not on the PC."
+    warn "$1 is present here but not on ${SOURCE_NAME}."
   fi
   return 1
 }
@@ -507,7 +519,7 @@ remote_dir_exists() {
 # True when a tree --delete applies to has something to do; sets MIRROR_SRC. With --delete, a tree the PC
 # no longer has is mirrored from an empty folder, which moves its files to the backup.
 mirror_source() {
-  MIRROR_SRC="${SSH_TARGET}:${REMOTE_DERIV}/$1/"
+  MIRROR_SRC="${SSH_TARGET}:${REMOTE_RSYNC}/$1/"
   remote_dir_exists "$1" && return 0
   MIRROR_SRC="${EMPTY_DIR}/"
   ((DO_DELETE)) && [[ -d "$LOCAL_DERIV/$1" ]]
@@ -536,7 +548,7 @@ if remote_dir_exists "reports"; then
   ensure_dir "${LOCAL_DERIV}/reports"
   run_rsync "reports" \
     --exclude='.DS_Store' \
-    "${SSH_TARGET}:${REMOTE_DERIV}/reports/" \
+    "${SSH_TARGET}:${REMOTE_RSYNC}/reports/" \
     "${LOCAL_DERIV}/reports/"
 fi
 
@@ -546,7 +558,7 @@ if remote_dir_exists "firstlevel"; then
   run_rsync "firstlevel (cohort TSVs)" \
     --include='/*.tsv' \
     --exclude='/*' \
-    "${SSH_TARGET}:${REMOTE_DERIV}/firstlevel/" \
+    "${SSH_TARGET}:${REMOTE_RSYNC}/firstlevel/" \
     "${LOCAL_DERIV}/firstlevel/"
 fi
 
@@ -562,7 +574,7 @@ if remote_dir_exists "mriqc"; then
       --exclude='*.gii' \
       --exclude='*.npz' \
       --exclude='.DS_Store' \
-      "${SSH_TARGET}:${REMOTE_DERIV}/mriqc/" \
+      "${SSH_TARGET}:${REMOTE_RSYNC}/mriqc/" \
       "${LOCAL_DERIV}/mriqc/"
   else
     mriqc_filters=(
@@ -576,7 +588,7 @@ if remote_dir_exists "mriqc"; then
     mriqc_filters+=(--exclude='/*')
     run_rsync "mriqc (cohort + html)" \
       "${mriqc_filters[@]}" \
-      "${SSH_TARGET}:${REMOTE_DERIV}/mriqc/" \
+      "${SSH_TARGET}:${REMOTE_RSYNC}/mriqc/" \
       "${LOCAL_DERIV}/mriqc/"
     for s in "${SUBJECTS[@]}"; do
       sub="sub-${s}"
@@ -589,7 +601,7 @@ if remote_dir_exists "mriqc"; then
           --exclude='*.gii' \
           --exclude='*.npz' \
           --exclude='.DS_Store' \
-          "${SSH_TARGET}:${REMOTE_DERIV}/mriqc/${sub}/" \
+          "${SSH_TARGET}:${REMOTE_RSYNC}/mriqc/${sub}/" \
           "${LOCAL_DERIV}/mriqc/${sub}/"
       fi
     done
@@ -610,7 +622,7 @@ if remote_dir_exists "fmriprep"; then
   fmriprep_html_filters+=(--exclude='/*')
   run_rsync "fmriprep (HTML + metadata)" \
     "${fmriprep_html_filters[@]}" \
-    "${SSH_TARGET}:${REMOTE_DERIV}/fmriprep/" \
+    "${SSH_TARGET}:${REMOTE_RSYNC}/fmriprep/" \
     "${LOCAL_DERIV}/fmriprep/"
 fi
 
@@ -651,7 +663,7 @@ for s in "${SUBJECTS[@]}"; do
       --include='*_hemi-L_desc-cortex_mask.label.gii' \
       --include='*_hemi-R_desc-cortex_mask.label.gii' \
       --exclude='*' \
-      "${SSH_TARGET}:${REMOTE_DERIV}/fmriprep/${sub}/" \
+      "${SSH_TARGET}:${REMOTE_RSYNC}/fmriprep/${sub}/" \
       "${LOCAL_DERIV}/fmriprep/${sub}/"
   fi
 
@@ -660,7 +672,7 @@ for s in "${SUBJECTS[@]}"; do
     ensure_dir "${LOCAL_DERIV}/fmriprep/${sub}/figures"
     run_rsync "fmriprep/${sub}/figures" \
       --exclude='.DS_Store' \
-      "${SSH_TARGET}:${REMOTE_DERIV}/fmriprep/${sub}/figures/" \
+      "${SSH_TARGET}:${REMOTE_RSYNC}/fmriprep/${sub}/figures/" \
       "${LOCAL_DERIV}/fmriprep/${sub}/figures/"
   fi
 
@@ -774,7 +786,7 @@ REMOTE_EOF
     fi
     run_rsync "lesion/${sub}" \
       "${lesion_excludes[@]}" \
-      "${SSH_TARGET}:${REMOTE_DERIV}/lesion/${sub}/" \
+      "${SSH_TARGET}:${REMOTE_RSYNC}/lesion/${sub}/" \
       "${LOCAL_DERIV}/lesion/${sub}/"
   fi
 done
@@ -794,7 +806,7 @@ for fs_dir in ${FS_SUB_DIRS[@]+"${FS_SUB_DIRS[@]}"}; do
     --include='/label/lh.aparc.annot' \
     --include='/label/rh.aparc.annot' \
     --exclude='*' \
-    "${SSH_TARGET}:${REMOTE_DERIV}/fmriprep/sourcedata/freesurfer/${fs_dir}/" \
+    "${SSH_TARGET}:${REMOTE_RSYNC}/fmriprep/sourcedata/freesurfer/${fs_dir}/" \
     "${LOCAL_DERIV}/fmriprep/sourcedata/freesurfer/${fs_dir}/"
 done
 

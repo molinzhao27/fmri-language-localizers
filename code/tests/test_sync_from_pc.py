@@ -31,7 +31,7 @@ class SyncFromPcTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
-        self.pc, self.project = root / "pc", root / "project"
+        self.pc, self.project = root / "pc", root / "my project"
         self.local = self.project / "derivatives"
         self.pc.mkdir()
         self.local.mkdir(parents=True)

@@ -16,7 +16,7 @@ CONTAINERS="$SOFTWARE/containers"
 # FreeSurfer license path (override FS_LICENSE if stored elsewhere)
 FS_LICENSE=${FS_LICENSE:-$HOME/.freesurfer/license.txt}
 
-FMRIPREP_VERSION=25.2.8
+FMRIPREP_VERSION=${FMRIPREP_VERSION:-25.2.8}
 # Set only for exact replication of earlier GLM environments. Never used for preprocessing.
 ANALYSIS_VERSION=${ANALYSIS_VERSION:-$FMRIPREP_VERSION}
 MRIQC_VERSION=24.0.2
@@ -79,6 +79,35 @@ image_python() {
         command -v python >/dev/null 2>&1 || py=python3
         OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONPATH="$CODE" "$py" "$@"
     fi
+}
+
+# All processes that PID started, directly or not, parents before their children: a child that is killed first
+# lets its parent start the next one. They are looked up from the table of parents, because a container's
+# workers can be in a process group of their own.
+descendants() {
+    ps -eo pid=,ppid= 2>/dev/null | awk -v root="$1" '
+        { parent[$1] = $2 }
+        END {
+            for (p in parent) {
+                depth = 1
+                for (q = parent[p]; q != root && q in parent && parent[q] != q; q = parent[q]) depth++
+                if (q == root) print depth, p
+            }
+        }' | sort -n | awk '{ print $2 }' || true
+}
+
+# End PID with everything it started: TERM, up to GRACE seconds to clean up, then KILL.
+# The tree is listed before each signal: children of a process that has ended cannot be found any more.
+stop_tree() {
+    local pid=$1 deadline=$((SECONDS + $2)) tree
+    [[ -n "$pid" ]] || return 0
+    tree="$pid $(descendants "$pid")"
+    # shellcheck disable=SC2046,SC2086  # lists of numbers
+    {
+        kill -TERM -- "-$pid" $tree || true  # its process group too, if it leads one: containers may lack ps
+        while kill -0 $tree && ((SECONDS < deadline)); do sleep 0.2; done
+        kill -KILL -- "-$pid" $tree $(descendants "$pid") || true
+    } 2>/dev/null
 }
 
 # Ryzen 7 9800X3D: 16 threads, 30 GB RAM. Override to share the machine between jobs,

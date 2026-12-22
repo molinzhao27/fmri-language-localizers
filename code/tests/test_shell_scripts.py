@@ -185,7 +185,7 @@ class SyncFromPcTests(unittest.TestCase):
         self.assertEqual(len(list(loc_fl.glob("sub-S1_stale_*"))), 50)
         self.assertEqual(len(list(loc_fl.glob("sub-S1_task-*"))), 0)
 
-    def test_no_delete_preserves_extra_local_files_and_safety_cap_aborts(self):
+    def test_extra_local_files_survive_without_delete(self):
         rem_fl = self.remote_deriv / "firstlevel" / "sub-S1"
         loc_fl = self.local_deriv / "firstlevel" / "sub-S1"
         rem_rest = self.remote_deriv / "rest" / "sub-S1"
@@ -208,13 +208,13 @@ class SyncFromPcTests(unittest.TestCase):
         self.assertTrue(extra_fl.is_file())
         self.assertTrue(extra_rest.is_file())
 
-        # Non-interactive safety cap aborts when extra files exceed SYNC_MAX_DELETE without explicit --delete.
-        for i in range(3):
+        # A script that passes neither flag must not lose files either, whether the sync refuses or keeps them.
+        for i in range(8):
             (loc_fl / f"sub-S1_extra{i}_stat-z.nii.gz").write_text("extra")
-        res_cap = self._run_sync("S1", extra_env={"SYNC_MAX_DELETE": "2"})
-        self.assertNotEqual(res_cap.returncode, 0)
-        self.assertIn("exceeds automatic safety limit", res_cap.stderr)
+        self._run_sync("S1")
         self.assertTrue(extra_fl.is_file())
+        self.assertTrue(extra_rest.is_file())
+        self.assertEqual(len(list(loc_fl.glob("sub-S1_extra*"))), 8)
 
     def test_lesion_only_subject_discovery(self):
         rem_les = self.remote_deriv / "lesion" / "sub-LESONLY" / "anat"

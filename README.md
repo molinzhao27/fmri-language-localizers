@@ -80,7 +80,18 @@ code/process_subject.sh SUB01
 tail -f "$PROJECT/logs/sub-SUB01_pipeline.log"
 ```
 
-When finished, the log ends with `DONE` (or `INCOMPLETE_QC` if MRIQC was skipped/unavailable).
+The last `===` line of the log and `logs/sub-SUB01_status` say how it ended:
+
+| Status | Meaning |
+|---|---|
+| `DONE` | All outputs are complete and consistent, and no scientific control failed. |
+| `DONE_REVIEW` | All outputs are complete and consistent, but at least one scientific control failed (for example, activation on the side of the wrong hand). The results are kept. Read the `CONTROL FAILED` lines in the log and the report before using them. |
+| `INCOMPLETE_QC` | Like `DONE`, but MRIQC was not available. If a control also failed, the status is `DONE_REVIEW` and the log mentions the missing MRIQC. |
+| `FAILED` | A step failed, an output is missing or inconsistent, or the run was stopped. The earlier results are back in place. |
+
+The log also lists every run and resting-state seed that was left out of the maps, with the reason (`NOTE:` lines). To stop a run, send TERM to the PID in `logs/sub-SUB01_pipeline.pid`: it ends the current step with its containers and restores the earlier results, normally within a minute.
+
+Participants with only resting-state scans are supported: the task steps are skipped. `--fast` skips resting-state analysis, so it refuses these participants.
 
 **Stroke patients (optional):** `code/process_subject.sh --lesion P001` adds step 1.5. It runs the nnU-Net v2.3.1 chronic T1w lesion segmentation of Truzman, Lambon Ralph & Halai (2026) between MRIQC and fMRIPrep. fMRIPrep then uses the mask for template registration. GSR leaves out lesioned cortex, rest seeds and regional QC get lesion overlap columns, and the surface panels, 3D viewer and report show the lesion. `--reuse-lesion` reuses an existing or human-reviewed mask (`desc-reviewed_mask.nii.gz`, which always takes precedence). This needs the separately built `nnunet-lesion.sif` (`code/pull_containers.sh --lesion`) and the authors' downloaded weights. See [docs/lesion_segmentation.md](docs/lesion_segmentation.md). Subjects without a lesion mask are unaffected.
 
@@ -102,6 +113,19 @@ To re-fit task GLMs, GLS temporal models, resting-state FC, validation, and repo
 PROJECT=/path/to/dataset code/process_subject.sh --foreground --reuse-preproc --reuse-qc SUB01
 ```
 
+Both flags are checked before any work starts:
+
+- `--reuse-preproc` needs the record that a complete fMRIPrep run leaves in `derivatives/fmriprep/sub-<label>/.preprocessing_manifest.json`. It is refused, with a list of what differs, if a run was added or removed, or if a scan, its JSON metadata, a fieldmap link, the reference T1w, the lesion mask, the fMRIPrep version or an output has changed since. Corrected events do not matter, and a full run also serves `--fast`, but not the other way round.
+- `--reuse-qc` compares the MD5 that MRIQC noted for each scan with the current file.
+
+Participants processed before these records existed have to be adopted once:
+
+```bash
+PROJECT=/path/to/dataset python3 code/preprocess.py adopt SUB01      # add --fast if they were run with --fast
+```
+
+This verifies the outputs and looks for signs that they mix several runs or do not belong to the current scans (file times, logs, and the inputs kept in `work/passes/`). It refuses on any `PROBLEM`, unless you add `--force`, and lists what it could not prove. The record is marked `adopted`, and every later run repeats that list. `adopt --force` also allows reusing a complete run of another fMRIPrep version.
+
 Individual steps can also be run on their own (e.g. `code/run_mriqc.sh SUB01`, `code/run_fmriprep.sh SUB01`, `code/run_firstlevel.sh SUB01`, `code/run_surface_glm.sh SUB01`, `code/run_resting_state.sh SUB01`, `code/run_validate.sh SUB01`, `code/run_surface_report.sh SUB01`, `python3 code/make_report.py SUB01`).
 
 ### 6. Review on macOS and export targets for Brainsight 2.5
@@ -120,7 +144,7 @@ Individual steps can also be run on their own (e.g. `code/run_mriqc.sh SUB01`, `
 
 ## Pipeline steps
 
-`code/process_subject.sh LABEL` runs steps 1–7 for one participant in the background and moves prior analysis products under `work/previous/`. Each step can also be run individually.
+`code/process_subject.sh LABEL` runs steps 1–7 for one participant in the background and moves prior analysis products under `work/previous/`. It keeps the two newest of these archives, plus the newest one with full resting-state or surface results while `derivatives/` has none (after `--fast`). Each step can also be run individually.
 
 | Step | Script | What it does |
 |---|---|---|
@@ -131,7 +155,7 @@ Individual steps can also be run on their own (e.g. `code/run_mriqc.sh SUB01`, `
 | 4 | `firstlevel.py`, `surface_glm.py`, `resting_state.py` | Fits native T1w volume GLMs (5 mm smoothed and unsmoothed) and a 5 mm native-surface GLM using an SPM HRF plus temporal derivative, 128 s cosine high-pass (256 s for mirrored ProdLoc), AR(1), 12 motion terms, 5 combined-mask aCompCor components, startup and FD > 0.9 mm spike indicators, recorded key presses where available, and nuisance terms for production instructions and syllable cues. Computes native-surface seed-based resting connectivity. |
 | 5 | `validate.py`, `surface_validation.py`, `block_check.py`, `regional_qc.py`, `temporal.py`, `temporal_compare.py`, `temporal_rest.py`, `temporal_simulation.py` | Runs sensory and hand positive controls, timing-shift checks, AR(1)/AR(3) synthetic label-shuffle diagnostics, cross-visit agreement, production block estimates, dropout/alignment sensitivity checks, and generalized least squares (GLS) temporal uncertainty fits with repeat-run t-maps, rest challenges, and simulations. |
 | 6 | `run_surface_report.sh` → `surface_report.py` | Renders six-view pial surface panels (smoothed and unsmoothed), a T1w/T2w myelin proxy map, resting seed panels, and a standalone offline WebGL 3D viewer (rotation, zoom, thresholding, vertex readout, condition comparison, and straight-line ruler). |
-| 7 | `make_report.py`, `check_outputs.py`, `group_tables.py` | Builds `derivatives/reports/sub-<label>.html`, verifies run inventory, masks, draw counts, coverage, and direct report links, and refreshes cohort summary tables. |
+| 7 | `make_report.py`, `check_outputs.py`, `group_tables.py` | Builds `derivatives/reports/sub-<label>.html`, verifies the inventory of used and excluded runs, masks, draw counts, coverage, and direct report links, and refreshes cohort summary tables. |
 
 Additional utilities:
 - `code/run_figures.sh` → `code/surface_figures.py`: draws each task's main contrast on inflated surfaces across participants.
@@ -167,7 +191,9 @@ PYTHONPATH=code viewer/.venv/bin/python -m unittest discover -s code/tests -p te
 
 ## Safeguards and modeling notes
 
-- **Preprocessing views and rollback:** `preprocess.py` validates B0 fieldmap links and opposite phase-encoding directions, verifies duplicate uncompressed images byte for byte, and strips impossible spin-echo slice times only in generated views (never modifying `rawdata/`). Keep `work/passes/sub-*/` with outputs for auditability. `process_subject.sh` locks each participant and restores prior analysis outputs on failure (it does not modify `rawdata/` or roll back fMRIPrep/MRIQC outputs). Using `--reuse-qc` requires prior MRIQC outputs; running without MRIQC available sets status to `INCOMPLETE_QC`. `DONE` indicates automated output checks passed, not that every scientific check passed.
+- **Preprocessing views and rollback:** `preprocess.py` validates B0 fieldmap links and opposite phase-encoding directions, verifies duplicate uncompressed images byte for byte, and strips impossible spin-echo slice times only in generated views (never modifying `rawdata/`). Keep `work/passes/sub-*/` with outputs for auditability. `process_subject.sh` locks each participant and restores prior analysis outputs on failure (it does not modify `rawdata/` or roll back MRIQC outputs).
+- **fMRIPrep reruns:** A run replaces all of a participant's fMRIPrep outputs or none. The earlier outputs move to `work/previous_fmriprep/sub-<label>/` first, so a rerun temporarily needs the space for both. They come back if the run fails or is stopped; after a kill or power cut, the next `preprocess.py` command puts them back. After a complete run, everything it made again is deleted there. The rest stays in a dated folder: runs no longer in `rawdata/`, anatomy of another session, or surfaces from before a `--fast` run. FreeSurfer surfaces are kept between runs, and made again if the reference T1w or T2w changed.
+- **Provenance:** `sub-<label>_provenance.json` hashes the code that ran (its folder is in `code_dir`, which need not be `$PROJECT/code`), the inputs, and the participant's own row of `participants.tsv`. Adding other participants does not invalidate it.
 - **Behavioral logs and design checks:** Session-level response-hand records override participant defaults. EvLab reading reaction times are measured relative to the probe; motor regressors use logged key clocks without imputing missing logs. Production stimulus lists and block orders can vary across conditions; inspect `*_stimuli.tsv` and run `code/run_firstlevel.sh --check-design SUB01` for filter sensitivity checks.
 - **Surface smoothing, coverage, and privacy:** The 5 mm surface and 4 mm myelin kernels use median impulse-response width along mesh edges. Fixed effects pool available runs per vertex, while visit comparisons and sampled diagnostics require common support. Coverage maps under `derivatives/firstlevel/sub-*/estimates/` and temporal archives under `derivatives/firstlevel/sub-*/temporal/` contain time-series or run-level arrays and stay excluded from shared report bundles.
 - **Temporal uncertainty (GLS):** Step 5 refits smoothed task maps with block-level GLS, estimates condition-specific block variability, and computes a run-level t sensitivity map when runs repeat. The 3D viewer opens on the GLS surface map by default while retaining AR(1) reference maps. See [docs/temporal_model.md](docs/temporal_model.md).

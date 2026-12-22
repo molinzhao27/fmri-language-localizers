@@ -4,11 +4,17 @@ Each pass sees a private BIDS input view containing one set of BOLDs, its linked
 spin-echo EPIs and the first T1 session. Never rewrite the acquired dataset. An active stroke
 lesion mask (derivatives/lesion, see lesion_seg.py) is added to the view as fMRIPrep's
 *_label-lesion_roi.nii.gz, which masks the lesion out of the T1w-to-template registration cost.
+
+A run replaces all of the subject's earlier fMRIPrep outputs or none of them, and ends by recording what
+it was made from (MANIFEST). Only outputs that match this record may be reused.
 """
 
 from collections import defaultdict
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 import argparse
+import fcntl
 import gzip
 import hashlib
 import json
@@ -16,7 +22,10 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
+import time
 import uuid
 
 import lesion_seg
@@ -24,11 +33,13 @@ import lesion_seg
 ROOT = Path(os.environ.get("PROJECT") or Path(__file__).resolve().parents[1])
 RAW = ROOT / "rawdata"
 DERIV = ROOT / "derivatives"
+FREESURFER = "fmriprep/sourcedata/freesurfer"  # in derivatives, shared by all passes
+MANIFEST = ".preprocessing_manifest.json"  # in derivatives/fmriprep/sub-X
 
 
 # SHA-256 hash of a file (decompressing gzipped NIfTIs on the fly)
-def digest(path, compressed=False):
-    sha = hashlib.sha256()
+def digest(path, compressed=False, kind="sha256"):
+    sha = hashlib.new(kind)
     with (gzip.open if compressed else open)(path, "rb") as f:
         for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
             sha.update(chunk)
@@ -57,8 +68,8 @@ def _bids_entities(stem):
     return entities, suffix
 
 
-def metadata(image, bids_root=None):
-    """Resolve BIDS JSON metadata for `image` via inheritance from `bids_root` (default RAW)."""
+def sidecars(image, bids_root=None):
+    """JSON files that apply to `image` by BIDS inheritance from `bids_root` (default RAW), most general first."""
     image = Path(image)
     root = Path(RAW if bids_root is None else bids_root)
     stem = image.name
@@ -78,8 +89,7 @@ def metadata(image, bids_root=None):
             dirs.append(cur)
     except ValueError:
         dirs = [image.parent]
-    merged = {}
-    found = False
+    found = []
     for directory in dirs:
         if not directory.is_dir():
             continue
@@ -90,12 +100,24 @@ def metadata(image, bids_root=None):
                 continue
             if all(target_entities.get(k) == v for k, v in c_entities.items()):
                 matches.append((len(c_entities), cand.name, cand))
-        for _, _, cand in sorted(matches):
-            merged.update(json.loads(cand.read_text()))
-            found = True
+        found.extend(cand for _, _, cand in sorted(matches))
+    return found
+
+
+def metadata(image, bids_root=None):
+    """Resolve the BIDS JSON metadata of `image`, where the most specific file wins."""
+    found = sidecars(image, bids_root)
     if not found:
-        raise FileNotFoundError(image.with_name(stem + ".json"))
+        raise FileNotFoundError(Path(image).with_suffix("").with_suffix(".json"))
+    merged = {}
+    for path in found:
+        merged.update(json.loads(path.read_text()))
     return merged
+
+
+def bad_slice_timing(info):
+    """A slice time at or beyond the TR cannot be right."""
+    return max(info.get("SliceTiming") or [0]) >= info.get("RepetitionTime", float("inf"))
 
 
 # Group a subject's BOLD runs into separate fMRIPrep passes by protocol, session, and fieldmaps
@@ -114,7 +136,7 @@ def plan(sub):
     # Flag fieldmaps with impossible SliceTiming (>= TR) so build_view can strip that tag
     maps = {m: metadata(m) for m in subject.glob("**/fmap/*_epi.nii.gz")}
     for m, info in maps.items():
-        if max(info.get("SliceTiming") or [0]) >= info.get("RepetitionTime", float("inf")):
+        if bad_slice_timing(info):
             warnings.append(f"{m.name}: implausible fieldmap SliceTiming, SliceTiming tag stripped in processing view")
     # Match each BOLD run to its same-session reversed-PE fieldmaps and group runs into passes
     groups = defaultdict(list)
@@ -167,6 +189,14 @@ def plan(sub):
         recipe.update(lesion_mask=str(lesion.path.relative_to(ROOT)) if ROOT in lesion.path.parents
                       else str(lesion.path), lesion_source=lesion.source)
     return recipe
+
+
+def selected(recipe, fast):
+    """The passes that this kind of run needs: --fast leaves out resting-state scans."""
+    passes = [b for b in recipe["passes"] if not (fast and b["rest"])]
+    if not passes:
+        raise ValueError(f"sub-{recipe['subject']} has only resting-state scans, which --fast skips. Run it without --fast.")
+    return passes
 
 
 def lesion_roi(batch):
@@ -253,29 +283,28 @@ def build_view(batch, folder):
             if p.name.endswith(("_T1w.nii.gz", "_T1w.json")) and not p.name.startswith(ref_stem + "."):
                 continue
         files.append(p)
+        if p.name.endswith(".nii.gz"):
+            files += sidecars(p)
+    impossible = set()
     for rel in batch["bold"] + batch["fieldmaps"]:
         image = RAW / rel
-        files += [image, image.with_suffix("").with_suffix(".json")]
+        files += [image, *sidecars(image)]
+        if rel in batch["fieldmaps"] and bad_slice_timing(metadata(image)):
+            impossible.update(sidecars(image))
         if "_bold." in image.name:
             stem = image.name.split("_bold.")[0]
             files.extend(image.parent.glob(stem + "_events.*"))
-            files.extend(image.parent.glob(stem + "_sbref.*"))
+            for sbref in image.parent.glob(stem + "_sbref.nii.gz"):
+                files += [sbref, *sidecars(sbref)]
     for src in files:
         if not src.is_file() or src.name.startswith(".") or src.suffix == ".nii":
             continue
         dest = bids / src.relative_to(RAW)
         dest.parent.mkdir(exist_ok=True, parents=True)
         # Strip impossible slice times in the temporary BIDS view without touching rawdata
-        if src.parent.name == "fmap" and src.suffix == ".json":
+        if src in impossible:
             info = json.loads(src.read_text())
-            epi = src.with_name(src.stem + ".nii.gz")
-            resolved_tr = (
-                metadata(epi).get("RepetitionTime", float("inf"))
-                if epi.is_file()
-                else info.get("RepetitionTime", float("inf"))
-            )
-            if max(info.get("SliceTiming") or [0]) >= resolved_tr:
-                info.pop("SliceTiming")
+            info.pop("SliceTiming", None)
             dest.write_text(json.dumps(info, indent=2))
         elif not dest.exists():
             _stage_file_atomic(src, dest)
@@ -302,9 +331,7 @@ def lesion_registration_path(sub):
 def verify(sub, recipe, fast=False):
     main = DERIV / "fmriprep" / f"sub-{sub}"
     expected = set()
-    for batch in recipe["passes"]:
-        if fast and batch["rest"]:
-            continue
+    for batch in selected(recipe, fast):
         for rel in batch["bold"]:
             stem = Path(rel).name.split("_bold.")[0]
             group = "fmriprep_hcprest" if batch["rest"] else "fmriprep"
@@ -324,7 +351,7 @@ def verify(sub, recipe, fast=False):
             for suffix in names:
                 path = func / (stem + suffix)
                 if not path.is_file() or not path.stat().st_size:
-                    raise FileNotFoundError(path)
+                    raise FileNotFoundError(f"Missing or empty fMRIPrep output {path}")
             summary = (main / "figures" / (stem + "_desc-summary_bold.html")).read_text()
             if not re.search("Susceptibility distortion correction: [^<]*" + batch["correction"], summary):
                 raise ValueError(f"Unconfirmed {batch['correction']} correction for {stem}")
@@ -335,6 +362,13 @@ def verify(sub, recipe, fast=False):
     }
     if actual != expected:
         raise ValueError(f"Task run set differs from raw BIDS: {actual ^ expected}")
+    # Older sessions' anatomy would otherwise be picked up beside, or instead of, the planned reference.
+    folders = {p.parent for p in main.glob("**/anat/*") if p.is_file()}
+    planned = DERIV / "fmriprep" / recipe["passes"][0]["anatomy"]
+    references = {p.parent for p in main.glob("**/anat/*_desc-preproc_T1w.nii.gz") if "_space-" not in p.name}
+    if folders - {main / "anat", planned} or len(references) > 1:
+        raise ValueError(f"fMRIPrep anatomy is not (only) from the reference {recipe['passes'][0]['anatomy']}: "
+                         + ", ".join(str(p.relative_to(main)) for p in sorted(folders)))
     active = lesion_seg.active_lesion_mask(DERIV, sub)
     prov_file = lesion_registration_path(sub)
     if active is not None:
@@ -377,19 +411,365 @@ def anatomy_view(primary, subject, folder):
     return base
 
 
-# Run each fMRIPrep pass in order, reusing pass 0's anatomy and FreeSurfer surfaces
+# ---- The record of a finished run, and what has changed since
+
+def fingerprint(path, known=None):
+    """Identity of a file. Its SHA-256 is only computed again when size, time or inode changed."""
+    stat = path.stat()
+    now = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "inode": stat.st_ino}
+    same = known is not None and all(known.get(k) == v for k, v in now.items())
+    return {**now, "sha256": known["sha256"] if same else digest(path)}
+
+
+def run_settings(recipe, fast):
+    """How each run is preprocessed: {run: {rest, correction, fieldmaps}}."""
+    return {Path(rel).name.split("_bold.")[0]: {k: batch[k] for k in ("rest", "correction", "fieldmaps")}
+            for batch in selected(recipe, fast) for rel in batch["bold"]}
+
+
+def raw_inputs(recipe, fast, known=None):
+    """Identity of every raw image that fMRIPrep reads, with a hash of its JSON metadata.
+
+    Events are left out: fMRIPrep ignores them, and correcting them must not cost a new run. So is IntendedFor,
+    because the plan already says which fieldmaps go with which run.
+    """
+    passes = selected(recipe, fast)
+    images = set((RAW / passes[0]["anatomy"]).glob("*.nii.gz"))
+    for batch in passes:
+        images.update(RAW / rel for rel in batch["bold"] + batch["fieldmaps"])
+        for bold in (RAW / rel for rel in batch["bold"]):
+            images.update(bold.parent.glob(bold.name.replace("_bold.", "_sbref.")))
+    found = {}
+    for image in sorted(images):
+        rel = str(image.relative_to(RAW))
+        info = metadata(image) if sidecars(image) else {}
+        info.pop("IntendedFor", None)
+        found[rel] = {**fingerprint(image, (known or {}).get(rel)),
+                      "metadata_sha256": hashlib.sha256(json.dumps(info, sort_keys=True).encode()).hexdigest()}
+    return found
+
+
+def changed_inputs(before, now):
+    for rel in sorted(before.keys() & now.keys()):
+        if before[rel]["sha256"] != now[rel]["sha256"]:
+            yield f"{rel} has different content now"
+        elif before[rel]["metadata_sha256"] != now[rel]["metadata_sha256"]:
+            yield f"the JSON metadata of {rel} changed"
+
+
+def made_outputs(sub, fast):
+    """Size and time of the fMRIPrep and FreeSurfer files that the analysis reads."""
+    main = DERIV / "fmriprep" / f"sub-{sub}"
+    files = [*main.glob("**/anat/*"), *main.glob("**/func/*")]
+    if not fast:
+        files += (DERIV / "fmriprep_hcprest" / f"sub-{sub}").glob("**/func/*")
+        files += (DERIV / FREESURFER / f"sub-{sub}" / "label").glob("?h.aparc.annot")
+    return {str(p.relative_to(DERIV)): [p.stat().st_size, p.stat().st_mtime_ns] for p in sorted(files) if p.is_file()}
+
+
+def new_record(sub, recipe, fast, inputs, version, **notes):
+    lesion = lesion_registration_path(sub)
+    return dict(
+        fast=fast, fmriprep=version, anatomy=recipe["passes"][0]["anatomy"], runs=run_settings(recipe, fast),
+        lesion_mask_sha256=json.loads(lesion.read_text()).get("mask_sha256") if lesion.is_file() else None,
+        inputs=inputs, outputs=made_outputs(sub, fast), **notes)
+
+
+def write_manifest(sub, status, record):
+    record = {**record, "status": status, "date": f"{datetime.now():%Y-%m-%d %H:%M:%S}"}
+    path = DERIV / "fmriprep" / f"sub-{sub}" / MANIFEST
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(record, indent=1))
+    temporary.replace(path)
+
+
+def changes(record, recipe, fast=False, version=None):
+    """Every way in which the present files and plan disagree with the record of a run, as readable lines."""
+    found = []
+    if record["fast"] and not fast:
+        found.append("it was a --fast run, without surfaces and resting-state scans")
+    if version and record["fmriprep"] != version and record["status"] != "adopted":
+        found.append(f"it was made with fMRIPrep {record['fmriprep']}, not {version} (adopt --force accepts this)")
+    anatomy = recipe["passes"][0]["anatomy"]
+    if record["anatomy"] != anatomy:
+        found.append(f"the reference anatomy was {record['anatomy']}, now {anatomy}")
+    before, now = record["runs"], run_settings(recipe, fast)
+    for run in sorted(before.keys() - run_settings(recipe, False).keys()):
+        found.append(f"{run} is no longer in rawdata")
+    for run in sorted(now):
+        if run not in before:
+            found.append(f"{run} was not preprocessed")
+        elif before[run] != now[run]:
+            old, new = (f"{s['correction']} {[Path(m).name for m in s['fieldmaps']]}" for s in (before[run], now[run]))
+            found.append(f"the fieldmap correction of {run} was {old}, now {new}")
+    # Added or removed runs and fieldmaps are named above. What remains is anatomy and single-band references.
+    old, new = record["inputs"], raw_inputs(recipe, fast, record["inputs"])
+    found.extend(changed_inputs(old, new))
+    for rel in sorted(old.keys() ^ new.keys()):
+        run = Path(rel).name.split("_sbref.")[0]
+        if ("/anat/" in rel and record["anatomy"] == anatomy) or (run in before and run in now):
+            found.append(f"{rel} was {'added' if rel in new else 'removed'}")
+    for rel, (size, mtime) in record["outputs"].items():
+        path = DERIV / rel
+        if fast and rel.startswith("fmriprep_hcprest/"):
+            continue
+        if not path.is_file():
+            found.append(f"output {rel} is missing")
+        # Archiving and restoring can round the time to a second.
+        elif path.stat().st_size != size or abs(path.stat().st_mtime_ns - mtime) > 2e9:
+            found.append(f"output {rel} was replaced since")
+    return found
+
+
+def listed(lines, limit=12):
+    extra = [f"... and {len(lines) - limit} more"] if len(lines) > limit else []
+    return "".join(f"\n  - {line}" for line in lines[:limit] + extra)
+
+
+def check_manifest(sub, recipe, fast=False, version=None):
+    """Return the record of the existing preprocessing, or refuse it if it is not what a new run would make."""
+    path = DERIV / "fmriprep" / f"sub-{sub}" / MANIFEST
+    advice = ("\nRun again without --reuse-preproc. If you know that these outputs are right, check and accept "
+              f"them with: python3 {Path(__file__).resolve()} adopt {sub}{' --fast' if fast else ''}")
+    if not path.is_file():
+        raise ValueError(f"The fMRIPrep outputs of sub-{sub} have no completion record: the run was interrupted, or "
+                         f"older than these records, so they may mix several runs.{advice}")
+    record = json.loads(path.read_text())
+    found = changes(record, recipe, fast, version)
+    if found:
+        raise ValueError(f"The fMRIPrep outputs of sub-{sub} do not match the current data:{listed(found)}{advice}")
+    if record["status"] == "adopted":
+        print(f"NOTE: the outputs of fMRIPrep {record['fmriprep']} for sub-{sub} were adopted on {record['date']}, not "
+              "recorded by the run itself")
+        for title, lines in (("Not proven", record["unproven"]), ("Accepted despite", record["accepted_problems"])):
+            if lines:
+                print(f"{title}:{listed(lines)}")
+    return record
+
+
+# ---- Replacing earlier outputs as a whole
+
+@contextmanager
+def uninterrupted():
+    """Hold back TERM and INT while files change places, so that a stop cannot leave them half moved."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+@contextmanager
+def stoppable():
+    """Turn the first TERM, INT or HUP into an exception, so that a stopped run still cleans up."""
+    def stop(number, _):
+        for s in before:
+            signal.signal(s, signal.SIG_IGN)
+        raise SystemExit(128 + number)
+
+    before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    if before[signal.SIGHUP] == signal.SIG_IGN:  # nohup
+        del before[signal.SIGHUP]
+    try:
+        for s in before:
+            signal.signal(s, stop)
+        yield
+    finally:
+        for s, handler in before.items():
+            signal.signal(s, handler)
+
+
+class Previous:
+    """The subject's earlier fMRIPrep outputs, kept in work/previous_fmriprep/sub-X while new ones are made.
+
+    old/ holds them during a run. They come back if it fails (what it had made goes to failed/). Once it is
+    complete, whatever it made again is deleted, and the rest (runs no longer in rawdata, another session's
+    anatomy, surfaces before a --fast run) stays in a dated folder.
+    """
+
+    def __init__(self, sub):
+        self.sub = sub
+        self.home = ROOT / "work" / "previous_fmriprep" / f"sub-{sub}"
+        self.old, self.failed, self.moved = self.home / "old", self.home / "failed", self.home / "old" / ".all_moved"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.lock = (self.home / ".lock").open("a")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"The fMRIPrep outputs of sub-{sub} are in use by another preprocess.py") from None
+        if self.old.exists():
+            print("NOTE: the last fMRIPrep run was killed before it could clean up", flush=True)
+            self.restore()
+
+    def _outputs(self, root, surfaces=False):
+        """The subject's own files and folders; the folders that hold them are shared by all subjects."""
+        name = f"sub-{self.sub}"
+        if surfaces:
+            found = [root / FREESURFER / name, root / FREESURFER / f".{name}_anatomy.json"]
+            return [p for p in found + list((root / FREESURFER).glob(name + "_*")) if p.exists()]
+        bases = [root / "fmriprep", root / "fmriprep_hcprest", *(root / "fmriprep_passes").glob("*")]
+        return [p for b in bases for p in (b / name, b / f"{name}.html", *b.glob(name + "_*.html")) if p.exists()]
+
+    def _move(self, source, target, surfaces=False):
+        for path in self._outputs(source, surfaces):
+            dest = target / path.relative_to(source)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(dest))
+
+    def set_aside(self):
+        with uninterrupted():
+            self.old.mkdir()
+            self._move(DERIV, self.old)
+            self.moved.touch()
+
+    def set_aside_surfaces(self, anatomy):
+        """Also continue with what a failed run already reconstructed from this same `anatomy`."""
+        with uninterrupted():
+            self._move(DERIV, self.old, surfaces=True)
+            begun = self.failed / surfaces_record(self.sub).relative_to(DERIV)
+            if begun.is_file() and json.loads(begun.read_text()) == anatomy:
+                self._move(self.failed, DERIV, surfaces=True)
+
+    def restore(self):
+        if not self.old.exists():
+            return  # stopped before anything moved, or once the new outputs had replaced the old ones
+        with uninterrupted():
+            if self.moved.exists():  # otherwise only old files are around, some of them still in place
+                shutil.rmtree(self.failed, ignore_errors=True)
+                self._move(DERIV, self.failed)
+                if self._outputs(self.old, surfaces=True):
+                    self._move(DERIV, self.failed, surfaces=True)
+                self.moved.unlink()
+            back = self._outputs(self.old)
+            self._move(self.old, DERIV)
+            self._move(self.old, DERIV, surfaces=True)
+            shutil.rmtree(self.old)
+        print("NOTE: " + ("the earlier fMRIPrep outputs are back in place. " if back else "")
+              + f"The unfinished ones are in {self.failed}", flush=True)
+
+    def replaced(self):
+        """The new outputs are complete: from now on restore() does nothing."""
+        self.old.rename(self.home / f"{datetime.now():%Y%m%d-%H%M%S}")
+
+    def discard(self):
+        """After a complete run: delete what it replaced and point out what it did not."""
+        shutil.rmtree(self.failed, ignore_errors=True)
+        for folder in sorted(p for p in self.home.iterdir() if p.is_dir()):
+            shutil.rmtree(folder / "fmriprep_passes", ignore_errors=True)  # hard links to files in fmriprep/
+            left = 0
+            for path in [p for p in folder.rglob("*") if not p.is_dir()]:
+                rel = path.relative_to(folder)
+                if (DERIV / rel).exists():
+                    path.unlink()
+                elif path.parent.name in ("anat", "func", "surf"):
+                    left += 1
+            if left:
+                print(f"NOTE: {left} earlier files that this run did not make again were moved to {folder}", flush=True)
+            else:
+                shutil.rmtree(folder)
+
+
+def surfaces_record(sub):
+    return DERIV / FREESURFER / f".sub-{sub}_anatomy.json"
+
+
+def structural(inputs):
+    return {rel: v["sha256"] for rel, v in inputs.items() if rel.endswith(("_T1w.nii.gz", "_T2w.nii.gz", "_FLAIR.nii.gz"))}
+
+
+def surfaces_match(sub, inputs, earlier):
+    """(does the FreeSurfer subject belong to the current anatomy?, note if that is only assumed).
+
+    recon-all continues with an existing subject whatever T1w it was made from, so this has to be checked here.
+    `earlier` is the folder with the fMRIPrep outputs that go with the FreeSurfer subject.
+    """
+    subject, now = DERIV / FREESURFER / f"sub-{sub}", structural(inputs)
+    if not subject.exists():
+        return True, None
+    if surfaces_record(sub).is_file():
+        return json.loads(surfaces_record(sub).read_text()) == now, None
+    made = subject / "mri" / "orig" / "001.mgz"
+    newer = [rel for rel in now if made.is_file() and (RAW / rel).stat().st_mtime > made.stat().st_mtime]
+    sessions = {p.parent.parent.name for p in earlier.glob("ses-*/anat/*_desc-preproc_T1w.nii.gz")}
+    if newer or (sessions and not any(f"/{ses}/" in rel for rel in now for ses in sessions)):
+        return False, None
+    return True, "which T1w the FreeSurfer surfaces were made from (they are not older than the current one)"
+
+
+def fmriprep_version(out):
+    generated = json.loads((out / "dataset_description.json").read_text()).get("GeneratedBy", [])
+    return next((g.get("Version", "unknown") for g in generated if g["Name"].lower() == "fmriprep"), "unknown")
+
+
+def execute(cmd, log):
+    """Run fMRIPrep in its own process group and take the whole group down if this process is stopped."""
+    with log.open("w") as f:
+        proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = proc.wait()
+        except BaseException:
+            for number in (signal.SIGTERM, signal.SIGKILL):
+                deadline = time.monotonic() + 10
+                try:
+                    os.killpg(proc.pid, number)
+                    while time.monotonic() < deadline:
+                        proc.poll()
+                        os.killpg(proc.pid, 0)
+                        time.sleep(0.1)
+                except OSError:  # no process is left in the group
+                    break
+            raise
+    if code:
+        raise RuntimeError(f"fMRIPrep failed (exit {code}), see {log}")
+    if "fMRIPrep finished successfully" not in log.read_text(errors="replace"):
+        raise RuntimeError(f"Missing finish marker in {log}")
+
+
 def run(args, recipe):
+    """Replace the subject's fMRIPrep outputs by those of one complete run, or leave the earlier ones in place."""
+    sub = args.subject
+    record = DERIV / "fmriprep" / f"sub-{sub}" / MANIFEST
+    known = json.loads(record.read_text())["inputs"] if record.is_file() else None
+    previous = Previous(sub)
+    inputs = raw_inputs(recipe, args.fast, known)
+    with stoppable():
+        try:
+            previous.set_aside()  # with the record, which is therefore missing until the new run is complete
+            matches, note = surfaces_match(sub, inputs, previous.old / "fmriprep" / f"sub-{sub}")
+            if not matches:
+                print("NOTE: the anatomy changed, so its FreeSurfer surfaces are made again", flush=True)
+                previous.set_aside_surfaces(structural(inputs))
+            elif note:
+                print(f"NOTE: keeping the existing FreeSurfer surfaces. Not proven: {note}", flush=True)
+            if not args.fast:
+                surfaces_record(sub).parent.mkdir(parents=True, exist_ok=True)
+                surfaces_record(sub).write_text(json.dumps(structural(inputs)))
+            version = run_passes(args, recipe)
+            verify(sub, recipe, args.fast)
+            after = plan(sub)
+            changed = list(changed_inputs(inputs, raw_inputs(after, args.fast, inputs)))
+            if changed or after["passes"] != recipe["passes"]:
+                raise RuntimeError(f"rawdata changed while fMRIPrep was running, run it again:{listed(changed)}")
+            complete = new_record(sub, recipe, args.fast, inputs, version, unproven=[note] if note else [])
+            with uninterrupted():
+                write_manifest(sub, "complete", complete)
+                previous.replaced()
+        except BaseException:
+            previous.restore()
+            raise
+        previous.discard()
+    print("fMRIPrep finished successfully and SDC was verified", flush=True)
+
+
+# Run each fMRIPrep pass in order, reusing pass 0's anatomy and FreeSurfer surfaces
+def run_passes(args, recipe):
     sub = args.subject
     root = ROOT / "work" / "passes" / f"sub-{sub}"
     primary = DERIV / "fmriprep"
-    fs_subjects_dir = primary / "sourcedata" / "freesurfer"
-    if not args.fast:
-        fs_subjects_dir.mkdir(parents=True, exist_ok=True)
+    fs_subjects_dir = DERIV / FREESURFER
     ran_anatomy = False
-    for i, batch in enumerate(recipe["passes"]):
+    for batch in selected(recipe, args.fast):
         rest = batch["rest"]
-        if args.fast and rest:
-            continue
         first_pass = not ran_anatomy
         folder = root / batch["key"]
         bids = build_view(batch, folder)
@@ -442,11 +822,11 @@ def run(args, recipe):
             cmd += ["--low-mem"]
         print(shlex.join(cmd), flush=True)
         (folder / "command.json").write_text(json.dumps(cmd))
-        log = folder / "pass.log"
-        with log.open("w") as f:
-            subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, check=True)
-        if "fMRIPrep finished successfully" not in log.read_text(errors="replace"):
-            raise RuntimeError(f"Missing finish marker in {log}")
+        # Rest passes share this folder. fMRIPrep writes its page in place, so through the hard link made
+        # below it would overwrite the page of the pass before.
+        page = out / f"sub-{sub}.html"
+        page.unlink(missing_ok=True)
+        execute(cmd, folder / "pass.log")
         if first_pass:
             pass_lesion = folder / "lesion.json"
             prov = (json.loads(pass_lesion.read_text()) if pass_lesion.is_file()
@@ -478,16 +858,182 @@ def run(args, recipe):
             )
             if sum(p["session"] == batch["session"] and p["rest"] == rest for p in recipe["passes"]) > 1:
                 tag = batch["key"]
-            _stage_file_atomic(out / f"sub-{sub}.html", primary / f"sub-{sub}_{tag}.html")
-    verify(sub, recipe, args.fast)
-    print("fMRIPrep finished successfully and SDC was verified", flush=True)
+            _stage_file_atomic(page, primary / f"sub-{sub}_{tag}.html")
+    return fmriprep_version(out)
+
+
+# ---- Accepting outputs that have no matching record
+
+def evidence(sub, recipe, fast):
+    """Signs that existing outputs mix several runs or were not made from the current rawdata: (problems, unproven)."""
+    problems, unproven, unseen, uncorrected = [], [], set(), 0
+    primary = DERIV / "fmriprep"
+
+    def when(path):
+        return path.stat().st_mtime
+
+    def day(stamp):
+        return f"{datetime.fromtimestamp(stamp):%Y-%m-%d %H:%M}"
+
+    def content(path):
+        if path.suffix != ".json":
+            return digest(path)
+        dropped = {"IntendedFor"} | ({"SliceTiming"} if path.parent.name == "fmap" else set())  # see build_view
+        return {k: v for k, v in json.loads(path.read_text()).items() if k not in dropped}
+
+    def compare(files, view, made):
+        """Raw files against what fMRIPrep read (`view`), or else against the time when their outputs were made."""
+        for path in files:
+            rel = path.relative_to(RAW)
+            if view is not None and not (view / rel).exists():
+                problems.append(f"fMRIPrep was not given {rel}")
+            elif view is not None and not path.samefile(view / rel):
+                if content(path) != content(view / rel):
+                    problems.append(f"{rel} is not the file that fMRIPrep read")
+            elif when(path) > made:
+                problems.append(f"{rel} was changed on {day(when(path))}, after its outputs were made")
+            elif view is None:
+                unseen.add(rel)
+
+    views = sorted((ROOT / "work" / "passes" / f"sub-{sub}").glob("*/bids"), key=when, reverse=True)
+    passes = selected(recipe, fast)
+    reference = [p for folder in (f"sub-{sub}/anat", passes[0]["anatomy"])
+                 for p in (primary / folder).glob("*_desc-preproc_T1w.nii.gz") if "_space-" not in p.name]
+    if reference:
+        made = when(reference[0])
+        anatomy = RAW / passes[0]["anatomy"]
+        for image in (p for x in ("T1w", "T2w") for p in sorted(anatomy.glob(f"*_{x}.nii.gz"))):
+            compare([image], next((v for v in views if (v / image.relative_to(RAW)).exists()), None), made)
+    for batch in passes:
+        for rel in batch["bold"]:
+            run = Path(rel).name.split("_bold.")[0]
+            folder = DERIV / ("fmriprep_hcprest" if batch["rest"] else "fmriprep") / Path(rel).parent
+            outputs = sorted((p for p in folder.glob(f"{run}_*") if p.is_file()), key=when)
+            if not outputs or not reference:
+                continue  # verify() says what is missing
+            # Within one run the anatomy comes first. Ten minutes allow for files written side by side.
+            if when(outputs[0]) < when(reference[0]) - 600:
+                problems.append(f"{outputs[0].name} ({day(when(outputs[0]))}) is older than the anatomy it should "
+                                f"be aligned to ({day(when(reference[0]))})")
+            view = next((v for v in views if (v / rel).exists()), None)
+            used = {p.name for p in view.glob("**/fmap/*_epi.nii.gz")} if view else None
+            planned = {Path(m).name for m in batch["fieldmaps"]}
+            if used is not None and used != planned:
+                problems.append(f"{run} was corrected with fieldmaps {sorted(used)}, the plan says {sorted(planned)}")
+            log = view.parent / "pass.log" if view else None
+            if log and not (log.is_file() and "fMRIPrep finished successfully" in log.read_text(errors="replace")):
+                problems.append(f"the last fMRIPrep run of {run} did not finish")
+            uncorrected += view is None
+            for image in (RAW / m for m in (rel, *(batch["fieldmaps"] if used in (None, planned) else ()))):
+                compare([image, *sidecars(image)], view, when(outputs[0]))
+    if uncorrected:
+        unproven.append(f"which fieldmaps {uncorrected} runs were corrected with")
+    if unseen:
+        unproven.append(f"that {len(unseen)} raw files are the ones fMRIPrep read (they are older than its outputs, "
+                        "but its input folders in work/passes are gone)")
+    unproven.append("that all outputs come from a single run (only their times and logs were compared)")
+    if not fast:
+        matches, note = surfaces_match(sub, raw_inputs(recipe, fast), primary / f"sub-{sub}")
+        if not matches:
+            problems.append("the FreeSurfer surfaces belong to another T1w")
+        if note:
+            unproven.append(note)
+    # fMRIPrep leaves its settings, with its version, in <output>/sub-X/log/<run>/fmriprep.toml
+    versions = set()
+    for out in (primary, DERIV / "fmriprep_hcprest", *(DERIV / "fmriprep_passes").glob("*")):
+        logs = sorted((out / f"sub-{sub}").glob("log/*/fmriprep.toml"), key=when)
+        if logs:
+            versions.update(re.findall(r'^version = "(.+)"', logs[-1].read_text(), re.M))
+    if len(versions) > 1:
+        problems.append(f"it mixes fMRIPrep versions {sorted(versions)}")
+    if not versions:
+        versions = {fmriprep_version(primary)}
+        unproven.append(f"the fMRIPrep version ({min(versions)} was the last one to write to {primary}, for any subject)")
+    return list(dict.fromkeys(problems)), unproven, ", ".join(sorted(versions))
+
+
+def adopt(sub, recipe, fast, force):
+    """Write a record for outputs that have none, or no matching one, after checking them as far as possible."""
+    previous = Previous(sub)
+    main = DERIV / "fmriprep" / f"sub-{sub}"
+    differences = []
+    if (main / MANIFEST).is_file():
+        record = json.loads((main / MANIFEST).read_text())
+        differences = changes(record, recipe, fast)
+        if not differences:
+            made = f"made with fMRIPrep {record['fmriprep']}"
+            print(f"The fMRIPrep outputs of sub-{sub} already have a matching record, {made}")
+            if force and record["status"] != "adopted":
+                write_manifest(sub, "adopted", {**record, "accepted_problems": [f"{made}, whichever version is in use now"]})
+                print("Adopted them for use with other versions")
+            return
+    problems, unproven, version = evidence(sub, recipe, fast)
+    problems = [d for d in differences if not d.endswith("is no longer in rawdata")] + problems
+    for line in problems:
+        print("PROBLEM:", line)
+    for line in unproven:
+        print("NOT PROVEN:", line)
+    if problems and not force:
+        raise ValueError(f"The fMRIPrep outputs of sub-{sub} were not adopted. Run fMRIPrep again, or add --force "
+                         "if you can explain every PROBLEM above.")
+    # Outputs of runs and anatomy that are no longer planned would be taken for current ones.
+    runs = tuple(run + "_" for run in run_settings(recipe, False))
+    anatomy = {Path(f"sub-{sub}/anat"), Path(recipe["passes"][0]["anatomy"])}
+    aside = previous.home / f"{datetime.now():%Y%m%d-%H%M%S}"
+    moved = []
+    for base in (DERIV / "fmriprep", DERIV / "fmriprep_hcprest"):
+        for path in sorted(p for p in (base / f"sub-{sub}").rglob("*") if p.is_file()):
+            folder = path.parent.relative_to(base)
+            if (folder.name == "anat" and folder not in anatomy) or (
+                    folder.name in ("func", "figures") and "_task-" in path.name and not path.name.startswith(runs)):
+                moved.append((path, aside / path.relative_to(DERIV)))
+    try:
+        for path, dest in moved:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(dest))
+        verify(sub, recipe, fast)
+    except BaseException:
+        for path, dest in moved:
+            if dest.exists():
+                shutil.move(str(dest), str(path))
+        raise
+    if moved:
+        print(f"NOTE: {len(moved)} files of runs or anatomy that are no longer in the plan were moved to {aside}")
+    inputs = raw_inputs(recipe, fast)
+    if not fast:
+        surfaces_record(sub).write_text(json.dumps(structural(inputs)))
+    write_manifest(sub, "adopted", new_record(sub, recipe, fast, inputs, version, unproven=unproven,
+                                              accepted_problems=problems))
+    print(f"Adopted the fMRIPrep {version} outputs of sub-{sub}")
+
+
+def check_qc(sub, recipe):
+    """MRIQC notes the MD5 of the scan it read. Refuse results of scans that were replaced or added since."""
+    problems = []
+    scans = [RAW / rel for batch in recipe["passes"] for rel in batch["bold"]]
+    scans += sorted(p for x in ("T1w", "T2w") for p in (RAW / f"sub-{sub}").glob(f"**/anat/*_{x}.nii.gz"))
+    for scan in scans:
+        result = DERIV / "mriqc" / scan.relative_to(RAW).with_suffix("").with_suffix(".json")
+        if not result.is_file() or not (DERIV / "mriqc" / scan.name.replace(".nii.gz", ".html")).is_file():
+            if scan.parent.name == "anat":
+                print(f"NOTE: no MRIQC result for {scan.name}")
+            else:
+                problems.append(f"no result for {scan.name}")
+        elif json.loads(result.read_text()).get("provenance", {}).get("md5sum") != digest(scan, kind="md5"):
+            problems.append(f"{scan.name} is not the file that MRIQC read")
+    if problems:
+        raise ValueError(f"The MRIQC results of sub-{sub} do not match the current data:{listed(problems)}"
+                         "\nRun again without --reuse-qc.")
+    print(f"MRIQC results match the {len(scans)} scans of sub-{sub}")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["plan", "run", "verify"])
+    parser.add_argument("action", choices=["plan", "run", "verify", "adopt", "check-qc"])
     parser.add_argument("subject")
     parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--expect-version", help="verify: refuse outputs of another fMRIPrep version")
+    parser.add_argument("--force", action="store_true", help="adopt: accept outputs despite the problems found")
     parser.add_argument(
         "--license",
         default=os.environ.get("FS_LICENSE") or str(Path.home() / ".freesurfer" / "license.txt"),
@@ -512,16 +1058,25 @@ def main(argv=None):
         if not args.license:
             parser.error("--license is required for 'run'")
     recipe = plan(args.subject)
+    selected(recipe, args.fast)
     if args.action == "run":
         logs_dir = ROOT / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         (logs_dir / f"sub-{args.subject}_passes.json").write_text(json.dumps(recipe, indent=2))
         run(args, recipe)
     elif args.action == "verify":
+        check_manifest(args.subject, recipe, args.fast, args.expect_version)
         verify(args.subject, recipe, args.fast)
+    elif args.action == "adopt":
+        adopt(args.subject, recipe, args.fast, args.force)
+    elif args.action == "check-qc":
+        check_qc(args.subject, recipe)
     else:
         print(json.dumps(recipe, indent=2))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError, RuntimeError) as error:
+        sys.exit(f"ERROR: {error}")

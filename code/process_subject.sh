@@ -14,6 +14,8 @@
 #
 # The subject must already be in $PROJECT/rawdata as BIDS (sub-<label>/ses-*/...).
 # Progress: $PROJECT/logs/sub-<label>_pipeline.log. Result: $PROJECT/derivatives/reports/sub-<label>.html
+# Last "===" line of the log and $PROJECT/logs/sub-<label>_status: DONE, DONE_REVIEW (complete, but a scientific
+# control failed), INCOMPLETE_QC (no MRIQC here) or FAILED (the earlier results are back in place).
 # Re-running after a failure resumes: finished preprocessing steps are reused.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -33,7 +35,7 @@ while [[ "${1:-}" == --* ]]; do
         --lesion) want_lesion=1; lesion=(--lesion) ;;
         --reuse-lesion) want_reuse_lesion=1; lesion=(--reuse-lesion) ;;
         --foreground) _PIPELINE_CHILD=1 ;;
-        *) sed -n '2,17p' "$0" >&2; exit 1 ;;
+        *) sed -n '2,19p' "$0" >&2; exit 1 ;;
     esac
     shift
 done
@@ -45,10 +47,17 @@ if ((want_lesion && ${#reuse[@]})); then
     echo "ERROR: --lesion and --reuse-preproc cannot be combined (a new lesion mask requires re-running fMRIPrep)" >&2
     exit 1
 fi
-(($# == 1)) || { sed -n '2,17p' "$0" >&2; exit 1; }
+(($# == 1)) || { sed -n '2,19p' "$0" >&2; exit 1; }
 sub=${1#sub-}
 [[ $sub =~ ^[[:alnum:]]+$ ]] || { echo "ERROR: invalid subject label '$1' (expected alphanumeric, e.g. SUB01)" >&2; exit 1; }
 [[ -d "$BIDS/sub-$sub" ]] || { echo "no $BIDS/sub-$sub" >&2; exit 1; }
+# Without task runs, only the resting-state analysis applies.
+has_tasks=0
+[[ -n "$(find "$BIDS/sub-$sub" -name '*_bold.nii.gz' ! -name '*_task-hcprest_*' | head -n 1)" ]] && has_tasks=1
+if ((!has_tasks && ${#fast[@]})); then
+    echo "ERROR: sub-$sub has only resting-state scans, which --fast skips. Run it without --fast." >&2
+    exit 1
+fi
 
 log="$LOGS/sub-${sub}_pipeline.log"
 pidfile="$LOGS/sub-${sub}_pipeline.pid"
@@ -59,6 +68,25 @@ if ! command -v flock >/dev/null 2>&1; then
     exit 1
 fi
 
+# Run a step in the background and wait for it, because bash only acts on a signal once the command in the
+# foreground has ended, which can take hours. set -m gives the step a process group of its own.
+in_step=0
+run_step() {
+    local rc=0
+    in_step=1
+    set -m
+    "$@" </dev/null &
+    set +m
+    wait "$!" || rc=$?
+    in_step=0
+    return "$rc"
+}
+on_signal() {
+    trap '' INT TERM HUP
+    echo "Received SIG$1; stopping the current step"
+    if ((in_step)); then stop_tree "${!:-}" 30; fi
+    exit "$2"
+}
 run_cohort() {
     if command -v flock >/dev/null 2>&1; then
         flock "$LOGS/cohort.lock" "$@"
@@ -113,6 +141,7 @@ check_active_lesion() {
         exit "$rc"
     fi
 }
+filled() { [[ -d "$1" && -n "$(ls -A "$1")" ]]; }
 prune_previous_backups() {
     local prev_dir="$WORK/previous/sub-$sub"
     [[ -d "$prev_dir" ]] || return 0
@@ -120,11 +149,19 @@ prune_previous_backups() {
     while IFS= read -r d; do
         [[ -n "$d" && -d "$d" ]] && dirs+=("$d")
     done < <(find "$prev_dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort)
-    local count=${#dirs[@]}
+    local count=${#dirs[@]} i name only_copy=""
+    # --fast sets the full resting-state and surface results aside without making new ones.
+    for name in rest surface; do
+        filled "$DERIV/$name/sub-$sub" && continue
+        for ((i = count - 1; i >= 0; i--)); do
+            if filled "${dirs[i]}/$name/sub-$sub"; then only_copy+="|${dirs[i]}|"; break; fi
+        done
+    done
     if ((count > 2)); then
-        local i
         for ((i = 0; i < count - 2; i++)); do
-            if [[ "${dirs[i]}" != "$backup" ]]; then
+            if [[ "$only_copy" == *"|${dirs[i]}|"* ]]; then
+                echo "NOTE: keeping ${dirs[i]}, the only copy of this subject's full resting-state or surface results"
+            elif [[ "${dirs[i]}" != "$backup" ]]; then
                 rm -rf "${dirs[i]}" || echo "WARNING: failed to prune old backup ${dirs[i]}" >&2
             fi
         done
@@ -166,6 +203,7 @@ finish() {
     local rc=$? item
     set +e
     trap - EXIT
+    trap '' INT TERM HUP  # nothing may interrupt putting the earlier outputs back
     if ((rc)); then
         echo FAILED > "$LOGS/sub-${sub}_status" || true
         step "FAILED (exit $rc). Restoring previous subject outputs."
@@ -188,22 +226,31 @@ finish() {
                 || echo "WARNING: make_report.viewer_page() failed during rollback" >&2
         fi
     fi
+    rmdir "$backup" 2>/dev/null  # empty if it failed early. It must not push out an older archive.
     rm -f "$pidfile" || true
     exit "$rc"
 }
 trap finish EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+trap 'on_signal HUP 129' HUP
 echo RUNNING >"$LOGS/sub-${sub}_status"
+flags=(${fast[@]+"${fast[@]}"} ${reuse[@]+"${reuse[@]}"} ${reuse_qc[@]+"${reuse_qc[@]}"} ${lesion[@]+"${lesion[@]}"})
+step "START sub-$sub${flags[*]+ ${flags[*]}}"
 
 python3 "$here/preprocess.py" plan "$sub" > "$LOGS/sub-${sub}_plan.json"
+# Refuse outputs that cannot be reused now, not after hours of work.
+if ((${#reuse[@]})); then
+    run_step python3 "$here/preprocess.py" verify "$sub" ${fast[@]+"${fast[@]}"} --expect-version "$FMRIPREP_VERSION"
+fi
+if ((${#reuse_qc[@]})); then run_step python3 "$here/preprocess.py" check-qc "$sub"; fi
 step "1/7 scan quality (MRIQC)"
 qc_flags=()
 status=DONE
 if ((${#reuse_qc[@]})); then
-    echo "Checking archived MRIQC at completion"
+    echo "Using the existing MRIQC results"
 elif command -v apptainer >/dev/null 2>&1 || command -v mriqc >/dev/null 2>&1; then
-    "$here/run_mriqc.sh" "$sub"
+    run_step "$here/run_mriqc.sh" "$sub"
 else
     echo "MRIQC unavailable here. Run the QC container and regenerate the report."
     qc_flags=(--skip-qc)
@@ -215,27 +262,27 @@ if ((${#lesion[@]})); then
     step "1.5/7 lesion segmentation (nnU-Net, Truzman et al. 2026)"
     backup_lesion
     if [[ ${lesion[0]} == --lesion ]]; then
-        "$here/run_lesion_seg.sh" "$sub"
+        run_step "$here/run_lesion_seg.sh" "$sub"
     else
         if ! check_active_lesion; then
             echo "no lesion mask for sub-$sub" >&2
             exit 1
         fi
-        image_python "$here/lesion_seg.py" metrics "$sub"
+        run_step image_python "$here/lesion_seg.py" metrics "$sub"
     fi
     python3 "$here/preprocess.py" plan "$sub" > "$LOGS/sub-${sub}_plan.json"
 elif check_active_lesion; then
     echo "Using the existing lesion mask: $active_lesion_info"
     backup_lesion
-    image_python "$here/lesion_seg.py" metrics "$sub"
+    run_step image_python "$here/lesion_seg.py" metrics "$sub"
 fi
 
 step "2/7 preprocessing and run inventory"
-if ((!${#reuse[@]})); then "$here/run_fmriprep.sh" ${fast[@]+"${fast[@]}"} "$sub"; fi
-python3 "$here/preprocess.py" verify "$sub" ${fast[@]+"${fast[@]}"}
+if ((!${#reuse[@]})); then run_step "$here/run_fmriprep.sh" ${fast[@]+"${fast[@]}"} "$sub"; fi
+run_step python3 "$here/preprocess.py" verify "$sub" ${fast[@]+"${fast[@]}"}
 if ((!${#fast[@]})) && check_active_lesion; then
     backup_lesion
-    image_python "$here/lesion_seg.py" project "$sub"
+    run_step image_python "$here/lesion_seg.py" project "$sub"
 fi
 if ((${#fast[@]})); then
     archived_fast=()
@@ -260,44 +307,55 @@ if [[ -d "$backup/validation/sub-$sub" ]]; then
         if [[ -d "$archive" ]]; then cp -a "$archive" "$DERIV/validation/sub-$sub/"; fi
     done
 fi
-image_python "$here/check_outputs.py" record "$sub" ${fast[@]+"${fast[@]}"}
+run_step image_python "$here/check_outputs.py" record "$sub" ${fast[@]+"${fast[@]}"}
+((has_tasks)) || echo "sub-$sub has no task runs: the task analyses and their checks are skipped"
 
 step "3/7 events"
-python3 "$here/shift_events.py" --subject "$sub"
-image_python "$here/check_outputs.py" behavior "$sub"
+if ((has_tasks)); then
+    run_step python3 "$here/shift_events.py" --subject "$sub"
+    run_step image_python "$here/check_outputs.py" behavior "$sub"
+fi
 
 step "4/7 task GLMs and resting-state analysis"
-"$here/run_firstlevel.sh" "$sub"
-if ((!${#fast[@]})); then
-    "$here/run_surface_glm.sh" "$sub"
-    "$here/run_resting_state.sh" "$sub"
-fi
+if ((has_tasks)); then run_step "$here/run_firstlevel.sh" "$sub"; fi
+if ((has_tasks && !${#fast[@]})); then run_step "$here/run_surface_glm.sh" "$sub"; fi
+if ((!${#fast[@]})); then run_step "$here/run_resting_state.sh" "$sub"; fi
 
 step "5/7 controls, calibration, visit replication and production blocks"
-"$here/run_validate.sh" "$sub"
-if ((!${#fast[@]})); then
-    image_python "$here/surface_validation.py" "$sub"
-    image_python "$here/block_check.py" "$sub"
-    image_python "$here/regional_qc.py" "$sub"
+if ((has_tasks)); then
+    run_step "$here/run_validate.sh" "$sub"
+    if ((!${#fast[@]})); then
+        run_step image_python "$here/surface_validation.py" "$sub"
+        run_step image_python "$here/block_check.py" "$sub"
+        run_step image_python "$here/regional_qc.py" "$sub"
+    fi
+    step "Block GLS, repeat runs and known-null simulations"
+    if ((${#fast[@]})); then
+        run_step image_python "$here/temporal.py" "$sub" --domain volume
+    else
+        run_step image_python "$here/temporal.py" "$sub"
+        run_step image_python "$here/temporal_compare.py" "$sub"
+        run_step image_python "$here/temporal_rest.py" "$sub"
+    fi
+    run_step image_python "$here/temporal_simulation.py" "$sub"
 fi
-
-step "Block GLS, repeat runs and known-null simulations"
-if ((${#fast[@]})); then
-    image_python "$here/temporal.py" "$sub" --domain volume
-else
-    image_python "$here/temporal.py" "$sub"
-    image_python "$here/temporal_compare.py" "$sub"
-    image_python "$here/temporal_rest.py" "$sub"
-fi
-image_python "$here/temporal_simulation.py" "$sub"
 
 step "6/7 surface panels and viewer"
-if ((!${#fast[@]})); then "$here/run_surface_report.sh" "$sub"; fi
+if ((!${#fast[@]})); then run_step "$here/run_surface_report.sh" "$sub"; fi
 
 step "7/7 report and output verification"
-run_cohort python3 "$here/make_report.py" "$sub"
-image_python "$here/check_outputs.py" verify "$sub" ${fast[@]+"${fast[@]}"} ${qc_flags[@]+"${qc_flags[@]}"}
-run_cohort python3 "$here/group_tables.py"
+run_step run_cohort python3 "$here/make_report.py" "$sub"
+verify_rc=0
+run_step image_python "$here/check_outputs.py" verify "$sub" ${fast[@]+"${fast[@]}"} ${qc_flags[@]+"${qc_flags[@]}"} \
+    || verify_rc=$?
+if ((verify_rc == 3)); then
+    # The outputs are complete and consistent, but a scientific control failed: someone has to look at them.
+    [[ $status == DONE ]] || echo "Also $status: the scan quality was not checked"
+    status=DONE_REVIEW
+elif ((verify_rc)); then
+    exit "$verify_rc"
+fi
+run_step run_cohort python3 "$here/group_tables.py"
 echo "$status" >"$LOGS/sub-${sub}_status"
 prune_previous_backups
 step "$status: $DERIV/reports/sub-$sub.html"

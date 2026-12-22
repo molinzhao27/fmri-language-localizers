@@ -64,53 +64,21 @@ omp=${OMP_THREADS:-$((threads < 4 ? threads : 4))}
 
 pids=() logs=()
 
-terminate_tree() {
-    local sig=$1 pid=$2 child
-    if command -v pgrep >/dev/null 2>&1; then
-        for child in $(pgrep -P "$pid" 2>/dev/null || true); do
-            terminate_tree "$sig" "$child"
-        done
-    elif command -v ps >/dev/null 2>&1; then
-        for child in $(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$pid" '$2 == p {print $1}'); do
-            terminate_tree "$sig" "$child"
-        done
-    fi
-    kill "-$sig" "$pid" 2>/dev/null || true
-}
-
 cleanup_children() {
-    local sig=$1 rc=$2 pid deadline alive
-    trap - INT TERM
-    if ((${#pids[@]})); then
-        echo "Received SIG${sig}; terminating ${#pids[@]} fMRIPrep worker(s)..." >&2
-        for pid in ${pids[@]+"${pids[@]}"}; do
-            terminate_tree TERM "$pid"
-        done
-        deadline=$((SECONDS + 5))
-        alive=1
-        while ((alive && SECONDS < deadline)); do
-            alive=0
-            for pid in ${pids[@]+"${pids[@]}"}; do
-                if kill -0 "$pid" 2>/dev/null; then
-                    alive=1
-                    break
-                fi
-            done
-            ((alive)) && sleep 1
-        done
-        for pid in ${pids[@]+"${pids[@]}"}; do
-            if kill -0 "$pid" 2>/dev/null; then
-                terminate_tree KILL "$pid"
-            fi
-        done
-        for pid in ${pids[@]+"${pids[@]}"}; do
-            wait "$pid" 2>/dev/null || true
-        done
-    fi
+    local sig=$1 rc=$2 pid stopping=()
+    trap '' INT TERM HUP
+    echo "Received SIG${sig}; terminating ${#pids[@]} fMRIPrep worker(s)..." >&2
+    # preprocess.py gives fMRIPrep 10 seconds to end and then puts the earlier outputs back
+    for pid in ${pids[@]+"${pids[@]}"}; do
+        stop_tree "$pid" 20 &
+        stopping+=("$!")
+    done
+    wait ${stopping[@]+"${stopping[@]}"} ${pids[@]+"${pids[@]}"} 2>/dev/null || true
     exit "$rc"
 }
 trap 'cleanup_children INT 130' INT
 trap 'cleanup_children TERM 143' TERM
+trap 'cleanup_children HUP 129' HUP
 
 for sub in "${subs[@]}"; do
     log="$LOGS/fmriprep_sub-${sub}_$(date +%Y%m%d-%H%M%S).log"
@@ -126,6 +94,7 @@ for ((i = 0; i < ${#pids[@]}; i++)); do
         echo "FAILED: see ${logs[$i]}" >&2
         failed=1
     fi
+    grep -E "^(NOTE|ERROR):" "${logs[$i]}" || true  # what was kept, moved or refused
 done
 ((failed == 0)) && echo "done; reports in $DERIV/fmriprep/sub-*.html"
 exit $failed

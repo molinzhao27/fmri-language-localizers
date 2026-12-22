@@ -23,6 +23,14 @@ This document defines the exact JSON-line IPC protocol between the native macOS 
   ```json
   {"id": "req-1", "ok": false, "error": {"code": "SSH_ERROR", "message": "Human-readable summary", "detail": "Optional stderr/traceback"}}
   ```
+- A step that needs the user's word fails before changing anything, with an `error.code` the app turns into a question. `error.message` is the text to show; repeating the command with the flag confirms it:
+
+  | `error.code` | Command | Flag that confirms | Meaning |
+  |---|---|---|---|
+  | `CONFIRM_NEW_SESSION` | `push_staged` | `confirm_new_session` | The ID already has other sessions (or results without scans) |
+  | `EXISTING_DATA` | `push_staged` | `overwrite_existing` | The session is stored with different, or additional, files |
+  | `OTHER_JOB_RUNNING` | `start_job` | `allow_concurrent` | Another subject is being processed |
+  | `SUBJECT_RUNNING` | `sync_results` | `allow_running` | The results are being rewritten by a run |
 - Every command is also invokable as a CLI subcommand (`python3 pipeline/engine/worker.py <command> --json-params '...'`) for testing and shell scripting.
 
 ---
@@ -191,6 +199,7 @@ Allowed `match_confidence` values:
   "subject_id": "P001",
   "population": "stroke",
   "sessions": ["01"],
+  "unprocessed_sessions": [],
   "response_hand": "right",
   "note": "",
   "state": "RUNNING",
@@ -210,7 +219,11 @@ Allowed `match_confidence` values:
   "log_path": "/mnt/bigd/patients/logs/sub-P001_pipeline.log"
 }
 ```
-Allowed `state` values: `"NOT_STARTED"`, `"RUNNING"`, `"DONE"`, `"INCOMPLETE_QC"`, `"FAILED"`, `"UNKNOWN"`.
+Allowed `state` values: `"NOT_STARTED"`, `"RUNNING"`, `"DONE"`, `"DONE_REVIEW"`, `"INCOMPLETE_QC"`, `"FAILED"`, `"UNKNOWN"`.
+- `RUNNING` means the subject's `flock` is held. The PID file never decides it, and `pid` is null in any other state.
+- `DONE_REVIEW` is a finished run whose output checks failed: all outputs are kept, at step 7/7.
+- `unprocessed_sessions` lists sessions the last run has not seen: absent from its plan, or stored or replaced after it started. `state` still describes the last run.
+- Progress restarts at each `=== <time> START sub-<label>` header (`1/7` in older logs), so an early failure reports step 0.
 
 ---
 
@@ -227,15 +240,27 @@ Allowed `state` values: `"NOT_STARTED"`, `"RUNNING"`, `"DONE"`, `"INCOMPLETE_QC"
 | `inspect_bids` | `{"bids_path": str, "subject_id": str\|"", "session_id": str\|"", "population": str\|"stroke", "response_hand": str\|"n/a"}` | `IngestPlan` |
 | `revalidate_plan` | `{"plan": IngestPlan}` | `IngestPlan` (recomputes `fmap_pairing`, `bids_relpath`, `warnings`, `errors`, `can_stage` after user edits in UI) |
 | `stage_bids` | `{"plan": IngestPlan, "profile_id": "..."}` | `StagedBundle` |
-| `push_staged` | `{"profile_id": "...", "bundle": StagedBundle}` | `{"uploaded_to_relay": bool, "uploaded_to_pc": bool, "remote_rawdata_path": str, "lesion_uploaded": bool}` |
+| `push_staged` | `{"profile_id": "...", "bundle": StagedBundle, "confirm_new_session": false, "overwrite_existing": false}` | `{"uploaded_to_relay": bool, "uploaded_to_pc": bool, "remote_rawdata_path": str, "lesion_uploaded": bool, "upload_kind": "new_subject"\|"new_session"\|"resume"\|"replace", "replaced_dirs": [str]}` |
 | `remote_plan` | `{"profile_id": "...", "subject_id": "..."}` | `{"subject": str, "passes": [...], "warnings": [...], "lesion_mask": str\|null, "lesion_source": str\|null}` |
 | `list_subjects` | `{"profile_id": "..."}` | `{"profile_id": "...", "subjects": [SubjectStatus]}` |
-| `start_job` | `{"profile_id": "...", "subject_id": "...", "lesion_mode": "none"\|"auto"\|"reuse", "fast": false, "reuse_preproc": false, "reuse_qc": false, "total_threads": int\|null, "total_mem_mb": int\|null}` | `{"started": true, "subject_id": "...", "pid": int\|null, "message": "..."}` |
+| `start_job` | `{"profile_id": "...", "subject_id": "...", "lesion_mode": "none"\|"auto"\|"reuse", "fast": false, "reuse_preproc": false, "reuse_qc": false, "total_threads": int\|null, "total_mem_mb": int\|null, "allow_concurrent": false}` | `{"started": true, "subject_id": "...", "pid": int\|null, "message": "..."}` |
 | `stop_job` | `{"profile_id": "...", "subject_id": "..."}` | `{"stopped": true, "subject_id": "...", "message": "..."}` |
 | `job_status` | `{"profile_id": "...", "subject_id": "..."}` | `SubjectStatus` |
 | `tail_log` | `{"profile_id": "...", "subject_id": "...", "lines": 200}` | `{"subject_id": "...", "lines": [str], "total_bytes": int}` |
-| `upload_reviewed_lesion` | `{"profile_id": "...", "subject_id": "...", "mask_path": "..."}` | `{"subject_id": "...", "sha256": str, "remote_path": str, "relay_path": str, "metrics_updated": bool}` |
-| `sync_results` | `{"profile_id": "...", "subject_id": str\|""}` | `{"synced_to_relay": bool, "synced_to_local": bool, "local_derivatives_dir": str, "local_report_path": str, "local_viewer_path": str}` |
+| `upload_reviewed_lesion` | `{"profile_id": "...", "subject_id": "...", "mask_path": "..."}` | `{"subject_id": "...", "sha256": str, "remote_path": str, "relay_path": str, "metrics_updated": bool, "warnings": [str], "backups": [str]}` |
+| `sync_results` | `{"profile_id": "...", "subject_id": str\|"", "allow_running": false}` | `{"synced_to_relay": bool, "synced_to_local": bool, "local_derivatives_dir": str, "local_report_path": str, "local_viewer_path": str, "warnings": [str], "backup_dir": str, "replaced": int, "kept_newer": int}` |
+
+**`push_staged`** compares the staged files with the relay and the PC (by content) before writing to either.
+- Always refused while the subject is running (`SUBJECT_RUNNING`) or when `bundle.preflight.ok` is false.
+- An upload that was cut off resumes without a question: everything stored is identical and only the rest is sent.
+- Existing files are never changed, merged or deleted. With `overwrite_existing`, the stored session, its `sourcedata`, and copies of `participants.tsv` and `*_sessions.tsv` first go to `<root>/rawdata_replaced/<timestamp>/` on each machine that differs, and the table rows are rewritten rather than filled in.
+- Afterwards the files on the PC (`UPLOAD_MISMATCH`) and `preprocess.py plan` for the session (`PLAN_MISMATCH`) must equal what was staged. Do not call `start_job` after either error.
+
+**`upload_reviewed_lesion`** (and a mask in a staged bundle) requires a complete `.nii.gz`, 3D, only 0 and 1, not empty, on the grid of the subject's raw T1w on the PC (`INVALID_MASK`), and an idle subject. A mask it replaces is copied to `<root>/lesion_replaced/<timestamp>/` on this Mac, the relay and the PC. When `metrics_updated` is false, `warnings` says that the volume and QC image still describe the previous mask: show it as a warning, not as success.
+
+**`sync_results`** runs `code/sync_from_pc.sh` on every hop, without `--delete`: files newer on the receiving machine are kept, replaced files go to `<parent of local_derivatives_dir>/sync_backups/<timestamp>/` (`backup_dir`), and `warnings` lists trees that now mix versions or no longer exist on the source.
+
+Remote paths in a profile must be absolute: `~` is not expanded (`CONFIG_ERROR`).
 
 Where `CheckItem` is:
 ```json

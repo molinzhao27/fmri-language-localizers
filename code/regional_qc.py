@@ -72,83 +72,57 @@ def profile(scores, shifts):
     return peak, edge
 
 
+# fMRIPrep's BOLD-to-T1w registration, newest naming first (25.x adds the desc entity).
+BOLD_TO_T1W = (
+    "from-boldref_to-T1w_mode-image_desc-coreg_xfm.txt",
+    "from-boldref_to-T1w_mode-image_xfm.txt",
+    "from-scanner_to-T1w_mode-image_xfm.txt",
+)
+
+
 # Rotate the signed phase-encoding axis vector from raw BOLD scanner RAS into T1w RAS space.
 def pe_axis_in_t1w(bold, raw_dir, stem, pe, boldref_img):
     if not pe or pe[0] not in "ijk" or pe[1:] not in ("", "-"):
         raise ValueError(f"Invalid or missing phase encoding direction for {stem}: {pe!r}")
     sign = -1.0 if pe.endswith("-") else 1.0
     pe_idx = "ijk".index(pe[0])
-    raw_bold_path = raw_dir / f"{stem}_bold.nii.gz"
-    if not raw_bold_path.is_file():
-        raw_bold_path = raw_dir / f"{stem}_bold.nii"
-    if not raw_bold_path.is_file():
-        warnings.warn(
-            f"{stem}: raw BOLD file missing; falling back to T1w boldref affine for PE axis",
-            UserWarning,
-            stacklevel=2,
-        )
-        axis = sign * np.asarray(boldref_img.affine[:3, pe_idx], dtype=float)
-        norm = float(np.linalg.norm(axis))
-        if norm <= 0 or not np.isfinite(norm):
-            raise ValueError(f"Degenerate boldref affine for {stem}")
-        return axis / norm
+    # PhaseEncodingDirection names a raw voxel axis; the resampled boldref no longer has those axes.
+    raw_path = next((p for p in (raw_dir / f"{stem}_bold.nii.gz", raw_dir / f"{stem}_bold.nii") if p.is_file()), None)
+    if raw_path is None:
+        raise FileNotFoundError(f"{stem}: raw BOLD missing in {raw_dir}; cannot orient the phase-encoding axis")
+    raw_dirs = directions(nib.load(raw_path).affine, f"raw BOLD of {stem}")
+    raw_axis = sign * raw_dirs[:, pe_idx]
 
-    raw_img = nib.load(raw_bold_path)
-    raw_aff = np.asarray(raw_img.affine, dtype=float)
-    raw_axis = sign * raw_aff[:3, pe_idx]
-    raw_norm = float(np.linalg.norm(raw_axis))
-    if raw_norm <= 0 or not np.isfinite(raw_norm):
-        raise ValueError(f"Degenerate raw BOLD affine for {stem}")
-    raw_axis = raw_axis / raw_norm
-
-    # Prefer fMRIPrep's ITK BOLD-to-T1w rigid/affine transform (inverted: moving BOLD -> fixed T1w).
-    for xfm_name in (
-        f"{stem}_from-boldref_to-T1w_mode-image_xfm.txt",
-        f"{stem}_from-scanner_to-T1w_mode-image_xfm.txt",
-    ):
-        xfm_path = bold.parent / xfm_name
+    for name in BOLD_TO_T1W:
+        xfm_path = bold.parent / f"{stem}_{name}"
         if xfm_path.is_file():
-            try:
-                t1w_to_bold = lesion_seg.itk_affine_ras(xfm_path)
-                bold_to_t1w = np.linalg.inv(t1w_to_bold)
-                axis = bold_to_t1w[:3, :3] @ raw_axis
-                norm = float(np.linalg.norm(axis))
-                if norm <= 0 or not np.isfinite(norm):
-                    raise ValueError("Degenerate transformed PE axis")
-                return axis / norm
-            except (ValueError, np.linalg.LinAlgError) as exc:
-                warnings.warn(
-                    f"{stem}: failed to parse {xfm_name} ({exc}); falling back to affine estimate",
-                    UserWarning,
-                    stacklevel=2,
-                )
-
-    # Secondary estimate: rigid rotation from boldref vs raw BOLD affine when sharing the same voxel grid.
-    ref_aff = np.asarray(boldref_img.affine, dtype=float)
-    raw_zooms = np.linalg.norm(raw_aff[:3, :3], axis=0)
-    ref_zooms = np.linalg.norm(ref_aff[:3, :3], axis=0)
-    if (
-        tuple(boldref_img.shape[:3]) == tuple(raw_img.shape[:3])
-        and np.all(raw_zooms > 0)
-        and np.all(ref_zooms > 0)
-        and np.allclose(ref_zooms, raw_zooms, rtol=1e-2, atol=1e-2)
-    ):
-        rot = (ref_aff[:3, :3] / ref_zooms) @ (raw_aff[:3, :3] / raw_zooms).T
-        if np.isfinite(rot).all() and np.linalg.det(rot) > 0 and np.allclose(rot.T @ rot, np.eye(3), atol=1e-2):
-            warnings.warn(
-                f"{stem}: BOLD-to-T1w ITK transform missing; estimated rotation from boldref vs raw BOLD affine",
-                UserWarning,
-                stacklevel=2,
-            )
-            axis = rot @ raw_axis
+            # The file maps T1w points to BOLD points (ITK pulls the moving image), so invert it.
+            axis = np.linalg.inv(lesion_seg.itk_affine_ras(xfm_path)[:3, :3]) @ raw_axis
             return axis / float(np.linalg.norm(axis))
 
+    # Without the registration the raw axis is only a stand-in, and only when both grids share the scanner
+    # axes: every direction of one is then a direction of the other, up to order and sign (within 1 degree).
+    cosines = np.abs(directions(boldref_img.affine, f"boldref of {stem}").T @ raw_dirs)
+    if cosines.max(axis=0).min() < np.cos(np.radians(1.0)):
+        raise FileNotFoundError(
+            f"{stem}: no {stem}_{BOLD_TO_T1W[0]} (or older name) in {bold.parent}, and the raw BOLD and "
+            "T1w-space grids are oriented differently; the phase-encoding axis in T1w space is unknown"
+        )
     warnings.warn(
-        f"{stem}: BOLD-to-T1w transform unavailable; using raw scanner-RAS PE axis",
+        f"{stem}: no BOLD-to-T1w transform; using the raw phase-encoding axis without the registration",
         UserWarning,
         stacklevel=2,
     )
     return raw_axis
+
+
+# Unit RAS direction of each voxel axis.
+def directions(affine, what):
+    axes = np.asarray(affine, dtype=float)[:3, :3]
+    zooms = np.linalg.norm(axes, axis=0)
+    if not np.isfinite(axes).all() or (zooms <= 0).any():
+        raise ValueError(f"Degenerate affine: {what}")
+    return axes / zooms
 
 
 # Probe gray-white BOLD contrast along the phase-encoding axis and measure weak-signal area.

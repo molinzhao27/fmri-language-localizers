@@ -16,7 +16,7 @@
 3. Timing test - each task refit with onsets shifted -4.5 to +4.5 s from the scanner trigger,
    scored on stimulation > baseline where the task has a baseline (the strongest signal) and on
    the main contrast otherwise. With the SPM HRF the fit peaks 0-2 s early when the trigger marks
-   the first volume.
+   the first volume. Without a clear peak the result is INDETERMINATE: neither a pass nor a failure.
 
 Usage: validate.py [SUBJECT ...]     writes derivatives/validation/
 """
@@ -45,25 +45,32 @@ TIMING_MIN_S = -2.5
 TIMING_MAX_S = 0.5
 
 
-def shifts_for(tr):
-    """Symmetric half-TR shift grid spanning +/- 2 TR around trigger time."""
-    tr = float(tr)
-    if not np.isfinite(tr) or tr <= 0:
-        raise ValueError(f"Invalid repetition time: {tr}")
-    return [round(float(s), 4) for s in np.arange(-4, 5) * (tr / 2.0)]
+# Fixed in seconds so that the grid extends at least 2 s past the accepted window at any TR.
+SHIFTS = [float(s) for s in np.linspace(-4.5, 4.5, 9)]
+# The best shift is noise unless the score has a peak. In 168 simulated whole-brain runs without any
+# response (3 task schedules; AR noise with and without slow brain-wide fluctuations) the best score
+# reached 5.2 and stood at most 1.04 above the median shift, and the best shift alone would have given
+# 27 PASS, 54 WARN and 87 FAIL. No run met both floors.
+TIMING_MIN_PEAK = 5.5         # mean z of the top 500 voxels
+TIMING_MIN_MARGIN = 1.0       # best score minus the median over shifts
 
 
-def timing_status(best, shifts):
-    """Classify the best onset shift as PASS, WARN, or FAIL."""
+def timing_status(scores, shifts=SHIFTS):
+    """Classify the onset shift with the highest score as PASS, WARN or FAIL, or as INDETERMINATE when
+    the scores have no clear peak."""
+    scores = np.asarray(scores, dtype=float)
+    best, peak, margin = float(shifts[int(np.argmax(scores))]), float(scores.max()), float(scores.max() - np.median(scores))
+    if not (peak >= TIMING_MIN_PEAK and margin >= TIMING_MIN_MARGIN):
+        return "INDETERMINATE", (f"no clear peak: best score {peak:.2f} at {best:.2f} s, {margin:.2f} above the median shift "
+                                 f"(a verdict needs {TIMING_MIN_PEAK:g} and {TIMING_MIN_MARGIN:g})")
     limit = max(abs(float(s)) for s in shifts)
-    if abs(float(best)) >= limit - 1e-6:
+    if abs(best) >= limit - 1e-6:
         return "FAIL", f"best shift {best:.2f} s hit search boundary (±{limit:.2f} s)"
-    if float(best) < TIMING_MIN_S or float(best) > TIMING_MAX_S:
+    if best < TIMING_MIN_S or best > TIMING_MAX_S:
         return "WARN", f"best shift {best:.2f} s outside expected [{TIMING_MIN_S:+.1f}, {TIMING_MAX_S:+.1f}] s"
     return "PASS", f"best shift {best:.2f} s"
 
 
-SHIFTS = shifts_for(2.26)     # default reference grid for TR = 2.26 s ([-4.52..+4.52])
 TIMING_TASKS = {"readinglocalizer": "sentence + nonword", "auditorylocalizer": "intact + degraded",
                 "almsemanticvisual": "language - control", "almrhymevisual": "language - control",
                 "almsentencecompletion": "task - control", "almwordgeneration": "task - control",
@@ -333,6 +340,20 @@ def shuffled(run, conditions, contrast_pair, rng, nuisance=None, model_presses=F
     return pd.concat(parts, ignore_index=True)
 
 
+def timing_events(run):
+    """A run's model events at each of SHIFTS, or None if a contrast condition drops out at any of them."""
+    out = []
+    for s in SHIFTS:
+        shifted = run.shifted(s)
+        ev = fl.blocks(shifted, run.spec["conditions"])
+        frames = run.tr * (np.arange(run.n) + run.slice_ref)
+        if fl.run_coverage(ev, run.spec, frames, run.n * run.tr)[2]:
+            return None
+        presses = fl.press_events(shifted) if run.spec.get("model_presses") else []
+        out.append(pd.concat([ev, presses], ignore_index=True) if len(presses) else ev)
+    return out
+
+
 # Run positive controls, shuffled-block null diagnostics, and onset timing checks for one subject.
 def validate(sub):
     from nilearn import plotting
@@ -482,28 +503,24 @@ def validate(sub):
             continue
         r = runs[task]
         brain = grid(r)[0]
-        conds = fl.TASKS[task]["conditions"]
-        model_presses = fl.TASKS[task].get("model_presses", False)
-        shifts = shifts_for(r[0].tr)
+        # A run that stopped just after a condition began can lose it when the onsets move later.
+        events = {x: timing_events(x) for x in r}
+        whole = [x for x in r if events[x] is not None]
+        if not whole:
+            rows.append({"check": f"timing: {task}", "result": "INDETERMINATE",
+                         "detail": "no run covers every condition at all onset shifts"})
+            continue
         scores = []
-        for s in shifts:
-            ev_list = []
-            for x in r:
-                sev = x.shifted(s)
-                ev = fl.blocks(sev, conds)
-                if model_presses:
-                    pr = fl.press_events(sev)
-                    if len(pr):
-                        ev = pd.concat([ev, pr], ignore_index=True)
-                ev_list.append(ev)
-            z = fit(r, ev_list, hrf_model="spm").compute_contrast(expr, output_type="z_score")
+        for i in range(len(SHIFTS)):
+            z = fit(whole, [events[x][i] for x in whole], hrf_model="spm").compute_contrast(expr, output_type="z_score")
             zd = np.sort(z.get_fdata()[brain])[-500:]
             scores.append(round(float(zd.mean()), 2))
-        best = shifts[int(np.argmax(scores))]
-        result, note = timing_status(best, shifts)
+        result, note = timing_status(scores)
+        if len(whole) < len(r):
+            note += f"; {len(r) - len(whole)} of {len(r)} runs too short to shift"
         rows.append({"check": f"timing: {task}", "result": result,
                      "detail": f"{note}; mean z of top 500 voxels by onset shift " +
-                               ", ".join(f"{s:.2f}s={v}" for s, v in zip(shifts, scores))})
+                               ", ".join(f"{s:.2f}s={v}" for s, v in zip(SHIFTS, scores))})
 
     for row in rows:
         reason = KNOWN_ISSUES.get(sub, {}).get(row["check"])

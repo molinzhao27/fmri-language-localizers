@@ -408,5 +408,46 @@ class ProductionBlocks(unittest.TestCase):
         self.assertTrue(visits.family_sign_p[~lost].notna().all())
 
 
+class TimingTest(unittest.TestCase):
+    def curve(self, best, height=6.0, width=3.0, floor=3.2):
+        return floor + height * np.exp(-0.5 * ((np.array(val.SHIFTS) - best) / width) ** 2)
+
+    def test_verdicts(self):
+        flat = 3.4 + 0.1 * np.sin(np.arange(9))
+        self.assertEqual(val.timing_status(flat)[0], "INDETERMINATE")
+        self.assertEqual(val.timing_status(0.1 * flat)[0], "INDETERMINATE")
+        self.assertEqual(val.timing_status(self.curve(-1.0))[0], "PASS")
+        self.assertEqual(val.timing_status(self.curve(2.0))[0], "WARN")
+        self.assertEqual(val.timing_status(self.curve(-4.5))[0], "FAIL")
+        self.assertEqual(val.timing_status(self.curve(4.5))[0], "FAIL")
+        # A strong response that hardly depends on the shift doesn't show the timing either.
+        self.assertEqual(val.timing_status(8.0 + 0.1 * np.sin(np.arange(9)))[0], "INDETERMINATE")
+
+    def test_search_covers_the_accepted_window_at_any_tr(self):
+        self.assertLessEqual(min(val.SHIFTS), val.TIMING_MIN_S - 1)
+        self.assertGreaterEqual(max(val.SHIFTS), val.TIMING_MAX_S + 1)
+        # Inside the window means inside the grid, so an expected shift can never be called a boundary hit.
+        for best in np.arange(val.TIMING_MIN_S, val.TIMING_MAX_S + 0.1, 0.5):
+            nearest = min(val.SHIFTS, key=lambda s: abs(s - best))
+            self.assertEqual(val.timing_status(self.curve(nearest))[0] in ("PASS", "WARN"), True)
+
+    def test_noise_is_indeterminate_and_a_response_passes(self):
+        for weight, result in ((0.0, "INDETERMINATE"), (2.0, "PASS")):
+            s = FakeSubject(self)
+            # A short TR: half-TR steps used to stop at 1.6 s, inside the accepted window.
+            s.run("readinglocalizer", fake.reading_blocks(), tr=0.8, weights={"sentence": weight, "nonword": weight})
+            table = validation(s)
+            self.assertEqual(table.result["timing: readinglocalizer"], result, table.detail["timing: readinglocalizer"])
+
+    def test_run_too_short_to_shift_is_left_out_of_the_timing_test(self):
+        s = FakeSubject(self)
+        ev = fake.alm_blocks(12)
+        s.run("almwordgeneration", ev, weights={"task": 2.0}, seconds=23.5)  # 3.5 s of control
+        table = validation(s)
+        self.assertEqual(table.result["timing: almwordgeneration"], "INDETERMINATE")
+        self.assertIn("no run covers every condition", table.detail["timing: almwordgeneration"])
+        self.assertEqual(table.result["null: almwordgeneration (ar1)"], "SKIP")
+
+
 if __name__ == "__main__":
     unittest.main()

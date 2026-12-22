@@ -29,18 +29,12 @@ import worker  # noqa: E402
 from profiles import ProfileError  # noqa: E402
 from relay_client import (  # noqa: E402
     CommandResult,
-    FMRIPREP_SUB_FILTERS,
-    FIRSTLEVEL_SUB_FILTERS,
-    FREESURFER_SUB_FILTERS,
-    MRIQC_SUB_FILTERS,
     REMOTE_INSPECT_SUBJECTS_SCRIPT,
-    REMOTE_LIST_DERIV_DIRS_SCRIPT,
     REMOTE_STOP_JOB_SCRIPT,
     REMOTE_TAIL_LOG_SCRIPT,
     REMOTE_TSV_MERGE_SCRIPT,
     RelayClient,
     RelayError,
-    VALIDATION_SUB_FILTERS,
     _remote_rsync_spec,
     default_runner,
     parse_pipeline_log_progress,
@@ -245,84 +239,7 @@ class RelaySecurityAndTransportTest(unittest.TestCase):
             "molin@pc:'/tmp/my dir;id/patients/mask.nii.gz'",
         )
 
-        # End-to-end relay mode push_staged, upload_reviewed_lesion, and sync_results with spaces + ';'
-        prof = dict(self.patients_profile)
-        prof["relay_root"] = "/tmp/relay dir;id/patients"
-        prof["pc_project_root"] = "/tmp/my dir;id/patients"
-        prof["local_derivatives_dir"] = str(Path(self._tmpdir.name) / "local_deriv")
-
-        staging = Path(self._tmpdir.name) / "staging" / "sub-P001"
-        raw = staging / "rawdata"
-        (raw / "sub-P001" / "ses-01" / "anat").mkdir(parents=True)
-        (raw / "sourcedata" / "sub-P001").mkdir(parents=True)
-        (raw / "dataset_description.json").write_text('{"Name":"test"}', encoding="utf-8")
-        (raw / ".bidsignore").write_text("sourcedata/\n", encoding="utf-8")
-        (raw / "participants.tsv").write_text("participant_id\tpopulation\nsub-P001\tstroke\n", encoding="utf-8")
-        lesion_file = staging / "sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-        lesion_file.write_bytes(b"mask-data")
-        lesion_sha = hashlib.sha256(b"mask-data").hexdigest()
-        pc_lesion_path = (
-            "/tmp/my dir;id/patients/derivatives/lesion/sub-P001/anat/"
-            "sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-        )
-
-        def handler(call: dict[str, Any]) -> CommandResult:
-            if call["input_text"] and pc_lesion_path in call["input_text"]:
-                return CommandResult(0, json.dumps({pc_lesion_path: lesion_sha}), "")
-            if call["argv"][0] == "ssh" and '"fs_dirs"' in call["argv"][-1]:
-                return CommandResult(
-                    0,
-                    json.dumps({"subjects": ["P001"], "dirs": ["reports", "fmriprep/sub-P001"], "fs_dirs": []}),
-                    "",
-                )
-            return CommandResult(0, "{}", "")
-
-        runner = MockRunner(handler)
-        client = RelayClient(prof, runner=runner)
-        client.push_staged(
-            {
-                "staging_dir": str(staging),
-                "subject_id": "P001",
-                "lesion_mask_staged": str(lesion_file),
-                "lesion_mask_sha256": lesion_sha,
-            }
-        )
-        client.upload_reviewed_lesion("P001", str(lesion_file))
-        client.sync_results(subject_id="P001")
-
-        def assert_remote_spec_quoted(spec: str, expected_prefix: str) -> None:
-            dest, remote_path_expr = spec.split(":", 1)
-            self.assertIn("@", dest)
-            # Remote shell parses remote_path_expr into exactly ONE literal argument (zero ';' splitting)
-            parsed = shlex.split(remote_path_expr)
-            self.assertEqual(len(parsed), 1, f"Unquoted remote rsync path: {spec!r}")
-            self.assertTrue(parsed[0].startswith(expected_prefix), f"Unexpected path {parsed[0]!r}")
-            self.assertTrue(remote_path_expr.startswith("'") and remote_path_expr.endswith("'"))
-
-        local_rsyncs = [c["argv"] for c in runner.calls if c["argv"][0] == "rsync"]
-        self.assertGreater(len(local_rsyncs), 0)
-        for rc in local_rsyncs:
-            remote_args = [tok for tok in rc if tok.startswith("molin@")]
-            self.assertEqual(len(remote_args), 1, f"Expected one remote spec in {rc!r}")
-            assert_remote_spec_quoted(remote_args[0], "/tmp/relay dir;id/patients")
-
-        # Relay-executed rsync calls run inside ssh relay <shlex.join(argv)>
-        relay_rsync_ssh = [
-            c["argv"][-1]
-            for c in runner.calls
-            if c["argv"][0] == "ssh" and c["argv"][-1].startswith("rsync ")
-        ]
-        self.assertGreater(len(relay_rsync_ssh), 0)
-        for cmd in relay_rsync_ssh:
-            # 1. Relay shell parses the command into one argv without executing ';id'
-            relay_tokens = shlex.split(cmd)
-            self.assertEqual(relay_tokens[0], "rsync")
-            self.assertNotIn(";", relay_tokens)
-            self.assertNotIn("id", relay_tokens)
-            # 2. The PC destination token inside rsync argv is itself quoted for PC's remote shell
-            pc_specs = [tok for tok in relay_tokens if tok.startswith("molin@molinpc-lan:")]
-            self.assertEqual(len(pc_specs), 1, f"Expected one PC spec in {relay_tokens!r}")
-            assert_remote_spec_quoted(pc_specs[0], "/tmp/my dir;id/patients")
+        # test_relay_local.py runs an upload, a mask upload and a sync through such paths.
 
 
 class DefaultRunnerStreamingTest(unittest.TestCase):
@@ -612,6 +529,9 @@ class RemoteScriptsLocalExecutionTest(unittest.TestCase):
                 child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
 
                 (root / "logs" / "sub-P001_pipeline.pid").write_text(f"{parent.pid}\n", encoding="utf-8")
+                lock = os.open(str(root / "logs" / "sub-P001_pipeline.lock"), os.O_RDWR | os.O_CREAT)
+                self.addCleanup(os.close, lock)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
                 stop_res = subprocess.run(
                     [sys.executable, "-c", REMOTE_STOP_JOB_SCRIPT, str(root), "P001"],
@@ -697,9 +617,12 @@ class OperationsMockTest(unittest.TestCase):
         self._tmpdir.cleanup()
 
     def test_start_job_flags_and_conflict_rejection(self) -> None:
-        runner = MockRunner(
-            lambda c: CommandResult(0, "started sub-P001 in the background (PID 48123)\n", "")
-        )
+        def handler(call: dict[str, Any]) -> CommandResult:
+            if "process_subject.sh" in call["argv"][-1]:
+                return CommandResult(0, "started sub-P001 in the background (PID 48123)\n", "")
+            return CommandResult(0, "[]", "")  # nothing else is running
+
+        runner = MockRunner(handler)
         client = RelayClient(self.prof, runner=runner)
 
         res = client.start_job(
@@ -713,7 +636,7 @@ class OperationsMockTest(unittest.TestCase):
         )
         self.assertTrue(res["started"])
         self.assertEqual(res["pid"], 48123)
-        inner_tokens = shlex.split(runner.calls[0]["argv"][-1])
+        inner_tokens = shlex.split(runner.calls[-1]["argv"][-1])
         pc_cmd = inner_tokens[-1]
         self.assertIn("PROJECT=/mnt/bigd/patients", pc_cmd)
         self.assertIn("SOFTWARE=/mnt/bigd/fMRI", pc_cmd)
@@ -728,373 +651,13 @@ class OperationsMockTest(unittest.TestCase):
         with self.assertRaises(RelayError) as ctx:
             client.start_job("P001", lesion_mode="auto", reuse_preproc=True)
         self.assertEqual(ctx.exception.code, "CONFLICT_ERROR")
-        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(len(runner.calls), 2)
 
         # Auto lesion alone uses --lesion
         client.start_job("P001", lesion_mode="auto")
-        pc_cmd2 = shlex.split(runner.calls[1]["argv"][-1])[-1]
+        pc_cmd2 = shlex.split(runner.calls[-1]["argv"][-1])[-1]
         self.assertIn("--lesion", pc_cmd2)
         self.assertNotIn("--reuse-lesion", pc_cmd2)
-
-    def test_push_staged_relay_no_delete_and_sha_check(self) -> None:
-        staging = Path(self._tmpdir.name) / "staging" / "sub-P001"
-        raw = staging / "rawdata"
-        (raw / "sub-P001" / "ses-01" / "anat").mkdir(parents=True)
-        (raw / "sourcedata" / "sub-P001").mkdir(parents=True)
-        (raw / "dataset_description.json").write_text('{"Name":"test"}', encoding="utf-8")
-        (raw / "participants.tsv").write_text("participant_id\tpopulation\nsub-P001\tstroke\n", encoding="utf-8")
-        (raw / "sub-P001" / "sub-P001_sessions.tsv").write_text(
-            "session_id\tacq_date\nses-01\t2026-12-19\n", encoding="utf-8"
-        )
-        (raw / "sub-P001" / "ses-01" / "anat" / "sub-P001_ses-01_T1w.nii.gz").write_bytes(b"t1w")
-        (raw / "sourcedata" / "sub-P001" / "notes.txt").write_text("beh", encoding="utf-8")
-
-        lesion_file = staging / "sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-        lesion_file.write_bytes(b"mask-bytes-12345")
-        lesion_sha = hashlib.sha256(b"mask-bytes-12345").hexdigest()
-        pc_lesion_path = "/mnt/bigd/patients/derivatives/lesion/sub-P001/anat/sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-
-        def handler(call: dict[str, Any]) -> CommandResult:
-            argv = call["argv"]
-            if argv[0] == "ssh" and call["input_text"] and pc_lesion_path in call["input_text"]:
-                return CommandResult(0, json.dumps({pc_lesion_path: lesion_sha}), "")
-            return CommandResult(0, "{}", "")
-
-        runner = MockRunner(handler)
-        client = RelayClient(self.prof, runner=runner)
-        progress_events: list[tuple[str, float, str]] = []
-        result = client.push_staged(
-            {
-                "staging_dir": str(staging),
-                "subject_id": "P001",
-                "session_id": "01",
-                "lesion_mask_staged": str(lesion_file),
-                "lesion_mask_sha256": lesion_sha,
-            },
-            progress_cb=lambda s, f, m: progress_events.append((s, f, m)),
-        )
-        self.assertTrue(result["uploaded_to_relay"])
-        self.assertTrue(result["uploaded_to_pc"])
-        self.assertTrue(result["lesion_uploaded"])
-        self.assertEqual(result["remote_rawdata_path"], "/mnt/bigd/patients/rawdata/sub-P001")
-        self.assertGreater(len(progress_events), 3)
-
-        # Verify --delete was NEVER passed in any rsync call (local or remote)!
-        for c in runner.calls:
-            joined = " ".join(c["argv"])
-            self.assertNotIn("--delete", joined)
-
-        # Verify --ignore-existing and --include=/.bidsignore were passed for root BIDS metadata
-        root_json_calls = [c for c in runner.calls if "--ignore-existing" in " ".join(c["argv"])]
-        self.assertEqual(len(root_json_calls), 2)  # once to relay, once relay->PC
-        for call in root_json_calls:
-            joined = " ".join(call["argv"])
-            self.assertIn("--include=/*.json", joined)
-            self.assertIn("--include=/.bidsignore", joined)
-            self.assertIn("--exclude=*", joined)
-
-        # Verify .bidsignore alone (without root *.json) still triggers root metadata sync in direct mode
-        staging_only_bi = Path(self._tmpdir.name) / "staging_bi" / "sub-P002"
-        raw_bi = staging_only_bi / "rawdata"
-        (raw_bi / "sub-P002" / "ses-01" / "anat").mkdir(parents=True)
-        (raw_bi / ".bidsignore").write_text("sourcedata/\n", encoding="utf-8")
-        direct_prof = dict(self.prof)
-        direct_prof["transport_mode"] = "direct"
-        bi_runner = MockRunner(lambda c: CommandResult(0, "{}", ""))
-        RelayClient(direct_prof, runner=bi_runner).push_staged(
-            {"staging_dir": str(staging_only_bi), "subject_id": "P002"}
-        )
-        bi_root_calls = [c["argv"] for c in bi_runner.calls if c["argv"][0] == "rsync" and "--ignore-existing" in c["argv"]]
-        self.assertEqual(len(bi_root_calls), 1)
-        self.assertIn("--include=/.bidsignore", bi_root_calls[0])
-
-        # Verify CHECKSUM_ERROR when PC returns mismatched SHA-256
-        bad_runner = MockRunner(
-            lambda c: CommandResult(0, json.dumps({pc_lesion_path: "0" * 64}), "")
-            if (c["input_text"] and pc_lesion_path in c["input_text"])
-            else CommandResult(0, "{}", "")
-        )
-        bad_client = RelayClient(self.prof, runner=bad_runner)
-        with self.assertRaises(RelayError) as ctx:
-            bad_client.push_staged(
-                {
-                    "staging_dir": str(staging),
-                    "subject_id": "P001",
-                    "lesion_mask_staged": str(lesion_file),
-                    "lesion_mask_sha256": lesion_sha,
-                }
-            )
-        self.assertEqual(ctx.exception.code, "CHECKSUM_ERROR")
-
-    def test_upload_reviewed_lesion_copies_locally_verifies_and_refreshes_metrics(self) -> None:
-        src_mask = Path(self._tmpdir.name) / "edited_mask.nii.gz"
-        src_mask.write_bytes(b"reviewed-mask-data")
-        expected_sha = hashlib.sha256(b"reviewed-mask-data").hexdigest()
-        pc_path = "/mnt/bigd/patients/derivatives/lesion/sub-P001/anat/sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-
-        def handler(call: dict[str, Any]) -> CommandResult:
-            if call["input_text"] and pc_path in call["input_text"]:
-                return CommandResult(0, json.dumps({pc_path: expected_sha}), "")
-            return CommandResult(0, "metrics ok", "")
-
-        runner = MockRunner(handler)
-        client = RelayClient(self.prof, runner=runner)
-        res = client.upload_reviewed_lesion("P001", str(src_mask))
-        self.assertEqual(res["sha256"], expected_sha)
-        self.assertEqual(res["remote_path"], pc_path)
-        self.assertTrue(res["metrics_updated"])
-        local_copy = (
-            Path(self.prof["local_derivatives_dir"])
-            / "lesion"
-            / "sub-P001"
-            / "anat"
-            / "sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-        )
-        self.assertTrue(local_copy.is_file())
-        self.assertEqual(local_copy.read_bytes(), b"reviewed-mask-data")
-
-    def test_sync_results_relay_preserves_local_reviewed_mask_and_excludes_heavy_files(self) -> None:
-        local_deriv = Path(self.prof["local_derivatives_dir"])
-        rev_mask = local_deriv / "lesion" / "sub-P001" / "anat" / "sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-        rev_mask.parent.mkdir(parents=True)
-        rev_mask.write_bytes(b"local-reviewed-edit")
-        relay_mask_path = "/Users/molin/fmri-datasets/patients/derivatives/lesion/sub-P001/anat/sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-
-        def handler(call: dict[str, Any]) -> CommandResult:
-            if call["input_text"] and relay_mask_path in call["input_text"]:
-                # Remote differs -> must preserve all local review derivatives!
-                return CommandResult(0, json.dumps({relay_mask_path: "different_hash"}), "")
-            if call["argv"][0] == "ssh" and '"fs_dirs"' in call["argv"][-1]:
-                return CommandResult(
-                    0,
-                    json.dumps({"dirs": ["reports", "lesion/sub-P001", "firstlevel/sub-P001"], "fs_dirs": []}),
-                    "",
-                )
-            return CommandResult(0, "synced", "")
-
-        runner = MockRunner(handler)
-        client = RelayClient(self.prof, runner=runner)
-        res = client.sync_results(subject_id="P001")
-        self.assertTrue(res["synced_to_relay"])
-        self.assertTrue(res["synced_to_local"])
-
-        # Step 1 ran sync_from_pc.sh --no-delete on relay
-        first_ssh = runner.calls[0]["argv"][-1]
-        self.assertIn("sync_from_pc.sh --no-delete P001", first_ssh)
-        self.assertIn("PC_HOST=molinpc-lan", first_ssh)
-
-        # Verify local rsync calls used --update, never --delete, excluded estimates/ and preserved reviewed mask
-        rsync_calls = [c["argv"] for c in runner.calls if c["argv"][0] == "rsync"]
-        self.assertGreaterEqual(len(rsync_calls), 2)
-        for rc in rsync_calls:
-            self.assertIn("--update", rc)
-            self.assertNotIn("--delete", rc)
-        lesion_rsync = [rc for rc in rsync_calls if "lesion/sub-P001/" in rc[-1]][0]
-        self.assertIn("--exclude=anat/*_desc-reviewed_*", lesion_rsync)
-        self.assertIn("--exclude=anat/*_desc-lesion_qc.png", lesion_rsync)
-
-    def test_sync_results_matching_reviewed_mask_allows_pc_metrics_and_direct_mode(self) -> None:
-        local_deriv = Path(self.prof["local_derivatives_dir"])
-        rev_mask = local_deriv / "lesion" / "sub-P001" / "anat" / "sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-        rev_mask.parent.mkdir(parents=True)
-        rev_mask.write_bytes(b"same-mask-bytes")
-        same_sha = hashlib.sha256(b"same-mask-bytes").hexdigest()
-        relay_mask_path = "/Users/molin/fmri-datasets/patients/derivatives/lesion/sub-P001/anat/sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-
-        def handler(call: dict[str, Any]) -> CommandResult:
-            if call["input_text"] and relay_mask_path in call["input_text"]:
-                return CommandResult(0, json.dumps({relay_mask_path: same_sha}), "")
-            if call["argv"][0] == "ssh" and '"fs_dirs"' in call["argv"][-1]:
-                return CommandResult(0, json.dumps({"dirs": ["lesion/sub-P001"], "fs_dirs": []}), "")
-            return CommandResult(0, "ok", "")
-
-        runner = MockRunner(handler)
-        client = RelayClient(self.prof, runner=runner)
-        client.sync_results(subject_id="P001")
-        lesion_rsync = [c["argv"] for c in runner.calls if c["argv"][0] == "rsync" and "lesion/sub-P001/" in c["argv"][-1]][0]
-        self.assertIn("--exclude=anat/sub-P001_space-T1w_desc-reviewed_mask.nii.gz", lesion_rsync)
-        self.assertNotIn("--exclude=anat/*_desc-reviewed_*", lesion_rsync)
-
-        # Direct mode with .../derivatives invokes local code/sync_from_pc.sh --no-delete
-        direct_prof = dict(self.prof)
-        direct_prof["transport_mode"] = "direct"
-        direct_prof["local_derivatives_dir"] = str(Path(self._tmpdir.name) / "direct_proj" / "derivatives")
-        d_runner = MockRunner(lambda c: CommandResult(0, "ok", ""))
-        d_client = RelayClient(direct_prof, runner=d_runner)
-        d_res = d_client.sync_results(subject_id="P001")
-        self.assertFalse(d_res["synced_to_relay"])
-        self.assertTrue(d_res["synced_to_local"])
-        self.assertEqual(len(d_runner.calls), 1)
-        self.assertTrue(d_runner.calls[0]["argv"][0].endswith("code/sync_from_pc.sh"))
-        self.assertEqual(d_runner.calls[0]["argv"][1:], ["--no-delete", "P001"])
-
-    def test_lightweight_sync_derivatives_filters_subject_and_all_modes(self) -> None:
-        # Use direct mode with non-'derivatives' basename so _sync_derivatives_via_rsync is invoked directly.
-        prof = dict(self.prof)
-        prof["transport_mode"] = "direct"
-        local_deriv = Path(self._tmpdir.name) / "deriv-lightweight"
-        prof["local_derivatives_dir"] = str(local_deriv)
-
-        # Seed a local reviewed lesion mask that differs from remote so SHA preservation is checked too.
-        rev_mask = local_deriv / "lesion" / "sub-P001" / "anat" / "sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-        rev_mask.parent.mkdir(parents=True)
-        rev_mask.write_bytes(b"local-reviewed")
-        pc_rev = "/mnt/bigd/patients/derivatives/lesion/sub-P001/anat/sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
-
-        all_dirs = [
-            "reports",
-            "firstlevel",
-            "fmriprep",
-            "mriqc",
-            "fmriprep/sub-P001",
-            "firstlevel/sub-P001",
-            "rest/sub-P001",
-            "surface/sub-P001",
-            "validation/sub-P001",
-            "mriqc/sub-P001",
-            "lesion/sub-P001",
-        ]
-
-        def handler(call: dict[str, Any]) -> CommandResult:
-            if call["input_text"] and pc_rev in call["input_text"]:
-                return CommandResult(0, json.dumps({pc_rev: "remote-other-hash"}), "")
-            if call["argv"][0] == "ssh" and '"fs_dirs"' in call["argv"][-1]:
-                return CommandResult(
-                    0,
-                    json.dumps({"subjects": ["P001"], "dirs": all_dirs, "fs_dirs": ["sub-P001"]}),
-                    "",
-                )
-            return CommandResult(0, "ok", "")
-
-        for sub_arg in ("P001", ""):
-            with self.subTest(subject_id=sub_arg):
-                runner = MockRunner(handler)
-                client = RelayClient(prof, runner=runner)
-                client.sync_results(subject_id=sub_arg)
-                rsync_calls = [c["argv"] for c in runner.calls if c["argv"][0] == "rsync"]
-                self.assertGreaterEqual(len(rsync_calls), 10)
-                for rc in rsync_calls:
-                    self.assertIn("--update", rc)
-                    self.assertNotIn("--delete", rc)
-
-                by_dst = {rc[-1]: rc for rc in rsync_calls}
-
-                fmriprep_rc = by_dst[f"{local_deriv}/fmriprep/sub-P001/"]
-                for flag in (
-                    "--exclude=/func/",
-                    "--exclude=/fmap/",
-                    "--exclude=/figures/",
-                    "--exclude=*_space-*",
-                    "--exclude=*_boldref*",
-                    "--include=*_desc-preproc_T1w.nii.gz",
-                    "--include=*_desc-preproc_T1w.json",
-                    "--include=*_desc-brain_mask.nii.gz",
-                    "--include=*_dseg.nii.gz",
-                    "--include=*_from-orig_to-T1w_mode-image_xfm.txt",
-                    "--include=*_hemi-*_pial.surf.gii",
-                    "--include=*_hemi-*_midthickness.surf.gii",
-                    "--include=*_hemi-*_white.surf.gii",
-                    "--include=*_hemi-*_smoothwm.surf.gii",
-                    "--include=*_hemi-*_inflated.surf.gii",
-                    "--include=*_hemi-*_sulc.shape.gii",
-                    "--include=*_hemi-*_curv.shape.gii",
-                    "--include=*_hemi-*_thickness.shape.gii",
-                    "--include=/dataset_description.json",
-                    "--exclude=*",
-                ):
-                    self.assertIn(flag, fmriprep_rc)
-
-                fs_rc = by_dst[f"{local_deriv}/fmriprep/sourcedata/freesurfer/sub-P001/"]
-                for flag in (
-                    "--include=/surf/*.sulc",
-                    "--include=/surf/*.curv",
-                    "--include=/surf/*.pial",
-                    "--include=/surf/*.white",
-                    "--include=/surf/*.inflated",
-                    "--include=/surf/*.sphere*",
-                    "--include=/label/*.annot",
-                    "--include=/label/*.cortex.label",
-                    "--include=/mri/aparc+aseg.mgz",
-                    "--include=/mri/T1.mgz",
-                    "--include=/mri/orig.mgz",
-                    "--exclude=*",
-                ):
-                    self.assertIn(flag, fs_rc)
-
-                fl_rc = by_dst[f"{local_deriv}/firstlevel/sub-P001/"]
-                for flag in ("--exclude=estimates/", "--exclude=runs.npz", "--exclude=*_runs.npz", "--exclude=*.npz"):
-                    self.assertIn(flag, fl_rc)
-
-                mriqc_rc = by_dst[f"{local_deriv}/mriqc/sub-P001/"]
-                self.assertIn("--exclude=*.nii.gz", mriqc_rc)
-
-                val_rc = by_dst[f"{local_deriv}/validation/sub-P001/"]
-                self.assertIn("--exclude=*.nii.gz", val_rc)
-
-                lesion_rc = by_dst[f"{local_deriv}/lesion/sub-P001/"]
-                self.assertIn("--exclude=anat/*_desc-reviewed_*", lesion_rc)
-
-        # Real local rsync filter smoke test verifying heavy files are actually excluded
-        if shutil.which("rsync"):
-            with tempfile.TemporaryDirectory() as tmp:
-                src = Path(tmp) / "remote_deriv"
-                dst = Path(tmp) / "local_deriv"
-                # fmriprep files: keep native T1w + surfaces, drop MNI + func + fmap + boldref
-                (src / "fmriprep" / "sub-P001" / "anat").mkdir(parents=True)
-                (src / "fmriprep" / "sub-P001" / "func").mkdir(parents=True)
-                (src / "fmriprep" / "sub-P001" / "anat" / "sub-P001_desc-preproc_T1w.nii.gz").write_bytes(b"ok")
-                (src / "fmriprep" / "sub-P001" / "anat" / "sub-P001_hemi-L_pial.surf.gii").write_bytes(b"ok")
-                (src / "fmriprep" / "sub-P001" / "anat" / "sub-P001_space-MNI152_desc-preproc_T1w.nii.gz").write_bytes(b"big")
-                (src / "fmriprep" / "sub-P001" / "func" / "sub-P001_task-rest_bold.nii.gz").write_bytes(b"huge")
-                (dst / "fmriprep" / "sub-P001").mkdir(parents=True)
-                subprocess.run(
-                    ["rsync", "-a", *FMRIPREP_SUB_FILTERS, f"{src}/fmriprep/sub-P001/", f"{dst}/fmriprep/sub-P001/"],
-                    check=True,
-                )
-                self.assertTrue((dst / "fmriprep" / "sub-P001" / "anat" / "sub-P001_desc-preproc_T1w.nii.gz").is_file())
-                self.assertTrue((dst / "fmriprep" / "sub-P001" / "anat" / "sub-P001_hemi-L_pial.surf.gii").is_file())
-                self.assertFalse((dst / "fmriprep" / "sub-P001" / "anat" / "sub-P001_space-MNI152_desc-preproc_T1w.nii.gz").exists())
-                self.assertFalse((dst / "fmriprep" / "sub-P001" / "func").exists())
-
-                # freesurfer files: keep surf/lh.sulc + mri/aparc+aseg.mgz, drop mri/norm.mgz
-                (src / "fs" / "surf").mkdir(parents=True)
-                (src / "fs" / "mri").mkdir(parents=True)
-                (src / "fs" / "surf" / "lh.sulc").write_bytes(b"ok")
-                (src / "fs" / "mri" / "aparc+aseg.mgz").write_bytes(b"ok")
-                (src / "fs" / "mri" / "norm.mgz").write_bytes(b"unneeded")
-                (dst / "fs").mkdir(parents=True)
-                subprocess.run(
-                    ["rsync", "-a", *FREESURFER_SUB_FILTERS, f"{src}/fs/", f"{dst}/fs/"],
-                    check=True,
-                )
-                self.assertTrue((dst / "fs" / "surf" / "lh.sulc").is_file())
-                self.assertTrue((dst / "fs" / "mri" / "aparc+aseg.mgz").is_file())
-                self.assertFalse((dst / "fs" / "mri" / "norm.mgz").exists())
-
-                # firstlevel: drop estimates/ and *.npz, keep z-map
-                (src / "fl" / "estimates").mkdir(parents=True)
-                (src / "fl" / "estimates" / "beta.npy").write_bytes(b"big")
-                (src / "fl" / "sub-P001_runs.npz").write_bytes(b"big")
-                (src / "fl" / "sub-P001_stat-z.nii.gz").write_bytes(b"ok")
-                (dst / "fl").mkdir(parents=True)
-                subprocess.run(
-                    ["rsync", "-a", *FIRSTLEVEL_SUB_FILTERS, f"{src}/fl/", f"{dst}/fl/"],
-                    check=True,
-                )
-                self.assertTrue((dst / "fl" / "sub-P001_stat-z.nii.gz").is_file())
-                self.assertFalse((dst / "fl" / "estimates").exists())
-                self.assertFalse((dst / "fl" / "sub-P001_runs.npz").exists())
-
-                # Verify REMOTE_LIST_DERIV_DIRS_SCRIPT discovers subjects when sub_id is omitted
-                probe_proc = subprocess.run(
-                    [sys.executable, "-c", REMOTE_LIST_DERIV_DIRS_SCRIPT, str(src)],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                probe_data = json.loads(probe_proc.stdout)
-                self.assertEqual(probe_data["subjects"], ["P001"])
-                self.assertIn("fmriprep/sub-P001", probe_data["dirs"])
 
     def test_remote_plan_and_stop_job(self) -> None:
         def handler(call: dict[str, Any]) -> CommandResult:
@@ -1320,7 +883,7 @@ class WorkerIPCTest(unittest.TestCase):
             events: list[dict[str, Any]] = []
 
             class FakeClient(RelayClient):
-                def sync_results(self, subject_id="", progress_cb=None, log_cb=None):
+                def sync_results(self, subject_id="", progress_cb=None, log_cb=None, allow_running=False):
                     if progress_cb:
                         progress_cb("sync_relay", 0.5, "Syncing...")
                     if log_cb:

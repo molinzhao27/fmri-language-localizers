@@ -9,15 +9,23 @@ Security & safety guarantees:
 - All SSH invocations use BatchMode=yes, ConnectTimeout=8, ServerAliveInterval=15.
 - Every remote argument is quoted with shlex.quote (no unquoted shell interpolation).
 - Subject IDs are strictly validated against ^[A-Za-z0-9]+$.
-- --delete is NEVER passed for rawdata/ or sourcedata/.
+- An upload never changes or removes a scan that is already there: it only adds files, and a session that
+  would differ is moved to rawdata_replaced/ first, after the caller passes overwrite_existing=True.
 - participants.tsv and sub-*_sessions.tsv are updated via atomic upsert (never clobbered).
-- Local reviewed lesion masks are SHA-256 verified and protected against overwrite.
+- Reviewed lesion masks are validated before upload, backed up, and SHA-256 verified.
+- What a sync may change on this Mac is decided by code/sync_from_pc.sh alone, on every hop.
+
+Steps that need the user's word fail with a code the app turns into a question, and are repeated with the
+matching flag: CONFIRM_NEW_SESSION, EXISTING_DATA, OTHER_JOB_RUNNING, SUBJECT_RUNNING (sync only).
 """
 
 from __future__ import annotations
 
+import array
+import base64
 import codecs
 import csv
+import gzip
 import hashlib
 import json
 import os
@@ -25,11 +33,14 @@ import re
 import selectors
 import shlex
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import time
+import zlib
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 SUBJECT_ID_RE = re.compile(r"^[A-Za-z0-9]+$")
@@ -51,142 +62,8 @@ FMRIPREP_SIF_NAME = "fmriprep-25.2.8.sif"
 MRIQC_SIF_NAME = "mriqc-24.0.2.sif"
 LESION_SIF_NAME = "nnunet-lesion.sif"
 
-SYNC_GLOBAL_EXCLUDES: tuple[str, ...] = (
-    "/rawdata/",
-    "rawdata/",
-    "estimates/",
-    "runs.npz",
-    "*_runs.npz",
-    "*_bold.nii.gz",
-    "*_bold.nii",
-    "*_space-*_desc-preproc_bold*",
-    "work/",
-    ".bids_db/",
-    ".DS_Store",
-    "*.tmp*",
-    "*.h5",
-)
-
-FMRIPREP_SUB_FILTERS: tuple[str, ...] = (
-    "--prune-empty-dirs",
-    "--exclude=/func/",
-    "--exclude=/fmap/",
-    "--exclude=/figures/",
-    "--exclude=/log/",
-    "--exclude=/*/func/",
-    "--exclude=/*/fmap/",
-    "--exclude=/*/figures/",
-    "--exclude=*_space-*",
-    "--exclude=*_boldref*",
-    "--exclude=*.h5",
-    "--exclude=.DS_Store",
-    "--include=/dataset_description.json",
-    "--include=/.lesion_registration.json",
-    "--include=/anat/",
-    "--include=/ses-*/",
-    "--include=/ses-*/anat/",
-    "--include=*_desc-preproc_T1w.nii.gz",
-    "--include=*_desc-preproc_T1w.json",
-    "--include=*_desc-brain_mask.nii.gz",
-    "--include=*_desc-brain_mask.json",
-    "--include=*_dseg.nii.gz",
-    "--include=*_from-orig_to-T1w_mode-image_xfm.txt",
-    "--include=*_hemi-*_pial.surf.gii",
-    "--include=*_hemi-*_midthickness.surf.gii",
-    "--include=*_hemi-*_white.surf.gii",
-    "--include=*_hemi-*_smoothwm.surf.gii",
-    "--include=*_hemi-*_inflated.surf.gii",
-    "--include=*_hemi-*_sulc.shape.gii",
-    "--include=*_hemi-*_curv.shape.gii",
-    "--include=*_hemi-*_thickness.shape.gii",
-    "--include=*_hemi-*_desc-cortex_mask.label.gii",
-    "--exclude=*",
-)
-
-FREESURFER_SUB_FILTERS: tuple[str, ...] = (
-    "--prune-empty-dirs",
-    "--exclude=.DS_Store",
-    "--include=/surf/",
-    "--include=/surf/*.sulc",
-    "--include=/surf/*.curv",
-    "--include=/surf/*.pial",
-    "--include=/surf/*.white",
-    "--include=/surf/*.inflated",
-    "--include=/surf/*.sphere*",
-    "--include=/label/",
-    "--include=/label/*.annot",
-    "--include=/label/*.cortex.label",
-    "--include=/mri/",
-    "--include=/mri/aparc+aseg.mgz",
-    "--include=/mri/T1.mgz",
-    "--include=/mri/orig.mgz",
-    "--exclude=*",
-)
-
-FIRSTLEVEL_SUB_FILTERS: tuple[str, ...] = (
-    "--prune-empty-dirs",
-    "--exclude=estimates/",
-    "--exclude=/estimates/",
-    "--exclude=runs.npz",
-    "--exclude=*_runs.npz",
-    "--exclude=*.npz",
-    "--exclude=*_bold.nii.gz",
-    "--exclude=*_bold.nii",
-    "--exclude=*_space-*_desc-preproc_bold*",
-    "--exclude=work/",
-    "--exclude=*.h5",
-    "--exclude=.DS_Store",
-    "--exclude=*.tmp*",
-)
-
-REST_SUB_FILTERS: tuple[str, ...] = (
-    "--prune-empty-dirs",
-    "--exclude=estimates/",
-    "--exclude=runs.npz",
-    "--exclude=*_runs.npz",
-    "--exclude=*_bold.nii.gz",
-    "--exclude=*_bold.nii",
-    "--exclude=*_space-*_desc-preproc_bold*",
-    "--exclude=work/",
-    "--exclude=*.h5",
-    "--exclude=.DS_Store",
-    "--exclude=*.tmp*",
-)
-
-SURFACE_SUB_FILTERS: tuple[str, ...] = (
-    "--prune-empty-dirs",
-    "--exclude=*_bold.nii.gz",
-    "--exclude=*_bold.nii",
-    "--exclude=work/",
-    "--exclude=.DS_Store",
-    "--exclude=*.tmp*",
-)
-
-VALIDATION_SUB_FILTERS: tuple[str, ...] = (
-    "--prune-empty-dirs",
-    "--exclude=*.nii",
-    "--exclude=*.nii.gz",
-    "--exclude=*.gii",
-    "--exclude=*.npz",
-    "--exclude=*.npy",
-    "--exclude=*.h5",
-    "--exclude=work/",
-    "--exclude=.DS_Store",
-    "--exclude=*.tmp*",
-)
-
-MRIQC_SUB_FILTERS: tuple[str, ...] = (
-    "--prune-empty-dirs",
-    "--exclude=.bids_db/",
-    "--exclude=logs/",
-    "--exclude=work/",
-    "--exclude=*.nii",
-    "--exclude=*.nii.gz",
-    "--exclude=*.gii",
-    "--exclude=*.npz",
-    "--exclude=.DS_Store",
-    "--exclude=*.tmp*",
-)
+# Overall limit for one data transfer (one rsync, or one hop of a results sync).
+TRANSFER_TIMEOUT_S = 3600.0
 
 
 class RelayError(RuntimeError):
@@ -498,15 +375,23 @@ def read_tsv_payload(tsv_path: Path, key_col: str) -> dict[str, Any]:
     return {"key_col": key_col, "columns": columns, "rows": rows}
 
 
+FINISHED_LABELS = {
+    "DONE": "complete",
+    "DONE_REVIEW": "complete (review failed checks)",
+    "INCOMPLETE_QC": "complete (incomplete QC)",
+}
+
+
 def parse_pipeline_log_progress(log_text: str) -> dict[str, Any]:
     """Parse process_subject.sh '=== YYYY-MM-DD HH:MM:SS <step>' headers from log text.
 
-    Handles logs containing multiple appended runs by resetting progress on each '1/7 ' header.
+    Runs are appended to one log, so progress restarts at each START header (or '1/7 ' in older logs).
     """
     step_index = 0
     step_total = 7
     step_label = ""
     last_timestamp = ""
+    run_started = ""
     terminal_tag = ""
 
     for raw_line in log_text.splitlines():
@@ -516,10 +401,15 @@ def parse_pipeline_log_progress(log_text: str) -> dict[str, Any]:
         ts_str, text = match.group(1), match.group(2).strip()
         last_timestamp = ts_str.replace(" ", "T")
         num_match = STEP_NUM_RE.match(text)
-        if num_match:
+        finished = next((tag for tag in FINISHED_LABELS if text.startswith(f"{tag}:")), "")
+        if text.startswith("START "):
+            step_index, step_label, terminal_tag = 0, "", ""
+            run_started = last_timestamp
+        elif num_match:
             raw_num = float(num_match.group(1))
             total = int(num_match.group(2))
             if raw_num == 1.0:
+                run_started = last_timestamp
                 terminal_tag = ""
             step_index = int(raw_num)
             step_total = total
@@ -527,44 +417,39 @@ def parse_pipeline_log_progress(log_text: str) -> dict[str, Any]:
         elif text.startswith("Block GLS"):
             step_index = max(step_index, 5)
             step_label = f"5/{step_total} {text}"
-        elif text.startswith("DONE:"):
+        elif finished:
             step_index = step_total
-            step_label = f"{step_total}/{step_total} complete"
-            terminal_tag = "DONE"
-        elif text.startswith("INCOMPLETE_QC:"):
-            step_index = step_total
-            step_label = f"{step_total}/{step_total} complete (incomplete QC)"
-            terminal_tag = "INCOMPLETE_QC"
+            step_label = f"{step_total}/{step_total} {FINISHED_LABELS[finished]}"
+            terminal_tag = finished
         elif text.startswith("FAILED"):
+            if terminal_tag:
+                # The run before this one had ended: this one failed before its first step.
+                step_index, step_label = 0, ""
             terminal_tag = "FAILED"
-            if step_label:
-                step_label = f"Failed at {step_label}"
-            else:
-                step_label = text
+            step_label = f"Failed at {step_label}" if step_label else text
 
     return {
         "step_index": step_index,
         "step_total": step_total,
         "step_label": step_label,
         "last_timestamp": last_timestamp,
+        "run_started": run_started,
         "terminal_tag": terminal_tag,
     }
 
 
-def _reconcile_subject_state(
-    *,
-    is_locked: bool,
-    pid_alive: bool,
-    status_text: str,
-    has_log: bool,
-) -> str:
-    """Reconcile flock status, PID liveness, and sub-*_status into canonical SubjectStatus.state."""
+def _reconcile_subject_state(*, is_locked: bool, status_text: str, has_log: bool) -> str:
+    """Reconcile the per-subject lock and sub-*_status into canonical SubjectStatus.state.
+
+    process_subject.sh holds the lock for its whole run and the kernel drops it when the run dies, so the
+    lock alone says RUNNING. The PID file does not: after a crash or reboot its number is reused.
+    """
     status = status_text.strip().upper()
     if is_locked:
         return "RUNNING"
     if status == "RUNNING":
-        return "RUNNING" if pid_alive else "FAILED"
-    if status in ("DONE", "INCOMPLETE_QC", "FAILED"):
+        return "FAILED"
+    if status in FINISHED_LABELS or status == "FAILED":
         return status
     if not status and not has_log:
         return "NOT_STARTED"
@@ -572,8 +457,218 @@ def _reconcile_subject_state(
 
 
 # ---------------------------------------------------------------------------
+# NIfTI header and lesion mask checks (stdlib only, same rules as code/lesion_seg.py)
+# ---------------------------------------------------------------------------
+
+_NIFTI_TYPES = {
+    2: "B", 4: "h", 8: "i", 16: "f", 64: "d", 256: "b", 512: "H", 768: "I", 1024: "q", 1280: "Q",
+}
+
+
+def _nifti_header(raw: bytes) -> dict[str, Any]:
+    """Byte order, shape, affine and data layout from the first 348 bytes of a NIfTI-1 file."""
+    order = next((o for o in "<>" if len(raw) >= 348 and struct.unpack(o + "i", raw[:4])[0] == 348), "")
+    if not order:
+        raise ValueError("it is not a NIfTI-1 image")
+    dims = struct.unpack(order + "8h", raw[40:56])
+    if not 1 <= dims[0] <= 7:
+        raise ValueError("its NIfTI header is damaged")
+    pixdim = struct.unpack(order + "8f", raw[76:108])
+    qform_code, sform_code = struct.unpack(order + "2h", raw[252:256])
+    if sform_code > 0:
+        affine = [struct.unpack(order + "4f", raw[280 + 16 * i : 296 + 16 * i]) for i in range(3)]
+    elif qform_code > 0:
+        b, c, d, qx, qy, qz = struct.unpack(order + "6f", raw[256:280])
+        a = max(0.0, 1.0 - (b * b + c * c + d * d)) ** 0.5
+        sx, sy, sz = pixdim[1], pixdim[2], pixdim[3] * (-1.0 if pixdim[0] < 0 else 1.0)
+        affine = [
+            ((a * a + b * b - c * c - d * d) * sx, 2 * (b * c - a * d) * sy, 2 * (b * d + a * c) * sz, qx),
+            (2 * (b * c + a * d) * sx, (a * a + c * c - b * b - d * d) * sy, 2 * (c * d - a * b) * sz, qy),
+            (2 * (b * d - a * c) * sx, 2 * (c * d + a * b) * sy, (a * a + d * d - b * b - c * c) * sz, qz),
+        ]
+    else:
+        affine = [tuple(pixdim[i + 1] if i == j else 0.0 for j in range(4)) for i in range(3)]
+    vox_offset, slope, inter = struct.unpack(order + "3f", raw[108:120])
+    if slope == 0 or slope != slope:  # 0 or NaN: not scaled
+        slope, inter = 1.0, 0.0
+    return {
+        "order": order,
+        "shape": tuple(dims[1 : 1 + dims[0]]),
+        "affine": affine,
+        "datatype": struct.unpack(order + "h", raw[70:72])[0],
+        "offset": int(vox_offset),
+        "slope": slope,
+        "inter": inter,
+    }
+
+
+def validate_reviewed_mask(mask: Path, t1w_header: bytes, t1w_name: str) -> None:
+    """Require a complete, non-empty, binary 3D .nii.gz mask on the grid of the subject's raw T1w."""
+
+    def bad(why: str) -> RelayError:
+        return RelayError("INVALID_MASK", f"{mask.name} cannot be used as the reviewed lesion mask: {why}. Nothing was replaced.")
+
+    try:
+        with gzip.open(mask, "rb") as handle:
+            data = handle.read()
+    except (OSError, EOFError, zlib.error) as exc:
+        raise bad(f"it is not a complete gzip-compressed .nii.gz file ({exc})") from exc
+    try:
+        head, t1w = _nifti_header(data[:348]), _nifti_header(t1w_header)
+    except ValueError as exc:
+        raise bad(str(exc)) from exc
+    shape = head["shape"]
+    if len(shape) != 3:
+        raise bad(f"it is not a 3D image (shape {shape})")
+    if shape != t1w["shape"][:3]:
+        raise bad(f"its grid {shape} is not the grid of {t1w_name} {t1w['shape'][:3]}")
+    # `not <=` also rejects NaN.
+    if not all(abs(a - b) <= 1e-4 for ra, rb in zip(head["affine"], t1w["affine"]) for a, b in zip(ra, rb)):
+        raise bad(f"its orientation or position differs from {t1w_name}")
+    code = _NIFTI_TYPES.get(head["datatype"])
+    if code is None:
+        raise bad(f"its data type (NIfTI code {head['datatype']}) is not a plain number type")
+    count = shape[0] * shape[1] * shape[2]
+    voxels = array.array(code)
+    body = data[head["offset"] : head["offset"] + count * voxels.itemsize]
+    if len(body) != count * voxels.itemsize:
+        raise bad("its image data is cut short")
+    voxels.frombytes(body)
+    if (head["order"] == "<") != (sys.byteorder == "little"):
+        voxels.byteswap()
+    values = {v * head["slope"] + head["inter"] for v in set(voxels)}
+    if not values <= {0, 1}:
+        raise bad("it has values other than 0 and 1")
+    if 1 not in values:
+        raise bad("it is empty")
+
+
+# ---------------------------------------------------------------------------
 # Remote Python scripts (stdlib only, arguments passed safely via argv / stdin)
 # ---------------------------------------------------------------------------
+
+# process_subject.sh holds this lock for its whole run. Opened read-only: only the lock is tested.
+REMOTE_LOCK_SNIPPET = r"""
+import errno, fcntl, json, os, re, sys
+from pathlib import Path
+
+def locked(path):
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            return True
+        raise
+    finally:
+        os.close(fd)
+"""
+
+REMOTE_RUNNING_SCRIPT = REMOTE_LOCK_SNIPPET + r"""
+logs = Path(sys.argv[1]) / "logs"
+print(json.dumps(sorted(p.name[4:-len("_pipeline.lock")] for p in logs.glob("sub-*_pipeline.lock") if locked(p))))
+"""
+
+# Compare staged files (path below the project root -> [size, sha256]) with what is already there.
+REMOTE_COMPARE_SCRIPT = r"""
+import gzip, hashlib, json, re, sys, zlib
+from pathlib import Path
+
+root, sub, ses = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+staged = json.loads(sys.stdin.read())
+
+def digest(path, opener=open):
+    h = hashlib.sha256()
+    with opener(path, "rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+identical, missing, changed, extra, partial = [], [], {}, [], []
+for rel, (size, sha) in staged.items():
+    p = root / rel
+    if not p.exists() and not p.is_symlink():
+        missing.append(rel)
+    elif p.is_file() and p.stat().st_size == size and digest(p) == sha:
+        identical.append(rel)
+    else:
+        # A gzip header holds a date, so the same scan can have different bytes. Return its content hash.
+        changed[rel] = ""
+        if rel.endswith(".gz"):
+            try:
+                changed[rel] = digest(p, gzip.open)
+            except (OSError, EOFError, zlib.error):
+                pass
+
+raw = root / "rawdata"
+for folder in (raw / sub / ses, raw / "sourcedata" / sub / ses):
+    if not folder.is_dir():
+        continue
+    for p in sorted(folder.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        if p.is_dir() and not p.is_symlink() or rel in staged or p.name == ".DS_Store":
+            continue
+        # .NAME.xxxxxx is what rsync leaves behind when an upload of NAME is cut off.
+        temp = re.match(r"^\.(.+)\.[A-Za-z0-9]+$", p.name)
+        if temp and p.with_name(temp.group(1)).relative_to(root).as_posix() in staged:
+            partial.append(rel)
+        else:
+            extra.append(rel)
+
+sub_dir = raw / sub
+sessions = sorted(d.name for d in sub_dir.glob("ses-*") if any(f.is_file() for f in d.rglob("*")))
+if any((sub_dir / d).is_dir() for d in ("anat", "func", "fmap", "dwi")):
+    sessions.append("scans without a session label")
+results = [t for t in ("fmriprep", "firstlevel", "rest", "surface", "validation", "lesion", "mriqc")
+           if (root / "derivatives" / t / sub).is_dir()]
+print(json.dumps({"sessions": sessions, "results": results, "identical": identical, "missing": missing,
+                  "changed": changed, "extra": extra, "partial": partial}))
+""".strip()
+
+# Keep earlier files in a timestamped folder below the project root: "move" and "copy" list paths below it.
+REMOTE_SET_ASIDE_SCRIPT = r"""
+import json, os, shutil, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+job = json.loads(sys.stdin.read())
+aside = root / job["into"]
+done = []
+for rel in job.get("move", []) + job.get("copy", []):
+    src, dst = root / rel, aside / rel
+    if not src.exists():
+        continue
+    if dst.exists():
+        sys.exit(f"{dst} already exists")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if rel in job.get("move", []):
+        os.rename(src, dst)
+    else:
+        shutil.copy2(src, dst)
+    done.append(rel)
+for rel in job.get("remove_partial", []):
+    (root / rel).unlink()
+print(json.dumps({"folder": str(aside) if done else "", "files": done}))
+""".strip()
+
+# Header of the T1w the pipeline uses as its reference (first in sorted order, as in lesion_seg.default_t1w).
+REMOTE_T1W_HEADER_SCRIPT = r"""
+import base64, gzip, json, sys
+from pathlib import Path
+
+raw = Path(sys.argv[1]) / "rawdata"
+anat = sorted((raw / sys.argv[2]).glob("**/anat/*_T1w.nii.gz"))
+if not anat:
+    print(json.dumps({"path": "", "header": ""}))
+else:
+    with gzip.open(anat[0], "rb") as f:
+        print(json.dumps({"path": anat[0].relative_to(raw).as_posix(),
+                          "header": base64.b64encode(f.read(348)).decode()}))
+""".strip()
 
 REMOTE_TSV_MERGE_SCRIPT = r"""
 import csv, json, os, sys, tempfile
@@ -588,7 +683,8 @@ in_rows = list(payload.get("rows") or [])
 existing_cols = []
 existing_rows = []
 if target.is_file():
-    with target.open("r", encoding="utf-8", newline="") as f:
+    # surrogateescape writes back bytes that are not UTF-8 exactly as they were.
+    with target.open("r", encoding="utf-8", errors="surrogateescape", newline="") as f:
         reader = csv.DictReader(f, delimiter="\t")
         existing_cols = list(reader.fieldnames or [])
         existing_rows = [dict(r) for r in reader]
@@ -614,7 +710,7 @@ for r in in_rows:
     k = r.get(key_col)
     if not k:
         continue
-    if k in row_map:
+    if k in row_map and not payload.get("replace_rows"):
         merged = dict(row_map[k])
         for c in cols:
             if c == key_col:
@@ -627,7 +723,8 @@ for r in in_rows:
                 merged[c] = val if (val is not None and val != "") else "n/a"
         row_map[k] = merged
     else:
-        ordered_keys.append(k)
+        if k not in row_map:
+            ordered_keys.append(k)
         new_row = {}
         for c in cols:
             val = r.get(c)
@@ -639,7 +736,7 @@ target.parent.mkdir(parents=True, exist_ok=True)
 fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=str(target.parent))
 tmp_path = Path(tmp_name)
 try:
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=cols, delimiter="\t", lineterminator="\n", extrasaction="ignore")
         writer.writeheader()
         for k in ordered_keys:
@@ -670,11 +767,13 @@ try:
 except OSError:
     pass
 
+script = relay_code / "sync_from_pc.sh"
 print(json.dumps({
     "hostname": socket.gethostname(),
     "disk_free_gb": disk_free_gb,
     "root_exists": relay_root.is_dir(),
-    "sync_script_exists": (relay_code / "sync_from_pc.sh").is_file(),
+    "sync_script_exists": script.is_file(),
+    "sync_script_current": script.is_file() and "sync_backups" in script.read_text(errors="replace"),
 }))
 """.strip()
 
@@ -765,9 +864,8 @@ for p_str in paths:
 print(json.dumps(out))
 """.strip()
 
-REMOTE_INSPECT_SUBJECTS_SCRIPT = r"""
-import csv, datetime, errno, fcntl, json, os, re, sys
-from pathlib import Path
+REMOTE_INSPECT_SUBJECTS_SCRIPT = REMOTE_LOCK_SNIPPET + r"""
+import csv, datetime
 
 project_root = Path(sys.argv[1])
 target_sub = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -779,7 +877,7 @@ part_info = {}
 part_tsv = rawdata / "participants.tsv"
 if part_tsv.is_file():
     try:
-        with part_tsv.open("r", encoding="utf-8", newline="") as f:
+        with part_tsv.open("r", encoding="utf-8", errors="replace", newline="") as f:
             for row in csv.DictReader(f, delimiter="\t"):
                 pid = (row.get("participant_id") or "").strip()
                 if pid:
@@ -800,52 +898,23 @@ else:
                     found.add(sid)
     subject_ids = sorted(found)
 
-def check_lock(lock_path):
-    if not lock_path.exists():
-        return False
-    fd = None
-    try:
-        fd = os.open(str(lock_path), os.O_RDWR)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                return True
-            return False
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-    except OSError:
-        return False
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-def check_pid_alive(pid):
-    if pid is None or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
 records = []
 for sid in subject_ids:
     sub_dir = rawdata / f"sub-{sid}"
     sessions = []
+    session_info = []
     if sub_dir.is_dir():
-        sessions = sorted(
-            d.name[4:] for d in sub_dir.iterdir()
-            if d.is_dir() and d.name.startswith("ses-")
-        )
+        for d in sorted(sub_dir.iterdir()):
+            if not d.is_dir() or not d.name.startswith("ses-"):
+                continue
+            sessions.append(d.name[4:])
+            # Folder dates move when files are added or the session is replaced. Local time, like the log.
+            changed = max(f.stat().st_mtime for f in [d] + [c for c in d.iterdir() if c.is_dir()])
+            session_info.append({
+                "id": d.name[4:],
+                "has_bold": any(d.glob("func/*_bold.nii.gz")),
+                "changed": datetime.datetime.fromtimestamp(changed).isoformat(timespec="seconds"),
+            })
 
     p_row = part_info.get(sid, {})
     population = (p_row.get("population") or "").strip()
@@ -877,8 +946,15 @@ for sid in subject_ids:
         except OSError:
             pass
 
-    is_locked = check_lock(lock_path)
-    pid_alive = check_pid_alive(pid)
+    is_locked = locked(lock_path)
+
+    # Sessions the last run planned; None when there is no readable plan.
+    planned_sessions = None
+    try:
+        plan = json.loads((logs / f"sub-{sid}_plan.json").read_text(encoding="utf-8"))
+        planned_sessions = sorted({b.get("session") or "" for b in plan["passes"]})
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
 
     header_lines = []
     has_log = log_path.is_file()
@@ -931,11 +1007,12 @@ for sid in subject_ids:
         "exists_in_rawdata": sub_dir.is_dir(),
         "population": population,
         "sessions": sessions,
+        "session_info": session_info,
+        "planned_sessions": planned_sessions,
         "response_hand": response_hand,
         "note": note,
         "status_text": status_text,
         "pid": pid,
-        "pid_alive": pid_alive,
         "is_locked": is_locked,
         "has_log": has_log,
         "header_lines": header_lines,
@@ -949,54 +1026,38 @@ for sid in subject_ids:
 print(json.dumps(records))
 """.strip()
 
-REMOTE_STOP_JOB_SCRIPT = r"""
-import json, os, signal, subprocess, sys
-from pathlib import Path
+REMOTE_STOP_JOB_SCRIPT = REMOTE_LOCK_SNIPPET + r"""
+import signal, subprocess
 
 project_root = Path(sys.argv[1])
 sub_id = sys.argv[2]
 pid_path = project_root / "logs" / f"sub-{sub_id}_pipeline.pid"
 
-if not pid_path.is_file():
-    print(json.dumps({"stopped": False, "pid": None, "message": f"No active PID file for sub-{sub_id}"}))
+if not locked(project_root / "logs" / f"sub-{sub_id}_pipeline.lock"):
+    print(json.dumps({"stopped": False, "pid": None, "message": f"sub-{sub_id} is not running"}))
     sys.exit(0)
 
-raw_pid = pid_path.read_text(encoding="utf-8", errors="replace").strip()
+def refuse(pid, why):
+    print(json.dumps({"stopped": False, "pid": pid, "message": f"sub-{sub_id} is running, but {why}. Nothing was stopped."}))
+    sys.exit(1)
+
+raw_pid = pid_path.read_text(encoding="utf-8", errors="replace").strip() if pid_path.is_file() else ""
 if not raw_pid.isdigit():
-    print(json.dumps({"stopped": False, "pid": None, "message": f"Invalid PID file contents for sub-{sub_id}"}))
-    sys.exit(0)
-
+    refuse(None, "its PID file is missing or unreadable")
 pid = int(raw_pid)
+
+words = []
 try:
-    os.kill(pid, 0)
-except ProcessLookupError:
-    print(json.dumps({"stopped": False, "pid": pid, "message": f"Process {pid} for sub-{sub_id} is no longer running"}))
-    sys.exit(0)
-except PermissionError:
-    print(json.dumps({"stopped": False, "pid": pid, "message": f"No permission to signal PID {pid}"}))
-    sys.exit(1)
-
-cmdline = ""
-proc_cmdline = Path(f"/proc/{pid}/cmdline")
-if proc_cmdline.is_file():
+    words = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="replace").split("\0")
+except OSError:
     try:
-        cmdline = proc_cmdline.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+        words = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "args="],
+                               capture_output=True, text=True, timeout=5).stdout.split()
     except OSError:
         pass
-if not cmdline:
-    try:
-        res = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, timeout=5)
-        cmdline = res.stdout.strip()
-    except OSError:
-        pass
-
-if cmdline and ("process_subject" not in cmdline and sub_id not in cmdline):
-    print(json.dumps({
-        "stopped": False,
-        "pid": pid,
-        "message": f"Refusing to kill PID {pid}: command does not match process_subject/sub-{sub_id}",
-    }))
-    sys.exit(1)
+# The number may belong to another program by now, so its command must name both the script and this subject.
+if not (any("process_subject" in w for w in words) and sub_id in words):
+    refuse(pid, f"process {pid} is not its process_subject.sh")
 
 
 def collect_descendants(root_pid):
@@ -1107,60 +1168,23 @@ with log_path.open("r", encoding="utf-8", errors="replace") as f:
 print(json.dumps({"lines": tail, "total_bytes": total_bytes}))
 """.strip()
 
-REMOTE_LIST_DERIV_DIRS_SCRIPT = r"""
-import json, re, sys
-from pathlib import Path
 
-deriv_root = Path(sys.argv[1])
-sub_arg = sys.argv[2] if len(sys.argv) > 2 else ""
+def _sync_script() -> Path:
+    """sync_from_pc.sh, packaged beside the engine in the app or in this repository."""
+    here = Path(__file__).resolve()
+    for candidate in (here.parent / "sync_from_pc.sh", here.parents[2] / "code" / "sync_from_pc.sh"):
+        if candidate.is_file():
+            return candidate
+    raise RelayError("CONFIG_ERROR", "sync_from_pc.sh was not found next to the engine or in code/")
 
-if sub_arg:
-    subjects = [sub_arg]
-else:
-    found = set()
-    for parent in ("fmriprep", "firstlevel", "rest", "surface", "validation", "mriqc", "lesion"):
-        p_dir = deriv_root / parent
-        if p_dir.is_dir():
-            for entry in p_dir.iterdir():
-                if entry.is_dir() and entry.name.startswith("sub-"):
-                    sid = entry.name[4:]
-                    if re.match(r"^[A-Za-z0-9]+$", sid):
-                        found.add(sid)
-    subjects = sorted(found)
 
-dirs = []
-for rel in ("reports", "firstlevel", "mriqc", "fmriprep"):
-    if (deriv_root / rel).is_dir():
-        dirs.append(rel)
+def _count(n: int, noun: str = "file") -> str:
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
 
-for sid in subjects:
-    sub = f"sub-{sid}"
-    for rel in (
-        f"fmriprep/{sub}",
-        f"firstlevel/{sub}",
-        f"rest/{sub}",
-        f"surface/{sub}",
-        f"validation/{sub}",
-        f"mriqc/{sub}",
-        f"lesion/{sub}",
-    ):
-        if (deriv_root / rel).is_dir():
-            dirs.append(rel)
 
-fs_root = deriv_root / "fmriprep" / "sourcedata" / "freesurfer"
-fs_dirs = []
-if fs_root.is_dir():
-    sub_prefixes = tuple(f"sub-{sid}" for sid in subjects)
-    for entry in sorted(fs_root.iterdir()):
-        if not entry.is_dir():
-            continue
-        for sub in sub_prefixes:
-            if entry.name == sub or entry.name.startswith(f"{sub}_ses-"):
-                fs_dirs.append(entry.name)
-                break
-
-print(json.dumps({"subjects": subjects, "dirs": dirs, "fs_dirs": fs_dirs}))
-""".strip()
+def _preview(paths: list[str], limit: int = 12) -> str:
+    more = [f"... and {len(paths) - limit} more"] if len(paths) > limit else []
+    return "\n".join(f"  {p}" for p in [*paths[:limit], *more])
 
 
 class RelayClient:
@@ -1173,6 +1197,13 @@ class RelayClient:
         if mode not in ("relay", "direct"):
             raise RelayError("CONFIG_ERROR", f"Unsupported transport_mode: {mode!r}")
         self.transport_mode = mode
+        remote_paths = ["pc_project_root", "pc_software_root", "pc_code_dir"]
+        if self.is_relay:
+            remote_paths += ["relay_root", "relay_code_dir"]
+        for key in remote_paths:
+            # Remote paths are quoted, so "~" would become a folder with that name.
+            if not str(self.profile.get(key) or "").startswith("/"):
+                raise RelayError("CONFIG_ERROR", f"Profile setting {key} must be a full path starting with '/': {self.profile.get(key)!r}")
 
     @property
     def is_relay(self) -> bool:
@@ -1267,7 +1298,7 @@ class RelayClient:
         self,
         rsync_args: list[str],
         *,
-        timeout: float = 1800.0,
+        timeout: float = TRANSFER_TIMEOUT_S,
         line_cb: LogCb | None = None,
     ) -> CommandResult:
         argv = ["rsync", "-a", "-e", RSYNC_SSH_CMD, *rsync_args]
@@ -1284,7 +1315,7 @@ class RelayClient:
         self,
         rsync_args: list[str],
         *,
-        timeout: float = 1800.0,
+        timeout: float = TRANSFER_TIMEOUT_S,
         line_cb: LogCb | None = None,
     ) -> CommandResult:
         argv = ["rsync", "-a", "-e", RSYNC_SSH_CMD, *rsync_args]
@@ -1395,6 +1426,9 @@ class RelayClient:
                 sync_script_exists = bool(info.get("sync_script_exists", False))
                 if not sync_script_exists:
                     detail = f"sync_from_pc.sh not found at {self.profile['relay_code_dir']} ({detail})"
+                elif not info.get("sync_script_current", True):
+                    sync_script_exists = False
+                    detail = f"sync_from_pc.sh at {self.profile['relay_code_dir']} is an older version. Update the repository there ({detail})"
                 relay_item = {
                     "ok": sync_script_exists,
                     "label": "Mac mini Relay",
@@ -1575,293 +1609,252 @@ class RelayClient:
             res = self._run_python_on_relay(REMOTE_SHA256_SCRIPT, input_text=payload, timeout=60.0)
         return json.loads(res.stdout)
 
+    def _run_python(self, on_pc: bool, script: str, args: list[str], payload: Any = None, timeout: float = 60.0) -> Any:
+        """Run a remote script on the PC or the relay and return the JSON it prints."""
+        run = self._run_python_on_pc if on_pc else self._run_python_on_relay
+        res = run(script, args, input_text=None if payload is None else json.dumps(payload), timeout=timeout)
+        try:
+            return json.loads(res.stdout)
+        except json.JSONDecodeError as exc:
+            raise RelayError("REMOTE_ERROR", "Could not read the reply of a remote script", res.stdout[:1000]) from exc
+
+    def _machines(self) -> list[tuple[str, bool, str]]:
+        """(name, on_pc, project root) of every machine an upload passes through, in order."""
+        relay = [("Mac mini", False, self.profile["relay_root"])] if self.is_relay else []
+        return [*relay, ("PC", True, self.profile["pc_project_root"])]
+
+    def running_subjects(self) -> list[str]:
+        """IDs whose process_subject.sh holds its lock on the PC now."""
+        return self._run_python(True, REMOTE_RUNNING_SCRIPT, [self.profile["pc_project_root"]], timeout=30.0)
+
+    def _require_idle(self, sub_id: str, why: str) -> None:
+        if sub_id in self.running_subjects():
+            raise RelayError("SUBJECT_RUNNING", f"sub-{sub_id} is being processed. {why}")
+
+    def _compare_staged(
+        self, staging_dir: Path, staged: dict[str, list[Any]], sub: str, ses: str, *, on_pc: bool, root: str
+    ) -> dict[str, Any]:
+        """How the staged files relate to what one machine already has for this session."""
+        found = self._run_python(on_pc, REMOTE_COMPARE_SCRIPT, [root, sub, ses], staged, timeout=900.0)
+        changed = []
+        for rel, content_sha in found["changed"].items():
+            digest = hashlib.sha256()
+            if content_sha:
+                with gzip.open(staging_dir / rel, "rb") as handle:
+                    for chunk in iter(lambda: handle.read(4 * 1024 * 1024), b""):
+                        digest.update(chunk)
+            (found["identical"] if content_sha and digest.hexdigest() == content_sha else changed).append(rel)
+        found["changed"] = changed
+        return found
+
+    def _check_remote_plan(self, bundle: dict[str, Any], ses: str, *, only_session: bool, has_mask: bool) -> None:
+        """The PC must plan the uploaded session exactly as it was staged, or no job may start."""
+
+        def shape(passes: list[dict[str, Any]]) -> list[str]:
+            return sorted(
+                f"{'rest' if p.get('rest') else 'task'} {p.get('correction')}"
+                + (f" anatomy={p.get('anatomy')}" if only_session else "")
+                + f" fieldmaps={sorted(p.get('fieldmaps') or [])} bold={sorted(p.get('bold') or [])}"
+                for p in passes
+                if (p.get("session") or "") == ses
+            )
+
+        uploaded = "The files are uploaded, but do not start a job until this is understood."
+        try:
+            remote = self.remote_plan(bundle["subject_id"])
+        except RelayError as exc:
+            raise RelayError(
+                "PLAN_MISMATCH", f"The PC cannot plan the processing of sub-{bundle['subject_id']}. {uploaded}", exc.detail or exc.message
+            ) from exc
+        want, got = shape(bundle["preflight"]["passes"]), shape(remote["passes"])
+        problems = [f"only in the staged plan: {p}" for p in want if p not in got]
+        problems += [f"only in the PC's plan: {p}" for p in got if p not in want]
+        if has_mask and remote.get("lesion_source") != "reviewed":
+            problems.append(f"the PC would use lesion mask '{remote.get('lesion_source')}', not the reviewed one")
+        if problems:
+            raise RelayError(
+                "PLAN_MISMATCH",
+                f"The PC would not process sub-{bundle['subject_id']} ses-{ses} as it was staged. {uploaded}",
+                "\n".join(problems),
+            )
+
+    def _staged_mask_t1w(self, staging_dir: Path, sub: str) -> tuple[bytes, str]:
+        """Header and name of the raw T1w the PC will use as reference once this upload is there."""
+        raw = staging_dir / "rawdata"
+        candidates: dict[PurePosixPath, bytes] = {}
+        for t1w in sorted((raw / sub).glob("**/anat/*_T1w.nii.gz"))[:1]:
+            with gzip.open(t1w, "rb") as handle:
+                candidates[PurePosixPath(t1w.relative_to(raw).as_posix())] = handle.read(348)
+        there = self._run_python(True, REMOTE_T1W_HEADER_SCRIPT, [self.profile["pc_project_root"], sub])
+        if there["path"]:
+            candidates.setdefault(PurePosixPath(there["path"]), base64.b64decode(there["header"]))
+        if not candidates:
+            raise RelayError("INVALID_MASK", f"There is no T1w scan of {sub} to check the lesion mask against.")
+        first = min(candidates)
+        return candidates[first], first.name
+
     def push_staged(
         self,
         bundle: dict[str, Any],
         progress_cb: ProgressCb | None = None,
         log_cb: LogCb | None = None,
+        *,
+        confirm_new_session: bool = False,
+        overwrite_existing: bool = False,
     ) -> dict[str, Any]:
         sub_id = validate_subject_id(bundle.get("subject_id", ""))
+        ses_id = str(bundle.get("session_id") or "").strip()
+        ses_id = ses_id[4:] if ses_id.startswith("ses-") else ses_id
+        if not SUBJECT_ID_RE.match(ses_id):
+            raise RelayError("VALIDATION_ERROR", f"Invalid session_id '{ses_id}'")
+        bundle = {**bundle, "subject_id": sub_id, "session_id": ses_id}
+        sub, ses = f"sub-{sub_id}", f"ses-{ses_id}"
         staging_dir_raw = bundle.get("staging_dir", "")
         if not staging_dir_raw:
             raise RelayError("VALIDATION_ERROR", "bundle.staging_dir is required")
         staging_dir = Path(staging_dir_raw).expanduser()
-        if not staging_dir.is_dir():
-            raise RelayError("NOT_FOUND", f"Staging directory does not exist: {staging_dir}")
+        local_rawdata = staging_dir / "rawdata"
+        if not (local_rawdata / sub / ses).is_dir():
+            raise RelayError("NOT_FOUND", f"Staged session not found: {local_rawdata / sub / ses}")
+        preflight = bundle.get("preflight") or {}
+        if not preflight.get("ok") or not preflight.get("passes"):
+            why = "; ".join(preflight.get("errors") or ["it has no plan"])
+            raise RelayError("VALIDATION_ERROR", f"The staged session did not pass its preflight check: {why}")
 
-        local_rawdata = staging_dir / "rawdata" if (staging_dir / "rawdata").is_dir() else staging_dir
-        local_sub_dir = local_rawdata / f"sub-{sub_id}"
-        if not local_sub_dir.is_dir():
-            raise RelayError("NOT_FOUND", f"Staged subject directory not found: {local_sub_dir}")
+        # The staging folder is laid out like the project root on the relay and the PC.
+        trees = [t for t in (f"rawdata/{sub}/{ses}", f"rawdata/sourcedata/{sub}/{ses}") if (staging_dir / t).is_dir()]
+        paths = [f for t in trees for f in sorted((staging_dir / t).rglob("*")) if f.is_file() and f.name != ".DS_Store"]
+        mask_rel = f"derivatives/lesion/{sub}/anat/{sub}_space-T1w_desc-reviewed_mask.nii.gz"
+        has_mask = bool((bundle.get("lesion_mask_staged") or "").strip())
+        if has_mask:
+            if not (staging_dir / mask_rel).is_file():
+                raise RelayError("NOT_FOUND", f"Staged lesion mask not found: {staging_dir / mask_rel}")
+            paths.append(staging_dir / mask_rel)
+        self._emit_progress(progress_cb, "push_check", 0.02, f"Checking what is already stored for {sub}...")
+        self._require_idle(sub_id, "Wait for the run to finish, or stop it, before uploading scans.")
+        staged = {f.relative_to(staging_dir).as_posix(): [f.stat().st_size, _local_sha256(f)] for f in paths}
+        expected_sha = (bundle.get("lesion_mask_sha256") or "").strip()
+        if has_mask:
+            if expected_sha and expected_sha != staged[mask_rel][1]:
+                raise RelayError("CHECKSUM_ERROR", "The staged lesion mask changed since it was staged")
+            validate_reviewed_mask(staging_dir / mask_rel, *self._staged_mask_t1w(staging_dir, sub))
 
-        local_sourcedata_dir = local_rawdata / "sourcedata" / f"sub-{sub_id}"
-        if not local_sourcedata_dir.is_dir():
-            alt_src = staging_dir / "sourcedata" / f"sub-{sub_id}"
-            if alt_src.is_dir():
-                local_sourcedata_dir = alt_src
+        # Compare with every machine before writing to any of them.
+        found = {
+            name: self._compare_staged(staging_dir, staged, sub, ses, on_pc=on_pc, root=root)
+            for name, on_pc, root in self._machines()
+        }
+        sessions = sorted({x for f in found.values() for x in f["sessions"]})
+        others = [x for x in sessions if x != ses]
+        conflicts = {name: f for name, f in found.items() if f["changed"] or f["extra"]}
+        if conflicts:
+            kind = "replace"
+            n_changed = max(len(f["changed"]) for f in conflicts.values())
+            n_extra = max(len(f["extra"]) for f in conflicts.values())
+            if not overwrite_existing:
+                raise RelayError(
+                    "EXISTING_DATA",
+                    f"{sub} already has {ses}, and it is not the same data: of the stored files, {_count(n_changed)} would "
+                    f"change and {_count(n_extra)} would be left behind by the {len(staged)} staged ones. Check that this is "
+                    "the same participant and session. Replacing moves the stored session to rawdata_replaced/ first.",
+                    "\n".join(
+                        f"{name}: {label}\n{_preview(f[key])}"
+                        for name, f in conflicts.items()
+                        for key, label in (("changed", "would change"), ("extra", "would be left behind"))
+                        if f[key]
+                    ),
+                )
+        elif ses in sessions:
+            kind = "resume"
+        elif others or any(f["results"] for f in found.values()):
+            kind = "new_session"
+            if not confirm_new_session:
+                has = f"already has {', '.join(others)}" if others else "has no scans stored, but results from earlier ones"
+                raise RelayError(
+                    "CONFIRM_NEW_SESSION",
+                    f"{sub} {has}. {ses} ({_count(len(staged))}) would be added as a new session of the same "
+                    "participant. Check that this is the same person.",
+                )
+        else:
+            kind = "new_subject"
 
-        has_sourcedata = local_sourcedata_dir.is_dir()
-        has_root_meta = any(local_rawdata.glob("*.json")) or (local_rawdata / ".bidsignore").is_file()
+        replaced_dirs: list[str] = []
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for name, on_pc, root in self._machines():
+            job: dict[str, Any] = {"into": f"rawdata_replaced/{stamp}", "remove_partial": found[name]["partial"]}
+            if name in conflicts:
+                # The old session goes as a whole, so files of two people can never end up side by side.
+                job["move"] = [f"rawdata/{sub}/{ses}", f"rawdata/sourcedata/{sub}/{ses}"]
+                job["copy"] = ["rawdata/participants.tsv", f"rawdata/{sub}/{sub}_sessions.tsv"]
+                if mask_rel in found[name]["changed"]:
+                    job["move"].append(mask_rel)
+            elif not found[name]["partial"]:
+                continue
+            aside = self._run_python(on_pc, REMOTE_SET_ASIDE_SCRIPT, [root], job, timeout=120.0)
+            for rel in found[name]["partial"]:
+                self._emit_log(log_cb, f"{name}: removed {rel}, left by an interrupted upload")
+            if aside["folder"]:
+                replaced_dirs.append(f"{name}: {aside['folder']}")
+                self._emit_log(log_cb, f"{name}: the stored session was moved to {aside['folder']}")
 
         part_payload = self._build_participants_payload(local_rawdata, bundle, sub_id)
         ses_payload = self._build_sessions_payload(local_rawdata, bundle, sub_id)
+        # After a replacement the stored rows may describe someone else, so they must not fill gaps in the new ones.
+        part_payload["replace_rows"] = kind == "replace" and not others
+        if ses_payload is not None:
+            ses_payload["replace_rows"] = kind == "replace"
+        has_root_meta = any(local_rawdata.glob("*.json")) or (local_rawdata / ".bidsignore").is_file()
+        for hop, (name, on_pc, root) in enumerate(self._machines()):
+            stage = "push_pc" if on_pc else "push_relay"
+            base, span = (0.05, 0.42) if not on_pc else (0.50, 0.40) if hop else (0.05, 0.85)
+            dest = self.pc_target() if on_pc else self.relay_target()
+            # The second hop runs on the relay and sends what the first one put there.
+            copy = self._run_relay_to_pc_rsync if hop else self._run_local_rsync
+            source = self.profile["relay_root"] if hop else str(staging_dir)
 
-        lesion_local: Path | None = None
-        lesion_sha = ""
-        lesion_raw = (bundle.get("lesion_mask_staged") or "").strip()
-        if lesion_raw:
-            lesion_local = Path(lesion_raw).expanduser()
-            if not lesion_local.is_file():
-                raise RelayError("NOT_FOUND", f"Staged lesion mask not found: {lesion_local}")
-            lesion_sha = _local_sha256(lesion_local)
-            expected_sha = (bundle.get("lesion_mask_sha256") or "").strip()
-            if expected_sha and expected_sha != lesion_sha:
-                raise RelayError(
-                    "CHECKSUM_ERROR",
-                    f"Staged lesion mask SHA-256 mismatch (expected {expected_sha[:12]}, got {lesion_sha[:12]})",
+            self._emit_progress(progress_cb, stage, base, f"Preparing {name} folders for {sub}...")
+            sw_root = self.profile["pc_software_root"] if on_pc else root
+            self._run_python(on_pc, REMOTE_ENSURE_RAWDATA_SCRIPT, [root, sw_root, sub_id, "1" if on_pc else "0"], timeout=30.0)
+            # Everything already there was found identical, so --ignore-existing never leaves an old file in place.
+            if has_root_meta:
+                copy(
+                    ["--ignore-existing", "--include=/*.json", "--include=/.bidsignore", "--exclude=*",
+                     f"{source}/rawdata/", _remote_rsync_spec(dest, f"{root}/rawdata/")],
+                    line_cb=log_cb,
                 )
+            # Sending nothing new would still change folder dates, and with them the "needs processing" mark.
+            needed = name in conflicts or found[name]["missing"]
+            for i, tree in enumerate(trees if needed else []):
+                self._emit_progress(progress_cb, stage, base + span * (0.1 + 0.4 * i), f"Uploading {tree} to {name}...")
+                copy(
+                    ["--ignore-existing", "--exclude=.DS_Store", f"{source}/{tree}/", _remote_rsync_spec(dest, f"{root}/{tree}/")],
+                    line_cb=log_cb,
+                )
+            if has_mask and needed:
+                run = self.run_on_pc if on_pc else self.run_on_relay
+                run(f"mkdir -p {shlex.quote(os.path.dirname(f'{root}/{mask_rel}'))}", timeout=30.0)
+                copy(["--ignore-existing", f"{source}/{mask_rel}", _remote_rsync_spec(dest, f"{root}/{mask_rel}")], line_cb=log_cb)
+            self._emit_progress(progress_cb, stage, base + span, f"Merging participants.tsv and sessions.tsv on {name}...")
+            self._merge_remote_tsv(on_pc=on_pc, target_path=f"{root}/rawdata/participants.tsv", payload=part_payload)
+            if ses_payload is not None:
+                self._merge_remote_tsv(on_pc=on_pc, target_path=f"{root}/rawdata/{sub}/{sub}_sessions.tsv", payload=ses_payload)
 
+        self._emit_progress(progress_cb, "push_verify", 0.93, "Checking the uploaded files and the PC's plan...")
         pc_root = self.profile["pc_project_root"]
-        pc_sw_root = self.profile["pc_software_root"]
-        pc_dest = self.pc_target()
-        uploaded_to_relay = False
-        lesion_uploaded = False
+        after = self._compare_staged(staging_dir, staged, sub, ses, on_pc=True, root=pc_root)
+        wrong = [f"{key}: {rel}" for key in ("missing", "changed", "extra") for rel in after[key]]
+        if wrong:
+            raise RelayError("UPLOAD_MISMATCH", f"{_count(len(wrong))} on the PC differ from the staged ones after the upload.", _preview(wrong))
+        self._check_remote_plan(bundle, ses_id, only_session=not others, has_mask=has_mask)
 
-        if self.is_relay:
-            relay_root = self.profile["relay_root"]
-            relay_dest = self.relay_target()
-
-            # Step 1: MBP -> Mac mini relay
-            self._emit_progress(progress_cb, "push_relay", 0.05, f"Preparing relay directories for sub-{sub_id}...")
-            self._run_python_on_relay(
-                REMOTE_ENSURE_RAWDATA_SCRIPT,
-                [relay_root, relay_root, sub_id, "0"],
-                timeout=30.0,
-            )
-
-            if has_root_meta:
-                self._emit_progress(progress_cb, "push_relay", 0.12, "Syncing missing root BIDS metadata to relay...")
-                self._run_local_rsync(
-                    [
-                        "--ignore-existing",
-                        "--include=/*.json",
-                        "--include=/.bidsignore",
-                        "--exclude=*",
-                        f"{local_rawdata}/",
-                        _remote_rsync_spec(relay_dest, f"{relay_root}/rawdata/"),
-                    ],
-                    line_cb=log_cb,
-                )
-
-            self._emit_progress(progress_cb, "push_relay", 0.22, f"Uploading rawdata/sub-{sub_id} to relay...")
-            self._run_local_rsync(
-                [
-                    "--exclude=*_sessions.tsv",
-                    "--exclude=.DS_Store",
-                    f"{local_sub_dir}/",
-                    _remote_rsync_spec(relay_dest, f"{relay_root}/rawdata/sub-{sub_id}/"),
-                ],
-                line_cb=log_cb,
-            )
-
-            if has_sourcedata:
-                self._emit_progress(progress_cb, "push_relay", 0.35, f"Uploading sourcedata/sub-{sub_id} to relay...")
-                self._run_local_rsync(
-                    [
-                        "--exclude=.DS_Store",
-                        f"{local_sourcedata_dir}/",
-                        _remote_rsync_spec(relay_dest, f"{relay_root}/rawdata/sourcedata/sub-{sub_id}/"),
-                    ],
-                    line_cb=log_cb,
-                )
-
-            self._emit_progress(progress_cb, "push_relay", 0.42, "Merging participants.tsv and sessions.tsv on relay...")
-            self._merge_remote_tsv(
-                on_pc=False,
-                target_path=f"{relay_root}/rawdata/participants.tsv",
-                payload=part_payload,
-            )
-            if ses_payload is not None:
-                self._merge_remote_tsv(
-                    on_pc=False,
-                    target_path=f"{relay_root}/rawdata/sub-{sub_id}/sub-{sub_id}_sessions.tsv",
-                    payload=ses_payload,
-                )
-
-            relay_lesion_dir = f"{relay_root}/derivatives/lesion/sub-{sub_id}/anat"
-            if lesion_local is not None:
-                self._emit_progress(progress_cb, "push_relay", 0.47, "Uploading lesion mask to relay...")
-                self.run_on_relay(f"mkdir -p {shlex.quote(relay_lesion_dir)}", timeout=30.0)
-                self._run_local_rsync(
-                    [
-                        str(lesion_local),
-                        _remote_rsync_spec(relay_dest, f"{relay_lesion_dir}/{lesion_local.name}"),
-                    ],
-                    line_cb=log_cb,
-                )
-
-            uploaded_to_relay = True
-
-            # Step 2: Mac mini relay -> Processing PC
-            self._emit_progress(progress_cb, "push_pc", 0.52, f"Preparing PC directories for sub-{sub_id}...")
-            self._run_python_on_pc(
-                REMOTE_ENSURE_RAWDATA_SCRIPT,
-                [pc_root, pc_sw_root, sub_id, "1"],
-                timeout=30.0,
-            )
-
-            if has_root_meta:
-                self._emit_progress(progress_cb, "push_pc", 0.60, "Syncing missing root BIDS metadata to PC...")
-                self._run_relay_to_pc_rsync(
-                    [
-                        "--ignore-existing",
-                        "--include=/*.json",
-                        "--include=/.bidsignore",
-                        "--exclude=*",
-                        f"{relay_root}/rawdata/",
-                        _remote_rsync_spec(pc_dest, f"{pc_root}/rawdata/"),
-                    ],
-                    line_cb=log_cb,
-                )
-
-            self._emit_progress(progress_cb, "push_pc", 0.72, f"Syncing rawdata/sub-{sub_id} from relay to PC...")
-            self._run_relay_to_pc_rsync(
-                [
-                    "--exclude=*_sessions.tsv",
-                    "--exclude=.DS_Store",
-                    f"{relay_root}/rawdata/sub-{sub_id}/",
-                    _remote_rsync_spec(pc_dest, f"{pc_root}/rawdata/sub-{sub_id}/"),
-                ],
-                line_cb=log_cb,
-            )
-
-            if has_sourcedata:
-                self._emit_progress(progress_cb, "push_pc", 0.82, f"Syncing sourcedata/sub-{sub_id} from relay to PC...")
-                self._run_relay_to_pc_rsync(
-                    [
-                        "--exclude=.DS_Store",
-                        f"{relay_root}/rawdata/sourcedata/sub-{sub_id}/",
-                        _remote_rsync_spec(pc_dest, f"{pc_root}/rawdata/sourcedata/sub-{sub_id}/"),
-                    ],
-                    line_cb=log_cb,
-                )
-
-            self._emit_progress(progress_cb, "push_pc", 0.88, "Merging participants.tsv and sessions.tsv on PC...")
-            self._merge_remote_tsv(
-                on_pc=True,
-                target_path=f"{pc_root}/rawdata/participants.tsv",
-                payload=part_payload,
-            )
-            if ses_payload is not None:
-                self._merge_remote_tsv(
-                    on_pc=True,
-                    target_path=f"{pc_root}/rawdata/sub-{sub_id}/sub-{sub_id}_sessions.tsv",
-                    payload=ses_payload,
-                )
-
-            if lesion_local is not None:
-                pc_lesion_dir = f"{pc_root}/derivatives/lesion/sub-{sub_id}/anat"
-                pc_lesion_path = f"{pc_lesion_dir}/{lesion_local.name}"
-                self._emit_progress(progress_cb, "push_pc", 0.94, "Uploading lesion mask to PC and verifying SHA-256...")
-                self.run_on_pc(f"mkdir -p {shlex.quote(pc_lesion_dir)}", timeout=30.0)
-                self._run_relay_to_pc_rsync(
-                    [
-                        f"{relay_lesion_dir}/{lesion_local.name}",
-                        _remote_rsync_spec(pc_dest, pc_lesion_path),
-                    ],
-                    line_cb=log_cb,
-                )
-                remote_sha = self._remote_sha256_map([pc_lesion_path], on_pc=True).get(pc_lesion_path, "")
-                if remote_sha != lesion_sha:
-                    raise RelayError(
-                        "CHECKSUM_ERROR",
-                        f"PC lesion mask SHA-256 mismatch (expected {lesion_sha[:12]}, got {remote_sha[:12]})",
-                    )
-                lesion_uploaded = True
-        else:
-            # Direct mode: MBP -> Processing PC
-            self._emit_progress(progress_cb, "push_pc", 0.10, f"Preparing PC directories for sub-{sub_id}...")
-            self._run_python_on_pc(
-                REMOTE_ENSURE_RAWDATA_SCRIPT,
-                [pc_root, pc_sw_root, sub_id, "1"],
-                timeout=30.0,
-            )
-
-            if has_root_meta:
-                self._emit_progress(progress_cb, "push_pc", 0.25, "Syncing missing root BIDS metadata to PC...")
-                self._run_local_rsync(
-                    [
-                        "--ignore-existing",
-                        "--include=/*.json",
-                        "--include=/.bidsignore",
-                        "--exclude=*",
-                        f"{local_rawdata}/",
-                        _remote_rsync_spec(pc_dest, f"{pc_root}/rawdata/"),
-                    ],
-                    line_cb=log_cb,
-                )
-
-            self._emit_progress(progress_cb, "push_pc", 0.50, f"Uploading rawdata/sub-{sub_id} directly to PC...")
-            self._run_local_rsync(
-                [
-                    "--exclude=*_sessions.tsv",
-                    "--exclude=.DS_Store",
-                    f"{local_sub_dir}/",
-                    _remote_rsync_spec(pc_dest, f"{pc_root}/rawdata/sub-{sub_id}/"),
-                ],
-                line_cb=log_cb,
-            )
-
-            if has_sourcedata:
-                self._emit_progress(progress_cb, "push_pc", 0.70, f"Uploading sourcedata/sub-{sub_id} directly to PC...")
-                self._run_local_rsync(
-                    [
-                        "--exclude=.DS_Store",
-                        f"{local_sourcedata_dir}/",
-                        _remote_rsync_spec(pc_dest, f"{pc_root}/rawdata/sourcedata/sub-{sub_id}/"),
-                    ],
-                    line_cb=log_cb,
-                )
-
-            self._emit_progress(progress_cb, "push_pc", 0.82, "Merging participants.tsv and sessions.tsv on PC...")
-            self._merge_remote_tsv(
-                on_pc=True,
-                target_path=f"{pc_root}/rawdata/participants.tsv",
-                payload=part_payload,
-            )
-            if ses_payload is not None:
-                self._merge_remote_tsv(
-                    on_pc=True,
-                    target_path=f"{pc_root}/rawdata/sub-{sub_id}/sub-{sub_id}_sessions.tsv",
-                    payload=ses_payload,
-                )
-
-            if lesion_local is not None:
-                pc_lesion_dir = f"{pc_root}/derivatives/lesion/sub-{sub_id}/anat"
-                pc_lesion_path = f"{pc_lesion_dir}/{lesion_local.name}"
-                self._emit_progress(progress_cb, "push_pc", 0.92, "Uploading lesion mask to PC and verifying SHA-256...")
-                self.run_on_pc(f"mkdir -p {shlex.quote(pc_lesion_dir)}", timeout=30.0)
-                self._run_local_rsync(
-                    [
-                        str(lesion_local),
-                        _remote_rsync_spec(pc_dest, pc_lesion_path),
-                    ],
-                    line_cb=log_cb,
-                )
-                remote_sha = self._remote_sha256_map([pc_lesion_path], on_pc=True).get(pc_lesion_path, "")
-                if remote_sha != lesion_sha:
-                    raise RelayError(
-                        "CHECKSUM_ERROR",
-                        f"PC lesion mask SHA-256 mismatch (expected {lesion_sha[:12]}, got {remote_sha[:12]})",
-                    )
-                lesion_uploaded = True
-
-        self._emit_progress(progress_cb, "push_done", 1.0, f"Uploaded sub-{sub_id} to PC.")
+        self._emit_progress(progress_cb, "push_done", 1.0, f"Uploaded {sub} to the PC.")
         return {
-            "uploaded_to_relay": uploaded_to_relay,
+            "uploaded_to_relay": self.is_relay,
             "uploaded_to_pc": True,
-            "remote_rawdata_path": f"{pc_root}/rawdata/sub-{sub_id}",
-            "lesion_uploaded": lesion_uploaded,
+            "remote_rawdata_path": f"{pc_root}/rawdata/{sub}",
+            "lesion_uploaded": has_mask,
+            "upload_kind": kind,
+            "replaced_dirs": replaced_dirs,
         }
 
     # ------------------------------------------------------------------
@@ -1904,22 +1897,37 @@ class RelayClient:
         progress = parse_pipeline_log_progress(log_text)
         state = _reconcile_subject_state(
             is_locked=bool(raw.get("is_locked")),
-            pid_alive=bool(raw.get("pid_alive")),
             status_text=raw.get("status_text", ""),
             has_log=bool(raw.get("has_log")),
         )
         step_index = progress["step_index"]
         step_total = progress["step_total"]
         step_label = progress["step_label"]
-        if state == "DONE" and step_index < step_total:
+        if state in FINISHED_LABELS and step_index < step_total:
             step_index = step_total
-            step_label = step_label or f"{step_total}/{step_total} complete"
-        elif state == "INCOMPLETE_QC" and step_index < step_total:
-            step_index = step_total
-            step_label = step_label or f"{step_total}/{step_total} complete (incomplete QC)"
+            step_label = step_label or f"{step_total}/{step_total} {FINISHED_LABELS[state]}"
         elif state == "NOT_STARTED":
             step_index = 0
             step_label = ""
+        elif state == "RUNNING" and (progress["terminal_tag"] or not step_label):
+            # The last header is an earlier run's: this one has not logged a step yet.
+            step_index, step_label = 0, "Starting"
+        elif state == "FAILED" and progress["terminal_tag"] != "FAILED":
+            # Killed or rebooted: the script never got to write FAILED.
+            if progress["terminal_tag"] or not step_label:
+                step_index, step_label = 0, "Stopped before its first step"
+            else:
+                step_label = f"Stopped at {step_label}"
+
+        # Scans the last run has not seen: not in its plan, or stored or replaced after it started.
+        planned = raw.get("planned_sessions")
+        run_started = progress["run_started"]
+        unprocessed = [
+            info["id"]
+            for info in (raw.get("session_info") or [] if state != "NOT_STARTED" else [])
+            if (planned is not None and info["has_bold"] and info["id"] not in planned)
+            or (run_started and info["changed"] > run_started)
+        ]
 
         local_deriv = Path(self.profile["local_derivatives_dir"]).expanduser()
         report_file = local_deriv / "reports" / f"sub-{sub_id}.html"
@@ -1952,7 +1960,8 @@ class RelayClient:
             "step_index": step_index,
             "step_total": step_total,
             "step_label": step_label,
-            "pid": raw.get("pid") if (state == "RUNNING" or raw.get("pid_alive")) else None,
+            "unprocessed_sessions": unprocessed,
+            "pid": raw.get("pid") if state == "RUNNING" else None,
             "is_locked": bool(raw.get("is_locked")),
             "lesion_source": raw.get("lesion_source"),
             "lesion_volume_cm3": raw.get("lesion_volume_cm3"),
@@ -2010,6 +2019,7 @@ class RelayClient:
         reuse_qc: bool = False,
         total_threads: int | None = None,
         total_mem_mb: int | None = None,
+        allow_concurrent: bool = False,
     ) -> dict[str, Any]:
         sub_id = validate_subject_id(subject_id)
         if lesion_mode not in ("none", "auto", "reuse"):
@@ -2042,6 +2052,15 @@ class RelayClient:
             flags.append("--reuse-preproc")
         if reuse_qc:
             flags.append("--reuse-qc")
+
+        others = [s for s in self.running_subjects() if s != sub_id]
+        if others and not allow_concurrent:
+            names = ", ".join(f"sub-{s}" for s in others)
+            raise RelayError(
+                "OTHER_JOB_RUNNING",
+                f"{names} is still being processed. Starting sub-{sub_id} now runs both at once, each set up to use "
+                f"{mem_mb / 1000:.0f} GB of memory and {threads} threads.",
+            )
 
         env_parts = [
             f"PROJECT={shlex.quote(self.profile['pc_project_root'])}",
@@ -2135,47 +2154,48 @@ class RelayClient:
         if not src_mask.is_file():
             raise RelayError("NOT_FOUND", f"Reviewed lesion mask file not found: {src_mask}")
 
-        mask_filename = f"sub-{sub_id}_space-T1w_desc-reviewed_mask.nii.gz"
-        self._emit_progress(progress_cb, "lesion_hash", 0.10, f"Computing SHA-256 for {src_mask.name}...")
+        # Check everything first: the mask in place may be hours of hand editing.
+        sub = f"sub-{sub_id}"
+        pc_root = self.profile["pc_project_root"]
+        self._emit_progress(progress_cb, "lesion_check", 0.05, f"Checking {src_mask.name} against the T1w of {sub}...")
+        self._require_idle(sub_id, "Its results would mix two lesion masks. Upload the mask when the run has finished.")
+        t1w = self._run_python(True, REMOTE_T1W_HEADER_SCRIPT, [pc_root, sub])
+        if not t1w["path"]:
+            raise RelayError("NOT_FOUND", f"There is no T1w scan of {sub} on the PC to check the mask against.")
+        validate_reviewed_mask(src_mask, base64.b64decode(t1w["header"]), PurePosixPath(t1w["path"]).name)
         local_sha = _local_sha256(src_mask)
 
+        mask_filename = f"{sub}_space-T1w_desc-reviewed_mask.nii.gz"
+        rel = f"lesion/{sub}/anat/{mask_filename}"
+        into = f"lesion_replaced/{time.strftime('%Y%m%d-%H%M%S')}"
+        backups: list[str] = []
         local_deriv = Path(self.profile["local_derivatives_dir"]).expanduser()
-        local_dest = local_deriv / "lesion" / f"sub-{sub_id}" / "anat" / mask_filename
+        local_dest = local_deriv / rel
+        if local_dest.is_file() and _local_sha256(local_dest) != local_sha:
+            kept = local_deriv.parent / into / "derivatives" / rel
+            _atomic_copy_file(local_dest, kept)
+            backups.append(f"This Mac: {kept}")
         self._emit_progress(progress_cb, "lesion_local", 0.25, f"Copying reviewed mask to {local_dest}...")
         _atomic_copy_file(src_mask, local_dest)
 
-        pc_root = self.profile["pc_project_root"]
-        pc_lesion_dir = f"{pc_root}/derivatives/lesion/sub-{sub_id}/anat"
-        pc_lesion_path = f"{pc_lesion_dir}/{mask_filename}"
-        pc_dest = self.pc_target()
         relay_lesion_path = ""
-
-        if self.is_relay:
-            relay_root = self.profile["relay_root"]
-            relay_lesion_dir = f"{relay_root}/derivatives/lesion/sub-{sub_id}/anat"
-            relay_lesion_path = f"{relay_lesion_dir}/{mask_filename}"
-            relay_dest = self.relay_target()
-
-            self._emit_progress(progress_cb, "lesion_relay", 0.45, "Uploading reviewed lesion mask to relay...")
-            self.run_on_relay(f"mkdir -p {shlex.quote(relay_lesion_dir)}", timeout=30.0)
-            self._run_local_rsync(
-                [str(local_dest), _remote_rsync_spec(relay_dest, relay_lesion_path)],
-                line_cb=log_cb,
-            )
-
-            self._emit_progress(progress_cb, "lesion_pc", 0.65, "Syncing reviewed lesion mask from relay to PC...")
-            self.run_on_pc(f"mkdir -p {shlex.quote(pc_lesion_dir)}", timeout=30.0)
-            self._run_relay_to_pc_rsync(
-                [relay_lesion_path, _remote_rsync_spec(pc_dest, pc_lesion_path)],
-                line_cb=log_cb,
-            )
-        else:
-            self._emit_progress(progress_cb, "lesion_pc", 0.55, "Uploading reviewed lesion mask directly to PC...")
-            self.run_on_pc(f"mkdir -p {shlex.quote(pc_lesion_dir)}", timeout=30.0)
-            self._run_local_rsync(
-                [str(local_dest), _remote_rsync_spec(pc_dest, pc_lesion_path)],
-                line_cb=log_cb,
-            )
+        pc_lesion_path = f"{pc_root}/derivatives/{rel}"
+        for hop, (name, on_pc, root) in enumerate(self._machines()):
+            path = f"{root}/derivatives/{rel}"
+            there = self._remote_sha256_map([path], on_pc=on_pc).get(path, "")
+            if there and there != local_sha:
+                job = {"into": into, "copy": [f"derivatives/{rel}"]}
+                backups.append(f"{name}: {self._run_python(on_pc, REMOTE_SET_ASIDE_SCRIPT, [root], job)['folder']}")
+            self._emit_progress(progress_cb, "lesion_pc" if on_pc else "lesion_relay", 0.65 if on_pc else 0.45, f"Uploading reviewed lesion mask to {name}...")
+            run = self.run_on_pc if on_pc else self.run_on_relay
+            run(f"mkdir -p {shlex.quote(os.path.dirname(path))}", timeout=30.0)
+            copy = self._run_relay_to_pc_rsync if hop else self._run_local_rsync
+            target = self.pc_target() if on_pc else self.relay_target()
+            copy([relay_lesion_path if hop else str(local_dest), _remote_rsync_spec(target, path)], line_cb=log_cb)
+            if not on_pc:
+                relay_lesion_path = path
+        for line in backups:
+            self._emit_log(log_cb, f"Earlier reviewed mask kept in {line}")
 
         self._emit_progress(progress_cb, "lesion_verify", 0.80, "Verifying SHA-256 on PC...")
         remote_sha = self._remote_sha256_map([pc_lesion_path], on_pc=True).get(pc_lesion_path, "")
@@ -2200,12 +2220,14 @@ class RelayClient:
         )
         metrics_res = self.run_on_pc(metrics_cmd, timeout=180.0, line_cb=log_cb, check=False)
         metrics_updated = metrics_res.returncode == 0
+        warnings: list[str] = []
         if not metrics_updated:
-            self._emit_log(
-                log_cb,
-                f"Warning: lesion_seg.py metrics returned exit {metrics_res.returncode}: "
-                f"{(metrics_res.stderr or metrics_res.stdout).strip()}",
+            detail = (metrics_res.stderr or metrics_res.stdout).strip()
+            warnings.append(
+                f"The mask is uploaded, but its volume and QC image could not be refreshed (exit {metrics_res.returncode}), "
+                "so the ones shown still describe the previous mask." + (f" {detail.splitlines()[-1]}" if detail else "")
             )
+            self._emit_log(log_cb, f"Warning: lesion_seg.py metrics returned exit {metrics_res.returncode}: {detail}")
 
         self._emit_progress(progress_cb, "lesion_done", 1.0, "Reviewed lesion mask uploaded and verified.")
         return {
@@ -2214,334 +2236,84 @@ class RelayClient:
             "remote_path": pc_lesion_path,
             "relay_path": relay_lesion_path,
             "metrics_updated": metrics_updated,
+            "warnings": warnings,
+            "backups": backups,
         }
 
     # ------------------------------------------------------------------
     # 10. sync_results
     # ------------------------------------------------------------------
-    def _lesion_preserve_excludes(
-        self,
-        local_deriv: Path,
-        remote_deriv: str,
-        *,
-        on_pc: bool,
-        subject_id: str = "",
-        log_cb: LogCb | None = None,
-    ) -> list[str]:
-        """Compute rsync --exclude args protecting local reviewed lesion masks via SHA-256 check."""
-        lesion_root = local_deriv / "lesion"
-        if not lesion_root.is_dir():
-            return []
-
-        if subject_id:
-            candidates = [
-                (
-                    subject_id,
-                    lesion_root
-                    / f"sub-{subject_id}"
-                    / "anat"
-                    / f"sub-{subject_id}_space-T1w_desc-reviewed_mask.nii.gz",
-                )
-            ]
-        else:
-            candidates = []
-            for entry in sorted(lesion_root.iterdir()):
-                if entry.is_dir() and entry.name.startswith("sub-"):
-                    sid = entry.name[4:]
-                    if SUBJECT_ID_RE.match(sid):
-                        candidates.append(
-                            (sid, entry / "anat" / f"sub-{sid}_space-T1w_desc-reviewed_mask.nii.gz")
-                        )
-
-        existing = [(sid, path) for sid, path in candidates if path.is_file()]
-        if not existing:
-            return []
-
-        remote_paths = [
-            f"{remote_deriv}/lesion/sub-{sid}/anat/sub-{sid}_space-T1w_desc-reviewed_mask.nii.gz"
-            for sid, _ in existing
-        ]
-        remote_hashes = self._remote_sha256_map(remote_paths, on_pc=on_pc)
-
-        excludes: list[str] = []
-        for (sid, local_path), rpath in zip(existing, remote_paths):
-            local_sha = _local_sha256(local_path)
-            remote_sha = remote_hashes.get(rpath, "")
-            sub = f"sub-{sid}"
-            if local_sha and local_sha == remote_sha:
-                excludes.append(f"--exclude=lesion/{sub}/anat/{sub}_space-T1w_desc-reviewed_mask.nii.gz")
-                self._emit_log(
-                    log_cb,
-                    f"[reviewed match] {sub}: local and remote reviewed masks match ({local_sha[:12]})",
-                )
-            else:
-                excludes.extend(
-                    [
-                        f"--exclude=lesion/{sub}/anat/*_desc-reviewed_*",
-                        f"--exclude=lesion/{sub}/anat/*_desc-lesion_qc.png",
-                        f"--exclude=lesion/{sub}/surf/*_desc-lesion_mask.func.gii",
-                    ]
-                )
-                self._emit_log(
-                    log_cb,
-                    f"[preserve] {sub}: keeping local reviewed lesion mask and review derivatives",
-                )
-        return excludes
-
-    def _sync_derivatives_via_rsync(
-        self,
-        *,
-        remote_target: str,
-        remote_deriv: str,
-        local_deriv: Path,
-        on_pc: bool,
-        subject_id: str,
-        progress_cb: ProgressCb | None,
-        log_cb: LogCb | None,
-    ) -> None:
-        local_deriv.mkdir(parents=True, exist_ok=True)
-        lesion_excludes = self._lesion_preserve_excludes(
-            local_deriv,
-            remote_deriv,
-            on_pc=on_pc,
-            subject_id=subject_id,
-            log_cb=log_cb,
-        )
-
-        # Query existing remote directories first so absent trees never fail rsync
-        # and both subject-scoped and full syncs apply lightweight per-tree filters.
-        probe_args = [remote_deriv, subject_id] if subject_id else [remote_deriv]
-        if on_pc:
-            probe_res = self._run_python_on_pc(REMOTE_LIST_DERIV_DIRS_SCRIPT, probe_args, timeout=30.0)
-        else:
-            probe_res = self._run_python_on_relay(REMOTE_LIST_DERIV_DIRS_SCRIPT, probe_args, timeout=30.0)
-        probe = json.loads(probe_res.stdout)
-        avail_dirs = set(probe.get("dirs") or [])
-        fs_dirs = list(probe.get("fs_dirs") or [])
-        subjects = [subject_id] if subject_id else list(probe.get("subjects") or [])
-
-        steps: list[tuple[str, list[str]]] = []
-        if "reports" in avail_dirs:
-            (local_deriv / "reports").mkdir(parents=True, exist_ok=True)
-            steps.append(
-                (
-                    "reports",
-                    [
-                        "--update",
-                        "--exclude=.DS_Store",
-                        "--exclude=*.tmp*",
-                        _remote_rsync_spec(remote_target, f"{remote_deriv}/reports/"),
-                        f"{local_deriv}/reports/",
-                    ],
-                )
-            )
-        if "firstlevel" in avail_dirs:
-            (local_deriv / "firstlevel").mkdir(parents=True, exist_ok=True)
-            steps.append(
-                (
-                    "firstlevel (cohort TSVs)",
-                    [
-                        "--update",
-                        "--include=/*.tsv",
-                        "--exclude=/*",
-                        _remote_rsync_spec(remote_target, f"{remote_deriv}/firstlevel/"),
-                        f"{local_deriv}/firstlevel/",
-                    ],
-                )
-            )
-        if "fmriprep" in avail_dirs:
-            (local_deriv / "fmriprep").mkdir(parents=True, exist_ok=True)
-            fmriprep_top_filters = ["--include=/dataset_description.json"]
-            if subject_id:
-                sub = f"sub-{subject_id}"
-                fmriprep_top_filters.extend([f"--include=/{sub}.html", f"--include=/{sub}_*.html"])
-            else:
-                fmriprep_top_filters.append("--include=/sub-*.html")
-            fmriprep_top_filters.append("--exclude=/*")
-            steps.append(
-                (
-                    "fmriprep (HTML + metadata)",
-                    [
-                        "--update",
-                        *fmriprep_top_filters,
-                        _remote_rsync_spec(remote_target, f"{remote_deriv}/fmriprep/"),
-                        f"{local_deriv}/fmriprep/",
-                    ],
-                )
-            )
-        if "mriqc" in avail_dirs:
-            (local_deriv / "mriqc").mkdir(parents=True, exist_ok=True)
-            mriqc_top_filters = [
-                "--include=/dataset_description.json",
-                "--include=/group_*.html",
-                "--include=/group_*.tsv",
-            ]
-            if subject_id:
-                sub = f"sub-{subject_id}"
-                mriqc_top_filters.extend([f"--include=/{sub}.html", f"--include=/{sub}_*.html"])
-            else:
-                mriqc_top_filters.append("--include=/sub-*.html")
-            mriqc_top_filters.append("--exclude=/*")
-            steps.append(
-                (
-                    "mriqc (HTML + cohort)",
-                    [
-                        "--update",
-                        *mriqc_top_filters,
-                        _remote_rsync_spec(remote_target, f"{remote_deriv}/mriqc/"),
-                        f"{local_deriv}/mriqc/",
-                    ],
-                )
-            )
-
-        tree_filters: tuple[tuple[str, tuple[str, ...]], ...] = (
-            ("fmriprep", FMRIPREP_SUB_FILTERS),
-            ("firstlevel", FIRSTLEVEL_SUB_FILTERS),
-            ("rest", REST_SUB_FILTERS),
-            ("surface", SURFACE_SUB_FILTERS),
-            ("validation", VALIDATION_SUB_FILTERS),
-            ("mriqc", MRIQC_SUB_FILTERS),
-        )
-
-        for sid in subjects:
-            sub = f"sub-{sid}"
-            for tree, filters in tree_filters:
-                rel = f"{tree}/{sub}"
-                if rel in avail_dirs:
-                    (local_deriv / tree / sub).mkdir(parents=True, exist_ok=True)
-                    steps.append(
-                        (
-                            rel,
-                            [
-                                "--update",
-                                *filters,
-                                _remote_rsync_spec(remote_target, f"{remote_deriv}/{rel}/"),
-                                f"{local_deriv}/{rel}/",
-                            ],
-                        )
-                    )
-
-            if f"lesion/{sub}" in avail_dirs:
-                sub_lesion_prefix = f"--exclude=lesion/{sub}/"
-                sub_lesion_excludes = [
-                    "--exclude=" + ex[len(sub_lesion_prefix) :]
-                    for ex in lesion_excludes
-                    if ex.startswith(sub_lesion_prefix)
-                ]
-                (local_deriv / "lesion" / sub).mkdir(parents=True, exist_ok=True)
-                steps.append(
-                    (
-                        f"lesion/{sub}",
-                        [
-                            "--update",
-                            "--exclude=.DS_Store",
-                            "--exclude=*.tmp*",
-                            *sub_lesion_excludes,
-                            _remote_rsync_spec(remote_target, f"{remote_deriv}/lesion/{sub}/"),
-                            f"{local_deriv}/lesion/{sub}/",
-                        ],
-                    )
-                )
-
-        for fs_dir in fs_dirs:
-            dst_fs = local_deriv / "fmriprep" / "sourcedata" / "freesurfer" / fs_dir
-            dst_fs.mkdir(parents=True, exist_ok=True)
-            steps.append(
-                (
-                    f"freesurfer/{fs_dir}",
-                    [
-                        "--update",
-                        *FREESURFER_SUB_FILTERS,
-                        _remote_rsync_spec(
-                            remote_target,
-                            f"{remote_deriv}/fmriprep/sourcedata/freesurfer/{fs_dir}/",
-                        ),
-                        f"{dst_fs}/",
-                    ],
-                )
-            )
-
-        total = max(1, len(steps))
-        for idx, (label, args) in enumerate(steps, start=1):
-            frac = 0.55 + 0.42 * (idx / total)
-            self._emit_progress(progress_cb, "sync_local", frac, f"Syncing {label} to local machine...")
-            self._run_local_rsync(args, line_cb=log_cb)
+    def _sync_report(self, res: CommandResult, where: str, report: dict[str, Any]) -> None:
+        """Fail on a failed sync_from_pc.sh, or add what it kept, replaced and warned about to the report."""
+        if res.returncode != 0:
+            errors = [line for line in (res.stderr + "\n" + res.stdout).splitlines() if line.startswith("ERROR")]
+            why = errors[0] if errors else f"sync_from_pc.sh failed (exit {res.returncode})"
+            raise RelayError("RSYNC_ERROR", f"{where}: {why}", (res.stderr or res.stdout).strip())
+        for line in dict.fromkeys(res.stdout.splitlines()):
+            if line.startswith("WARNING: "):
+                report["warnings"].append(f"{where}: {line[9:]}")
+            elif line.startswith("Backup folder: "):
+                report["backup_dir"] = line[len("Backup folder: "):]
+        totals = re.search(r"^Totals: \d+ new, (\d+) replaced, (\d+) kept", res.stdout, re.M)
+        report["replaced"], report["kept_newer"] = (int(totals[1]), int(totals[2])) if totals else (0, 0)
 
     def sync_results(
         self,
         subject_id: str = "",
         progress_cb: ProgressCb | None = None,
         log_cb: LogCb | None = None,
+        *,
+        allow_running: bool = False,
     ) -> dict[str, Any]:
         sub_id = validate_subject_id(subject_id) if subject_id else ""
         local_deriv = Path(self.profile["local_derivatives_dir"]).expanduser()
+        busy = [s for s in self.running_subjects() if sub_id in ("", s)]
+        if busy and not allow_running:
+            raise RelayError(
+                "SUBJECT_RUNNING",
+                f"{', '.join(f'sub-{s}' for s in busy)} is being processed, so its results are being rewritten. "
+                "Syncing now can copy tables and maps from two different runs.",
+            )
         local_deriv.mkdir(parents=True, exist_ok=True)
-        synced_to_relay = False
+        report: dict[str, Any] = {"warnings": [], "backup_dir": "", "replaced": 0, "kept_newer": 0}
+        script_args = ["--no-delete", *([sub_id] if sub_id else [])]
+        env = {
+            "PC_HOST": self.profile.get("pc_direct_host") or self.profile.get("pc_host", ""),
+            "PC_USER": self.profile.get("pc_user", ""),
+            "PC_DERIV": f"{self.profile['pc_project_root']}/derivatives",
+        }
 
         if self.is_relay:
-            # Step 1: Mac mini pulls from PC via sync_from_pc.sh --no-delete
+            # Step 1: Mac mini pulls from PC. An older copy of the script there would overwrite newer files.
             self._emit_progress(progress_cb, "sync_relay", 0.10, "Syncing derivatives from PC to Mac mini relay...")
-            env_parts = [
-                f"PC_HOST={shlex.quote(self.profile['pc_host'])}",
-                f"PC_DERIV={shlex.quote(self.profile['pc_project_root'] + '/derivatives')}",
-                f"LOCAL_PROJECT={shlex.quote(self.profile['relay_root'])}",
-            ]
-            if self.profile.get("pc_user"):
-                env_parts.insert(1, f"PC_USER={shlex.quote(self.profile['pc_user'])}")
-            cmd_parts = [
-                shlex.quote(f"{self.profile['relay_code_dir']}/sync_from_pc.sh"),
-                "--no-delete",
-            ]
-            if sub_id:
-                cmd_parts.append(shlex.quote(sub_id))
-            relay_sync_cmd = " ".join(env_parts + cmd_parts)
-            self.run_on_relay(relay_sync_cmd, timeout=1800.0, line_cb=log_cb)
-            synced_to_relay = True
-
-            # Step 2: MBP pulls from Mac mini relay
-            self._emit_progress(progress_cb, "sync_local", 0.52, "Syncing derivatives from relay to local machine...")
-            self._sync_derivatives_via_rsync(
-                remote_target=self.relay_target(),
-                remote_deriv=f"{self.profile['relay_root']}/derivatives",
-                local_deriv=local_deriv,
-                on_pc=False,
-                subject_id=sub_id,
-                progress_cb=progress_cb,
-                log_cb=log_cb,
+            script = shlex.quote(f"{self.profile['relay_code_dir']}/sync_from_pc.sh")
+            outdated = (
+                f"ERROR: {self.profile['relay_code_dir']}/sync_from_pc.sh on the Mac mini is missing or an older version "
+                "that can overwrite newer files. Update the repository there."
             )
-        else:
-            # Direct mode: prefer local code/sync_from_pc.sh --no-delete when local_deriv ends with /derivatives
-            local_sync_script = Path(__file__).resolve().parents[2] / "code" / "sync_from_pc.sh"
-            if local_deriv.name == "derivatives" and local_sync_script.is_file():
-                self._emit_progress(progress_cb, "sync_local", 0.25, "Running sync_from_pc.sh directly from PC...")
-                sync_env = {
-                    "PC_HOST": self.profile.get("pc_direct_host") or self.profile.get("pc_host", ""),
-                    "PC_DERIV": f"{self.profile['pc_project_root']}/derivatives",
-                    "LOCAL_PROJECT": str(local_deriv.parent),
-                }
-                if self.profile.get("pc_user"):
-                    sync_env["PC_USER"] = self.profile["pc_user"]
-                argv = [str(local_sync_script), "--no-delete"]
-                if sub_id:
-                    argv.append(sub_id)
-                res = self._runner(argv, timeout=1800.0, line_cb=log_cb, env=sync_env)
-                if res.returncode != 0:
-                    raise RelayError(
-                        "RSYNC_ERROR",
-                        f"sync_from_pc.sh failed (exit {res.returncode})",
-                        (res.stderr or res.stdout).strip(),
-                    )
-            else:
-                self._emit_progress(progress_cb, "sync_local", 0.25, "Syncing derivatives directly from PC...")
-                self._sync_derivatives_via_rsync(
-                    remote_target=self.pc_target(),
-                    remote_deriv=f"{self.profile['pc_project_root']}/derivatives",
-                    local_deriv=local_deriv,
-                    on_pc=True,
-                    subject_id=sub_id,
-                    progress_cb=progress_cb,
-                    log_cb=log_cb,
-                )
+            env.update(PC_HOST=self.profile["pc_host"], LOCAL_PROJECT=self.profile["relay_root"])
+            settings = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items() if v)
+            res = self.run_on_relay(
+                f"grep -qs sync_backups {script} || {{ echo {shlex.quote(outdated)} >&2; exit 4; }}; "
+                f"{settings} {script} {shlex.join(script_args)}",
+                timeout=TRANSFER_TIMEOUT_S,
+                line_cb=log_cb,
+                check=False,
+            )
+            self._sync_report(res, "Mac mini", report)
+            # Step 2 pulls from the Mac mini, which now holds the PC's derivatives.
+            env = {
+                "PC_HOST": self.relay_target(),
+                "PC_USER": "",
+                "PC_DERIV": f"{self.profile['relay_root']}/derivatives",
+                "SOURCE_NAME": "the Mac mini",
+            }
+
+        self._emit_progress(progress_cb, "sync_local", 0.52, "Syncing derivatives to this Mac...")
+        # Use the same ssh settings as every other call here, also for hosts given as an IP address.
+        env.update(LOCAL_PROJECT=str(local_deriv.parent), LOCAL_DERIV=str(local_deriv), SSH_USE_CONFIG="1")
+        res = self._runner(["/bin/bash", str(_sync_script()), *script_args], timeout=TRANSFER_TIMEOUT_S, line_cb=log_cb, env=env)
+        self._sync_report(res, "This Mac", report)
 
         if sub_id:
             rep = local_deriv / "reports" / f"sub-{sub_id}.html"
@@ -2562,8 +2334,9 @@ class RelayClient:
 
         self._emit_progress(progress_cb, "sync_done", 1.0, "Sync complete.")
         return {
-            "synced_to_relay": synced_to_relay,
+            "synced_to_relay": self.is_relay,
             "synced_to_local": True,
+            **report,
             "local_derivatives_dir": str(local_deriv),
             "local_report_path": local_report_path,
             "local_viewer_path": local_viewer_path,

@@ -73,6 +73,8 @@ chmod +x "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 
 rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
     "${ENGINE_SRC_DIR}/" "${APP_BUNDLE}/Contents/Resources/engine/"
+# The engine syncs results to this Mac with the same script the relay uses.
+cp -p "${PIPELINE_DIR}/../code/sync_from_pc.sh" "${APP_BUNDLE}/Contents/Resources/engine/"
 
 cat > "${APP_BUNDLE}/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

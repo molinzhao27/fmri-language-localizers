@@ -164,6 +164,12 @@ private struct SubjectListRow: View {
                         .foregroundStyle(.purple)
                 }
 
+                if !subject.unprocessedSessions.isEmpty {
+                    Label("Needs processing", systemImage: "exclamationmark.arrow.circlepath")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+
                 Spacer()
 
                 if subject.localDerivativesSynced {
@@ -183,12 +189,14 @@ private struct SubjectListRow: View {
 struct SubjectStatusPill: View {
     let subject: SubjectStatus
 
-    private var label: String {
+    var label: String {
         switch subject.state {
         case "RUNNING":
             return "Running \(subject.stepIndex)/\(subject.stepTotal)"
         case "DONE":
             return "Done"
+        case "DONE_REVIEW":
+            return "Complete (review failed checks)"
         case "INCOMPLETE_QC":
             return "Incomplete QC"
         case "FAILED":
@@ -200,11 +208,11 @@ struct SubjectStatusPill: View {
         }
     }
 
-    private var color: Color {
+    var color: Color {
         switch subject.state {
         case "RUNNING": .blue
         case "DONE": .green
-        case "INCOMPLETE_QC": .orange
+        case "DONE_REVIEW", "INCOMPLETE_QC": .orange
         case "FAILED": .red
         default: .secondary
         }
@@ -239,6 +247,7 @@ private struct ParticipantDetailView: View {
             VStack(alignment: .leading, spacing: 18) {
                 headerCard
                 pipelineProgressCard
+                if !state.dashboardLogs.isEmpty { transferLogCard }
                 lesionReviewCard
                 remotePlanCard
                 liveLogCard
@@ -286,6 +295,15 @@ private struct ParticipantDetailView: View {
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                    if !subject.unprocessedSessions.isEmpty {
+                        Label(
+                            "Added or replaced since the last run: \(subject.unprocessedSessions.map { "ses-\($0)" }.joined(separator: ", ")). Re-run to process.",
+                            systemImage: "exclamationmark.arrow.circlepath"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
 
                     if !subject.note.isEmpty {
                         Text(subject.note)
@@ -427,7 +445,7 @@ private struct ParticipantDetailView: View {
     }
 
     private func stepVisualState(stepNumber: Int) -> VisualStepState {
-        if subject.state == "DONE" {
+        if subject.isFinished {
             return .done
         }
         if subject.state == "NOT_STARTED" || subject.stepIndex <= 0 {
@@ -442,6 +460,24 @@ private struct ParticipantDetailView: View {
             return .done
         }
         return .pending
+    }
+
+    // MARK: Last Sync or Mask Upload
+
+    private var transferLogCard: some View {
+        GroupBox {
+            ScrollView {
+                Text(state.dashboardLogs.joined(separator: "\n"))
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .frame(maxHeight: 160)
+        } label: {
+            Label("Last Transfer: Files Kept, Replaced and Backed Up", systemImage: "arrow.down.doc")
+                .font(.headline)
+        }
     }
 
     // MARK: Lesion Review Card
@@ -497,7 +533,8 @@ private struct ParticipantDetailView: View {
                     Label("Re-run with Reviewed Lesion (--reuse-lesion)", systemImage: "arrow.clockwise.circle.fill")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(subject.state == "RUNNING" || state.isMutatingJob || subject.lesionSource == "none")
+                .disabled(subject.state == "RUNNING" || state.isMutatingJob || subject.lesionSource != "reviewed")
+                .help(subject.lesionSource == "reviewed" ? "" : "Upload a reviewed mask first")
             }
             .padding(8)
         } label: {
@@ -707,6 +744,14 @@ private struct RerunOptionsSheet: View {
                     ForEach(LesionMode.allCases) { mode in
                         Text(mode.title).tag(mode)
                     }
+                }
+                if lesionMode == .reuse && subject.lesionSource != "reviewed" {
+                    Label(
+                        subject.lesionSource == "none" ? "There is no stored lesion mask to reuse." : "The stored lesion mask has not been reviewed.",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
                 }
 
                 Toggle("Fast Mode (Volume-only, skip FreeSurfer & rest, ~1h)", isOn: $fast)

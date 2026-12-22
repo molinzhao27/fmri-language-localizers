@@ -39,16 +39,28 @@ Native macOS (Swift 6 / SwiftUI, macOS 14+) companion app for ingesting raw MRI 
 
 2. **New Participant (`Cmd+N`)**
    - **Step 1 (Input & Metadata):** Drop DICOM folders/ZIPs + Stim-PC behavioral folder (or a pre-BIDSified folder), optional reviewed lesion mask `.nii.gz`, and enter participant metadata.
-   - **Step 2 (Review Series & Matching):** Review auto-classified modalities, tasks, runs, clock-matched behavioral events, and PEPOLAR/SyN fieldmap pairing. Edits automatically revalidate BIDS paths and preflight checks.
-   - **Step 3 (Stage, Relay & Launch):** Choose stroke lesion mode (`Auto nnU-Net`, `Reuse Reviewed`, or `Off`) and Full vs. Fast processing, then stage locally, relay to `molinpc`, verify `preprocess.py --plan`, and launch `process_subject.sh`.
+   - **Step 2 (Review Series & Matching):** Review auto-classified modalities, tasks, runs, clock-matched behavioral events, and PEPOLAR/SyN fieldmap pairing. Edits automatically revalidate BIDS paths and preflight checks. Each doubtful match or identity conflict blocks staging until it is corrected or confirmed on its own.
+   - **Step 3 (Stage, Relay & Launch):** Choose stroke lesion mode (`Auto nnU-Net`, `Reuse Reviewed`, or `Off`) and Full vs. Fast processing, then stage locally, relay to `molinpc`, verify `preprocess.py plan`, and launch `process_subject.sh`.
+   - Changing the scans, behavior folder, subject or session after an inspection discards it: steps 2 and 3 stay closed until you inspect again.
 
 3. **Participants & Jobs (`Cmd+R`)**
    - Track all subjects on the active profile with live 7-stage progress, auto-refresh polling while jobs are `RUNNING`, and live log tailing.
    - Upload a reviewed lesion mask (`--reuse-lesion`) and trigger one-click re-runs.
+   - A subject with scans the last run has not seen is marked as needing processing. `DONE_REVIEW` (orange) is a finished run whose output checks failed.
    - Sync derivatives/reports back to the MacBook and launch **Open Report**, **Open in fMRIViewer** (with `FMRI_DERIVATIVES` set to the profile's local derivatives directory), or **Finder**.
+
+## What is never overwritten silently
+
+- **Scans:** an upload only adds files. It asks before adding a session to an existing ID, and before replacing a stored session, naming the ID, the session and how many files differ. A replaced session is moved to `rawdata_replaced/<timestamp>/` below the project root on the Mac mini and the PC. An upload that was cut off simply continues. Nothing is uploaded while the subject is being processed.
+- **Reviewed lesion masks:** checked against the subject's T1w first (complete `.nii.gz`, 3D, 0/1, not empty, same grid). The earlier mask is kept in `lesion_replaced/<timestamp>/` on all three machines.
+- **Results on this Mac:** local files newer than the synced ones are kept, and replaced ones are saved in `sync_backups/<timestamp>/` next to the derivatives folder. The app lists what was kept and warns when a folder now mixes two versions.
+
+These folders are never cleaned up automatically. Delete them yourself once you no longer need them.
 
 ## Troubleshooting
 
+- **"sync_from_pc.sh ... is an older version":** update the repository on the Mac mini. The older script could overwrite newer files, so the app does not run it.
+- **"must be a full path":** remote paths in a profile start with `/`; `~` is not expanded.
 - **Engine not found:** Ensure `pipeline/engine/worker.py` is bundled (rebuild via `./scripts/build_app.sh`) or set `FMRIPIPELINE_ROOT=/path/to/fmri/pipeline` when launching from the terminal.
 - **Python interpreter override:** Set `FMRIPIPELINE_PYTHON=/path/to/python3` if you do not use `pipeline/.venv/bin/python`.
 - **IPC Contract:** See [docs/engine_contract.md](docs/engine_contract.md) for the exact newline-delimited JSON protocol between `WorkerClient.swift` and `engine/worker.py`.

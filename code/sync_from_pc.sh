@@ -11,8 +11,9 @@
 #   PC_USER          SSH username for direct IP connections, or explicit override on hostnames (default: $USER)
 #   PC_DERIV         Remote derivatives root (default: /mnt/bigd/fMRI/derivatives)
 #   LOCAL_PROJECT    Local fMRI project root (default: repo root containing code/)
-#   SYNC_MAX_DELETE  Max automatic deletions per tree without explicit --delete in
-#                    non-interactive mode (default: 5)
+#   LOCAL_DERIV      Local derivatives folder (default: $LOCAL_PROJECT/derivatives)
+#   SOURCE_NAME      What to call the source in messages (default: "the PC")
+#   SSH_USE_CONFIG   1 = read ~/.ssh/config even when PC_HOST is an IP address
 
 set -euo pipefail
 
@@ -26,29 +27,29 @@ coverage and BOLD signal ratios) plus all HTML reports, check figures, MRIQC pag
 and offline 3D viewers from molinpc into derivatives/. Excludes rawdata, 4D BOLD
 time series, *_space-* volumes, firstlevel/*/estimates/, and runs.npz.
 
-Mirror deletion safety:
-  - In interactive terminal sessions, mirror deletion (--delete) is OFF by
-    default so local work (such as locally expanded FC maps) cannot be wiped
-    accidentally. Pass --delete to remove stale included files in firstlevel,
-    rest, surface, and validation (or --dry-run --delete to preview).
-  - In non-interactive runs without --delete or --no-delete, mirror deletion is
-    pre-flight checked and aborted if a tree would delete more than
-    SYNC_MAX_DELETE files (default: 5). Pass --delete to confirm or --no-delete
-    to sync additively.
-  - Stroke lesion outputs (derivatives/lesion/sub-*/) are always synced without
-    --delete using --update. When a local desc-reviewed_mask.nii.gz exists, its
-    SHA-256 is compared against the remote copy over SSH: if they match,
-    PC-computed review metrics, QC PNG, and surface projections sync cleanly;
-    otherwise all local review files are preserved.
+What a sync may change here:
+  - A local file newer than the PC copy is never overwritten; it is listed as kept.
+    To take the PC version, move the local file away and sync again.
+  - A local file that is replaced is first saved under
+    <project>/sync_backups/<timestamp>/ (outside derivatives/, never pruned).
+  - Files and trees that exist only here are listed and left alone. With --delete,
+    those in firstlevel, rest, surface and validation are moved to the same backup
+    folder. Without --delete nothing is ever removed, in a terminal or in a script.
+  - A tree that ends up holding files from different runs (say, a kept summary table
+    beside replaced maps) is reported with a WARNING.
+  - Stroke lesion outputs (derivatives/lesion/sub-*/) are never deleted. When a local
+    desc-reviewed_mask.nii.gz exists, its SHA-256 is compared against the remote copy
+    over SSH: if they match, PC-computed review metrics, QC PNG, and surface
+    projections sync cleanly; otherwise all local review files are preserved.
 
 Arguments:
-  SUBJECT      Optional participant label(s) such as SUB01 or sub-SUB01.
-               When omitted, syncs all subjects present on the remote host.
+  SUBJECT      Optional participant label(s) such as SUB01 or sub-SUB01. A label the
+               PC does not have is an error. When omitted, syncs all subjects.
   -n, --dry-run
                Show what would be transferred and deleted without writing files.
-  --delete     Enable mirror deletion of stale included files in firstlevel,
-               rest, surface, and validation.
-  --no-delete  Disable mirror deletion completely (additive sync only).
+  --delete     Move local files the PC no longer has (firstlevel, rest, surface,
+               validation) into the backup folder.
+  --no-delete  The default; accepted for older callers.
   -h, --help   Show this help message.
 
 Environment:
@@ -56,8 +57,9 @@ Environment:
   PC_USER          Remote SSH user for direct IPs, or explicit override on hostnames (default: $USER)
   PC_DERIV         Remote derivatives path (default: /mnt/bigd/fMRI/derivatives)
   LOCAL_PROJECT    Local project root (default: parent of code/)
-  SYNC_MAX_DELETE  Max automatic deletions per tree without --delete in
-                   non-interactive mode (default: 5)
+  LOCAL_DERIV      Local derivatives folder (default: LOCAL_PROJECT/derivatives)
+  SOURCE_NAME      What to call the source in messages (default: "the PC")
+  SSH_USE_CONFIG   1 = read ~/.ssh/config even when PC_HOST is an IP address
 EOF
 }
 
@@ -109,29 +111,10 @@ while (($# > 0)); do
   esac
 done
 
-SYNC_MAX_DELETE="${SYNC_MAX_DELETE:-5}"
-if [[ ! "$SYNC_MAX_DELETE" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: SYNC_MAX_DELETE must be a non-negative integer, got: $SYNC_MAX_DELETE" >&2
-  exit 2
-fi
-
+# Removal needs an explicit --delete, however the script is started.
+DO_DELETE=0
 if [[ "$DELETE_OPT" == "yes" ]]; then
   DO_DELETE=1
-  DELETE_EXPLICIT=1
-elif [[ "$DELETE_OPT" == "no" ]]; then
-  DO_DELETE=0
-  DELETE_EXPLICIT=0
-elif [[ -t 1 ]]; then
-  DO_DELETE=0
-  DELETE_EXPLICIT=0
-else
-  DO_DELETE=1
-  DELETE_EXPLICIT=0
-fi
-
-MIRROR_DELETE_ARGS=()
-if ((DO_DELETE)); then
-  MIRROR_DELETE_ARGS=(--delete)
 fi
 
 sh_quote() {
@@ -151,7 +134,11 @@ local_sha256() {
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCAL_ROOT="${LOCAL_PROJECT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
-LOCAL_DERIV="${LOCAL_ROOT}/derivatives"
+LOCAL_DERIV="${LOCAL_DERIV:-${LOCAL_ROOT}/derivatives}"
+SOURCE_NAME="${SOURCE_NAME:-the PC}"
+BACKUP_ROOT="${LOCAL_ROOT}/sync_backups"
+BACKUP_DIR="${BACKUP_ROOT}/$(date +%Y%m%d-%H%M%S)"
+while [[ -e "$BACKUP_DIR" ]]; do BACKUP_DIR+="b"; done
 REMOTE_DERIV="${PC_DERIV:-/mnt/bigd/fMRI/derivatives}"
 REMOTE_DERIV_Q="$(sh_quote "$REMOTE_DERIV")"
 PC_USER_EXPLICIT=0
@@ -200,15 +187,15 @@ else
 fi
 
 # Single private 0700 runtime directory for SSH ControlPath (short path for macOS 104-byte limit),
-# remote path manifest, and dry-run stand-in destination.
+# remote path manifest, and an empty stand-in for a folder that does not exist.
 SYNC_TMPDIR="$(mktemp -d /tmp/fmri_sync.XXXXXX)"
 chmod 700 "$SYNC_TMPDIR"
 CTRL_SOCK="${SYNC_TMPDIR}/s"
 EXISTING_PATHS_FILE="${SYNC_TMPDIR}/paths"
-DRY_EMPTY_DIR="${SYNC_TMPDIR}/empty"
-if ((DRY_RUN)); then
-  mkdir -p "$DRY_EMPTY_DIR"
-fi
+EMPTY_DIR="${SYNC_TMPDIR}/empty"
+mkdir -p "$EMPTY_DIR"
+# openrsync puts --backup-dir unquoted into the remote command, so hand it a path without special characters.
+ln -s "$BACKUP_DIR" "${SYNC_TMPDIR}/backup"
 
 cleanup() {
   trap - EXIT INT TERM
@@ -218,13 +205,17 @@ cleanup() {
   if [[ -n "${SYNC_TMPDIR:-}" && -d "$SYNC_TMPDIR" ]]; then
     rm -rf "$SYNC_TMPDIR"
   fi
+  if ((!DRY_RUN)) && [[ -d "$BACKUP_DIR" ]]; then
+    find "$BACKUP_DIR" -depth -type d -empty -delete
+    rmdir "$BACKUP_ROOT" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 SSH_COMMON_ARGS=("${SSH_BASE_OPTS[@]}")
-if ((SSH_USE_NULL_CFG)); then
+if ((SSH_USE_NULL_CFG)) && [[ "${SSH_USE_CONFIG:-0}" != "1" ]]; then
   SSH_COMMON_ARGS=(-F /dev/null "${SSH_COMMON_ARGS[@]}")
 fi
 SSH_COMMON_ARGS+=(-o "ControlPath=${CTRL_SOCK}" -o ControlMaster=auto -o ControlPersist=60)
@@ -256,10 +247,13 @@ else
   RSYNC_STATS_FLAG="--stats"
 fi
 
-RSYNC_BASE=(-a "$RSYNC_STATS_FLAG" --prune-empty-dirs -e "$RSYNC_RSH")
-if ((DRY_RUN)); then
-  RSYNC_BASE+=(--dry-run --itemize-changes)
+# openrsync and rsync before 3.2.4 let the remote shell split the path, so quote one that needs it.
+REMOTE_RSYNC="$REMOTE_DERIV"
+if [[ ! "$REMOTE_DERIV" =~ ^[A-Za-z0-9_./-]+$ && "$RSYNC_HELP_OUT" != *"--old-args"* ]]; then
+  REMOTE_RSYNC="$REMOTE_DERIV_Q"
 fi
+
+RSYNC_BASE=(-a "$RSYNC_STATS_FLAG" --itemize-changes -e "$RSYNC_RSH")
 
 ensure_dir() {
   if ((!DRY_RUN)); then
@@ -267,95 +261,153 @@ ensure_dir() {
   fi
 }
 
-# Wrapper around rsync that prints a compact per-step file/size summary
-run_rsync() {
-  local label="$1"
-  shift
-  local args=("$@")
-  local last_idx=$((${#args[@]} - 1))
-  local dest="${args[$last_idx]}"
-  if ((DRY_RUN)) && [[ ! -d "$dest" ]]; then
-    args[$last_idx]="${DRY_EMPTY_DIR}/"
-  fi
+WARNINGS=()
+warn() {
+  echo "WARNING: $1"
+  WARNINGS+=("$1")
+}
 
-  local has_delete=0 arg
-  for arg in "${args[@]}"; do
-    if [[ "$arg" == "--delete" ]]; then
-      has_delete=1
-      break
-    fi
-  done
-  if ((has_delete && !DRY_RUN && !DELETE_EXPLICIT)); then
-    local pre_args=("${args[@]}")
-    if [[ ! -d "$dest" ]]; then
-      mkdir -p "$DRY_EMPTY_DIR"
-      pre_args[$last_idx]="${DRY_EMPTY_DIR}/"
-    fi
-    local pre_out pre_rc=0
-    pre_out="$("$RSYNC_BIN" "${RSYNC_BASE[@]}" --dry-run --itemize-changes "${pre_args[@]}" 2>&1)" || pre_rc=$?
-    if ((pre_rc != 0)); then
-      echo "ERROR: rsync pre-flight failed during [${label}] (exit ${pre_rc}):" >&2
-      echo "$pre_out" >&2
-      return "$pre_rc"
-    fi
-    local pre_del
-    pre_del="$(printf '%s\n' "$pre_out" | grep -c '^\*deleting' || true)"
-    if ((${pre_del:-0} > SYNC_MAX_DELETE)); then
-      echo "ERROR: [${label}] would delete ${pre_del} local file(s) (exceeds automatic safety limit of ${SYNC_MAX_DELETE} without explicit --delete):" >&2
-      printf '%s\n' "$pre_out" | grep '^\*deleting' >&2 || true
-      echo "Re-run with --dry-run --delete to review, --delete to confirm deletions, or --no-delete to sync without deleting." >&2
-      return 1
-    fi
-  fi
-
-  local out rc=0
-  out="$("$RSYNC_BIN" "${RSYNC_BASE[@]}" "${args[@]}" 2>&1)" || rc=$?
-  if ((rc != 0)); then
-    echo "ERROR: rsync failed during [${label}] (exit ${rc}):" >&2
-    echo "$out" >&2
-    return "$rc"
-  fi
-  if ((DRY_RUN)); then
-    local n_cand n_del del_lines other_lines n_other
-    n_cand="$(printf '%s\n' "$out" | grep -c '^>f' || true)"
-    n_del="$(printf '%s\n' "$out" | grep -c '^\*deleting' || true)"
-    printf '  %-28s would transfer %s file(s), would delete %s file(s)\n' \
-      "${label}:" "${n_cand:-0}" "${n_del:-0}"
-    del_lines="$(printf '%s\n' "$out" | grep '^\*deleting' || true)"
-    if [[ -n "$del_lines" ]]; then
-      printf '%s\n' "$del_lines"
-    fi
-    other_lines="$(printf '%s\n' "$out" | awk '/^[<>ch.*]/ && !/^\*deleting/' || true)"
-    if [[ -n "$other_lines" ]]; then
-      n_other="$(printf '%s\n' "$other_lines" | wc -l | tr -d ' ')"
-      printf '%s\n' "$other_lines" | awk 'NR <= 40 { print }'
-      if ((n_other > 40)); then
-        printf '  ... and %d more\n' "$((n_other - 40))"
-      fi
-    fi
-    return 0
-  fi
-  local summary
-  summary="$(printf '%s\n' "$out" | grep -E 'Number of (regular )?files transferred:|Total transferred file size:' || true)"
-  if [[ -n "$summary" ]]; then
-    local n_files bytes
-    n_files="$(printf '%s\n' "$summary" | awk '/Number of (regular )?files transferred:/ {print $NF; exit}')"
-    bytes="$(printf '%s\n' "$summary" | awk '/Total transferred file size:/ {print $5, $6; exit}')"
-    printf '  %-28s transferred %s file(s) (%s)\n' "${label}:" "${n_files:-0}" "${bytes:-0 bytes}"
-  else
-    printf '  %-28s ok\n' "${label}:"
+# Print "  <verb>: <name>" for each name in a file, up to a limit (0 = all).
+list_names() {
+  local verb="$1" file="$2" limit="${3:-0}" n
+  awk -v verb="$verb" -v limit="$limit" '!limit || NR <= limit { print "    " verb ": " $0 }' "$file"
+  n="$(count_lines "$file")"
+  if ((limit && n > limit)); then
+    printf '    ... and %d more\n' "$((n - limit))"
   fi
 }
 
-# Discover subjects to sync.
-SUBJECTS=()
-if ((${#REQ_SUBJECTS[@]} > 0)); then
-  SUBJECTS=("${REQ_SUBJECTS[@]}")
-else
-  while IFS= read -r sub; do
-    [[ -n "$sub" ]] && SUBJECTS+=("$sub")
-  done < <(
-    ssh "${SSH_COMMON_ARGS[@]}" "$SSH_TARGET" bash -s -- "$REMOTE_DERIV_Q" <<'REMOTE_EOF'
+count_lines() {
+  wc -l < "$1" | tr -d ' '
+}
+
+TOTAL_NEW=0 TOTAL_REPLACED=0 TOTAL_KEPT=0 TOTAL_REMOVED=0
+
+# Sync one tree and say what happened to it: run_rsync LABEL [--mirror] FILTERS... SRC/ DEST/
+# --mirror marks the trees that --delete applies to. Removal is done here and not by rsync, because
+# macOS openrsync silently ignores --delete when it is given a --backup-dir.
+run_rsync() {
+  local label="$1" mirror=0
+  shift
+  if [[ "$1" == "--mirror" ]]; then
+    mirror=1
+    shift
+  fi
+  local args=("$@")
+  local last_idx=$((${#args[@]} - 1))
+  local dest="${args[$last_idx]%/}"
+  local rel="${dest#"${LOCAL_DERIV}"/}"
+  local backup="${BACKUP_DIR}/${rel}"
+  if ((DRY_RUN)) && [[ ! -d "$dest" ]]; then
+    args[$last_idx]="${EMPTY_DIR}/"
+  fi
+
+  # Every difference, ignoring dates: what rsync would take from the source, and what only exists here.
+  # (Without --prune-empty-dirs: openrsync then lists nothing to delete when the source has no matching file.)
+  local plan out rc=0 t="$SYNC_TMPDIR"
+  plan="$("$RSYNC_BIN" "${RSYNC_BASE[@]}" --dry-run --delete "${args[@]}" 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    echo "ERROR: rsync pre-flight failed during [${label}] (exit ${rc}):" >&2
+    echo "$plan" >&2
+    return "$rc"
+  fi
+  printf '%s\n' "$plan" | sed -n 's/^>f[^ ]* //p' | LC_ALL=C sort > "$t/differs"
+  printf '%s\n' "$plan" | sed -n 's/^\*deleting  *//p' | LC_ALL=C sort -r > "$t/extra"
+  grep -v '/$' "$t/extra" > "$t/only_here" || true
+
+  local run_args=(--update --prune-empty-dirs)
+  if ((DRY_RUN)); then
+    run_args+=(--dry-run)
+  else
+    mkdir -p "$backup"
+    run_args+=(--backup "--backup-dir=${SYNC_TMPDIR}/backup/${rel}")
+  fi
+  out="$("$RSYNC_BIN" "${RSYNC_BASE[@]}" "${run_args[@]}" "${args[@]}" 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    echo "ERROR: rsync failed during [${label}] (exit ${rc}):" >&2
+    echo "$out" >&2
+    echo "Files replaced before the failure are in ${backup}" >&2
+    return "$rc"
+  fi
+  printf '%s\n' "$out" | sed -n 's/^>f[^ ]* //p' | LC_ALL=C sort > "$t/taken"
+  printf '%s\n' "$out" | sed -n 's/^>f++*  *//p' | LC_ALL=C sort > "$t/new"
+  LC_ALL=C comm -23 "$t/taken" "$t/new" > "$t/replaced"
+  LC_ALL=C comm -23 "$t/differs" "$t/taken" > "$t/kept"
+
+  local name removed=0
+  if ((!DRY_RUN)); then
+    # A file whose content did not change (only its date) needs no backup and is not news.
+    : > "$t/changed"
+    while IFS= read -r name; do
+      if [[ -f "$backup/$name" ]] && cmp -s "$backup/$name" "$dest/$name"; then
+        rm -f "$backup/$name"
+      else
+        printf '%s\n' "$name" >> "$t/changed"
+      fi
+    done < "$t/replaced"
+    mv "$t/changed" "$t/replaced"
+    if ((mirror && DO_DELETE)); then
+      removed=1
+      while IFS= read -r name; do
+        if [[ "$name" == */ ]]; then
+          rmdir "$dest/$name" 2>/dev/null || true
+        else
+          mkdir -p "$(dirname "$backup/$name")"
+          mv "$dest/$name" "$backup/$name"
+        fi
+      done < "$t/extra"
+    fi
+  fi
+
+  local n_taken n_new n_replaced n_kept n_only
+  n_taken="$(count_lines "$t/taken")"
+  n_new="$(count_lines "$t/new")"
+  n_replaced="$(count_lines "$t/replaced")"
+  n_kept="$(count_lines "$t/kept")"
+  n_only="$(count_lines "$t/only_here")"
+  if ((DRY_RUN)); then
+    local n_del=0
+    ((mirror && DO_DELETE)) && n_del="$n_only"
+    printf '  %-28s would transfer %s file(s), would delete %s file(s)\n' "${label}:" "$n_taken" "$n_del"
+    if ((n_del)); then
+      sed 's/^/*deleting /' "$t/only_here"
+    fi
+    printf '%s\n' "$out" | awk '/^[<>ch.*]/ { if (++n <= 40) print } END { if (n > 40) printf "  ... and %d more\n", n - 40 }'
+  else
+    local bytes
+    bytes="$(printf '%s\n' "$out" | awk '/Total transferred file size:/ {print $5, $6; exit}')"
+    printf '  %-28s %s new, %s replaced, %s kept, %s only here (%s transferred)\n' \
+      "${label}:" "$n_new" "$n_replaced" "$n_kept" "$n_only" "${bytes:-0 bytes}"
+    list_names "replaced" "$t/replaced" 40
+    if ((removed)); then
+      list_names "removed (moved to the backup)" "$t/only_here"
+    fi
+  fi
+  list_names "kept, newer than on ${SOURCE_NAME}" "$t/kept"
+  if ((!(mirror && DO_DELETE))); then
+    list_names "only here, not on ${SOURCE_NAME}" "$t/only_here" 40
+  fi
+
+  # Tables describe the maps beside them, so say when the two may no longer belong together.
+  local stale=$((n_kept))
+  ((mirror && !DO_DELETE)) && stale=$((n_kept + n_only))
+  if ((stale && n_new + n_replaced)); then
+    warn "${label} now holds files from different versions: $((n_new + n_replaced)) taken from ${SOURCE_NAME} beside ${stale} kept local file(s) listed above. A summary table may not match its maps."
+  fi
+  TOTAL_NEW=$((TOTAL_NEW + n_new))
+  TOTAL_REPLACED=$((TOTAL_REPLACED + n_replaced))
+  TOTAL_KEPT=$((TOTAL_KEPT + n_kept))
+  if ((removed)); then
+    TOTAL_REMOVED=$((TOTAL_REMOVED + n_only))
+  fi
+}
+
+# Discover the subjects on the PC, so a mistyped label fails instead of syncing nothing.
+PC_SUBJECTS=()
+while IFS= read -r sub; do
+  [[ -n "$sub" ]] && PC_SUBJECTS+=("$sub")
+done < <(
+  ssh "${SSH_COMMON_ARGS[@]}" "$SSH_TARGET" bash -s -- "$REMOTE_DERIV_Q" <<'REMOTE_EOF'
 deriv="$1"
 for parent in fmriprep firstlevel rest surface validation mriqc lesion; do
   if [ -d "$deriv/$parent" ]; then
@@ -367,7 +419,33 @@ for parent in fmriprep firstlevel rest surface validation mriqc lesion; do
   fi
 done | sort -u
 REMOTE_EOF
-  )
+)
+
+SUBJECTS=()
+if ((${#PC_SUBJECTS[@]} > 0)); then
+  if ((${#REQ_SUBJECTS[@]} > 0)); then
+    SUBJECTS=("${REQ_SUBJECTS[@]}")
+    for s in "${SUBJECTS[@]}"; do
+      if [[ " ${PC_SUBJECTS[*]} " != *" $s "* ]]; then
+        echo "ERROR: no outputs for subject '$s' on ${SOURCE_NAME}. It has: ${PC_SUBJECTS[*]}. Nothing was synced." >&2
+        exit 2
+      fi
+    done
+  else
+    # Include subjects that only exist here, so their missing trees are reported below.
+    while IFS= read -r s; do
+      SUBJECTS+=("$s")
+    done < <(
+      {
+        printf '%s\n' "${PC_SUBJECTS[@]}"
+        for tree in fmriprep firstlevel rest surface validation mriqc lesion; do
+          for d in "$LOCAL_DERIV/$tree"/sub-*; do
+            [[ ! -d "$d" ]] || basename "$d" | sed 's/^sub-//'
+          done
+        done
+      } | sort -u
+    )
+  fi
 fi
 
 if ((${#SUBJECTS[@]} == 0)); then
@@ -392,12 +470,10 @@ done
 echo "Syncing from ${SSH_TARGET}:${REMOTE_DERIV} -> ${LOCAL_DERIV}"
 echo "Subjects (${#SUBJECTS[@]}): ${SUBJECTS[*]}"
 ((DRY_RUN)) && echo "Mode: DRY RUN (no files will be modified)"
-if ((!DO_DELETE)); then
-  if [[ "$DELETE_OPT" == "no" ]]; then
-    echo "Mirror deletion: OFF (--no-delete)"
-  else
-    echo "Mirror deletion: OFF by default in interactive mode (pass --delete to remove stale local files)"
-  fi
+if ((DO_DELETE)); then
+  echo "Local files ${SOURCE_NAME} no longer has: moved to the backup folder (--delete)"
+else
+  echo "Local files ${SOURCE_NAME} no longer has: listed and kept (pass --delete to move them to the backup folder)"
 fi
 
 ensure_dir "$LOCAL_DERIV"
@@ -433,7 +509,20 @@ done
 REMOTE_EOF
 
 remote_dir_exists() {
-  grep -Fxq "$1" "$EXISTING_PATHS_FILE"
+  grep -Fxq "$1" "$EXISTING_PATHS_FILE" && return 0
+  if [[ -n "$(find "$LOCAL_DERIV/$1" -type f 2>/dev/null | head -n 1)" ]]; then
+    warn "$1 is present here but not on ${SOURCE_NAME}."
+  fi
+  return 1
+}
+
+# True when a tree --delete applies to has something to do; sets MIRROR_SRC. With --delete, a tree the PC
+# no longer has is mirrored from an empty folder, which moves its files to the backup.
+mirror_source() {
+  MIRROR_SRC="${SSH_TARGET}:${REMOTE_RSYNC}/$1/"
+  remote_dir_exists "$1" && return 0
+  MIRROR_SRC="${EMPTY_DIR}/"
+  ((DO_DELETE)) && [[ -d "$LOCAL_DERIV/$1" ]]
 }
 
 # List FreeSurfer subject directories matching our subject list (sub-LABEL or sub-LABEL_ses-*).
@@ -459,7 +548,7 @@ if remote_dir_exists "reports"; then
   ensure_dir "${LOCAL_DERIV}/reports"
   run_rsync "reports" \
     --exclude='.DS_Store' \
-    "${SSH_TARGET}:${REMOTE_DERIV}/reports/" \
+    "${SSH_TARGET}:${REMOTE_RSYNC}/reports/" \
     "${LOCAL_DERIV}/reports/"
 fi
 
@@ -469,7 +558,7 @@ if remote_dir_exists "firstlevel"; then
   run_rsync "firstlevel (cohort TSVs)" \
     --include='/*.tsv' \
     --exclude='/*' \
-    "${SSH_TARGET}:${REMOTE_DERIV}/firstlevel/" \
+    "${SSH_TARGET}:${REMOTE_RSYNC}/firstlevel/" \
     "${LOCAL_DERIV}/firstlevel/"
 fi
 
@@ -485,7 +574,7 @@ if remote_dir_exists "mriqc"; then
       --exclude='*.gii' \
       --exclude='*.npz' \
       --exclude='.DS_Store' \
-      "${SSH_TARGET}:${REMOTE_DERIV}/mriqc/" \
+      "${SSH_TARGET}:${REMOTE_RSYNC}/mriqc/" \
       "${LOCAL_DERIV}/mriqc/"
   else
     mriqc_filters=(
@@ -499,7 +588,7 @@ if remote_dir_exists "mriqc"; then
     mriqc_filters+=(--exclude='/*')
     run_rsync "mriqc (cohort + html)" \
       "${mriqc_filters[@]}" \
-      "${SSH_TARGET}:${REMOTE_DERIV}/mriqc/" \
+      "${SSH_TARGET}:${REMOTE_RSYNC}/mriqc/" \
       "${LOCAL_DERIV}/mriqc/"
     for s in "${SUBJECTS[@]}"; do
       sub="sub-${s}"
@@ -512,7 +601,7 @@ if remote_dir_exists "mriqc"; then
           --exclude='*.gii' \
           --exclude='*.npz' \
           --exclude='.DS_Store' \
-          "${SSH_TARGET}:${REMOTE_DERIV}/mriqc/${sub}/" \
+          "${SSH_TARGET}:${REMOTE_RSYNC}/mriqc/${sub}/" \
           "${LOCAL_DERIV}/mriqc/${sub}/"
       fi
     done
@@ -533,7 +622,7 @@ if remote_dir_exists "fmriprep"; then
   fmriprep_html_filters+=(--exclude='/*')
   run_rsync "fmriprep (HTML + metadata)" \
     "${fmriprep_html_filters[@]}" \
-    "${SSH_TARGET}:${REMOTE_DERIV}/fmriprep/" \
+    "${SSH_TARGET}:${REMOTE_RSYNC}/fmriprep/" \
     "${LOCAL_DERIV}/fmriprep/"
 fi
 
@@ -574,7 +663,7 @@ for s in "${SUBJECTS[@]}"; do
       --include='*_hemi-L_desc-cortex_mask.label.gii' \
       --include='*_hemi-R_desc-cortex_mask.label.gii' \
       --exclude='*' \
-      "${SSH_TARGET}:${REMOTE_DERIV}/fmriprep/${sub}/" \
+      "${SSH_TARGET}:${REMOTE_RSYNC}/fmriprep/${sub}/" \
       "${LOCAL_DERIV}/fmriprep/${sub}/"
   fi
 
@@ -583,15 +672,15 @@ for s in "${SUBJECTS[@]}"; do
     ensure_dir "${LOCAL_DERIV}/fmriprep/${sub}/figures"
     run_rsync "fmriprep/${sub}/figures" \
       --exclude='.DS_Store' \
-      "${SSH_TARGET}:${REMOTE_DERIV}/fmriprep/${sub}/figures/" \
+      "${SSH_TARGET}:${REMOTE_RSYNC}/fmriprep/${sub}/figures/" \
       "${LOCAL_DERIV}/fmriprep/${sub}/figures/"
   fi
 
   # 4c. First-level task z-maps (including *_desc-unsmoothed_stat-z.nii.gz), GLS maps and summaries
   #     EXCLUDING estimates/ and runs.npz
-  if remote_dir_exists "firstlevel/${sub}"; then
+  if mirror_source "firstlevel/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/firstlevel/${sub}"
-    run_rsync "firstlevel/${sub}" ${MIRROR_DELETE_ARGS[@]+"${MIRROR_DELETE_ARGS[@]}"} \
+    run_rsync "firstlevel/${sub}" --mirror \
       --exclude='/estimates/' \
       --exclude='runs.npz' \
       --exclude='.DS_Store' \
@@ -613,37 +702,37 @@ for s in "${SUBJECTS[@]}"; do
       --include='/*_stat-z.nii.gz' \
       --include='/*.tsv' \
       --exclude='*' \
-      "${SSH_TARGET}:${REMOTE_DERIV}/firstlevel/${sub}/" \
+      "$MIRROR_SRC" \
       "${LOCAL_DERIV}/firstlevel/${sub}/"
   fi
 
   # 4d. Resting-state functional connectivity surface maps & TSVs
-  if remote_dir_exists "rest/${sub}"; then
+  if mirror_source "rest/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/rest/${sub}"
-    run_rsync "rest/${sub}" ${MIRROR_DELETE_ARGS[@]+"${MIRROR_DELETE_ARGS[@]}"} \
+    run_rsync "rest/${sub}" --mirror \
       --include='*_space-fsnative_desc-fc_stat-r.shape.gii' \
       --include='*_desc-restSignal.shape.gii' \
       --include='*_seed_masks.npz' \
       --include='*_rest_lesion.json' \
       --include='*.tsv' \
       --exclude='*' \
-      "${SSH_TARGET}:${REMOTE_DERIV}/rest/${sub}/" \
+      "$MIRROR_SRC" \
       "${LOCAL_DERIV}/rest/${sub}/"
   fi
 
   # 4e. Surface panels, myelin, task signal ratios, coverage and offline 3D viewers
-  if remote_dir_exists "surface/${sub}"; then
+  if mirror_source "surface/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/surface/${sub}"
-    run_rsync "surface/${sub}" ${MIRROR_DELETE_ARGS[@]+"${MIRROR_DELETE_ARGS[@]}"} \
+    run_rsync "surface/${sub}" --mirror \
       --exclude='.DS_Store' \
-      "${SSH_TARGET}:${REMOTE_DERIV}/surface/${sub}/" \
+      "$MIRROR_SRC" \
       "${LOCAL_DERIV}/surface/${sub}/"
   fi
 
   # 4f. Validation check figures and TSV summaries (exclude any large imaging arrays)
-  if remote_dir_exists "validation/${sub}"; then
+  if mirror_source "validation/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/validation/${sub}"
-    run_rsync "validation/${sub}" ${MIRROR_DELETE_ARGS[@]+"${MIRROR_DELETE_ARGS[@]}"} \
+    run_rsync "validation/${sub}" --mirror \
       --exclude='*.nii' \
       --exclude='*.nii.gz' \
       --exclude='*.gii' \
@@ -651,12 +740,11 @@ for s in "${SUBJECTS[@]}"; do
       --exclude='*.npy' \
       --exclude='*.h5' \
       --exclude='.DS_Store' \
-      "${SSH_TARGET}:${REMOTE_DERIV}/validation/${sub}/" \
+      "$MIRROR_SRC" \
       "${LOCAL_DERIV}/validation/${sub}/"
   fi
 
-  # 4g. Stroke lesion masks, probability map, metrics, QC figure and fsnative projections. No --delete;
-  #     --update preserves newer local files. When a local desc-reviewed_mask.nii.gz exists, compare
+  # 4g. Stroke lesion masks, probability map, metrics, QC figure and fsnative projections. Never deleted. When a local desc-reviewed_mask.nii.gz exists, compare
   #     its SHA-256 against the remote copy over the ControlMaster socket: if they match, allow
   #     PC-computed desc-reviewed_metrics.json, desc-lesion_qc.png, and *_desc-lesion_mask.func.gii
   #     to sync cleanly; otherwise exclude them so remote timestamps can never clobber local review work.
@@ -696,9 +784,9 @@ REMOTE_EOF
         fi
       fi
     fi
-    run_rsync "lesion/${sub}" --update \
+    run_rsync "lesion/${sub}" \
       "${lesion_excludes[@]}" \
-      "${SSH_TARGET}:${REMOTE_DERIV}/lesion/${sub}/" \
+      "${SSH_TARGET}:${REMOTE_RSYNC}/lesion/${sub}/" \
       "${LOCAL_DERIV}/lesion/${sub}/"
   fi
 done
@@ -718,13 +806,22 @@ for fs_dir in ${FS_SUB_DIRS[@]+"${FS_SUB_DIRS[@]}"}; do
     --include='/label/lh.aparc.annot' \
     --include='/label/rh.aparc.annot' \
     --exclude='*' \
-    "${SSH_TARGET}:${REMOTE_DERIV}/fmriprep/sourcedata/freesurfer/${fs_dir}/" \
+    "${SSH_TARGET}:${REMOTE_RSYNC}/fmriprep/sourcedata/freesurfer/${fs_dir}/" \
     "${LOCAL_DERIV}/fmriprep/sourcedata/freesurfer/${fs_dir}/"
 done
 
 echo ""
 echo "=== Sync summary ==="
 echo "Synced subjects: ${SUBJECTS[*]}"
+if ((!DRY_RUN)); then
+  echo "Totals: ${TOTAL_NEW} new, ${TOTAL_REPLACED} replaced, ${TOTAL_KEPT} kept (newer here), ${TOTAL_REMOVED} removed"
+  if ((TOTAL_REPLACED + TOTAL_REMOVED)); then
+    echo "Backup folder: ${BACKUP_DIR}"
+  fi
+fi
+for w in ${WARNINGS[@]+"${WARNINGS[@]}"}; do
+  echo "WARNING: $w"
+done
 if ((!DRY_RUN)) && [[ -d "$LOCAL_DERIV" ]]; then
   echo "Local derivatives disk usage (${LOCAL_DERIV}):"
   du -sh "${LOCAL_DERIV}"/* 2>/dev/null | sort -h || true

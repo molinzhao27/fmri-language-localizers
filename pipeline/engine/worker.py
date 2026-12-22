@@ -207,7 +207,13 @@ def dispatch(
         prof = profiles.get_profile(params.get("profile_id"))
         bundle = _require_param(params, "bundle")
         client = client_factory(prof)
-        return client.push_staged(bundle, progress_cb=progress_cb, log_cb=log_cb)
+        return client.push_staged(
+            bundle,
+            progress_cb=progress_cb,
+            log_cb=log_cb,
+            confirm_new_session=bool(params.get("confirm_new_session", False)),
+            overwrite_existing=bool(params.get("overwrite_existing", False)),
+        )
 
     if cmd == "remote_plan":
         prof = profiles.get_profile(params.get("profile_id"))
@@ -235,6 +241,7 @@ def dispatch(
             reuse_qc=bool(params.get("reuse_qc", False)),
             total_threads=params.get("total_threads"),
             total_mem_mb=params.get("total_mem_mb"),
+            allow_concurrent=bool(params.get("allow_concurrent", False)),
         )
 
     if cmd == "stop_job":
@@ -276,6 +283,7 @@ def dispatch(
             subject_id=subject_id,
             progress_cb=progress_cb,
             log_cb=log_cb,
+            allow_running=bool(params.get("allow_running", False)),
         )
 
     raise KeyError(f"Unknown command: '{cmd}'")

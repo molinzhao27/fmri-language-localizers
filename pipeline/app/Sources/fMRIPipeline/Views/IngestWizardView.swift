@@ -56,7 +56,7 @@ struct IngestWizardView: View {
     private func stepPill(number: Int, title: String) -> some View {
         let isActive = state.ingestStep == number
         let isCompleted = state.ingestStep > number
-        let canJump = !state.isExecutingLaunch && (number == 1 || (number == 2 && state.ingestPlan != nil) || (number == 3 && state.ingestPlan?.canStage == true))
+        let canJump = !state.isExecutingLaunch && (number == 1 || (number == 2 && state.ingestPlan != nil) || (number == 3 && state.canStagePlan))
 
         return Button {
             if canJump {
@@ -160,6 +160,11 @@ struct IngestWizardView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                }
+                if state.ingestPlan != nil {
+                    Text("Changing the scans, behavior folder or IDs here discards the inspection. IDs can also be corrected in step 2.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
                 Spacer()
                 Button {
@@ -356,10 +361,10 @@ struct IngestWizardView: View {
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                 GridRow {
                     Text("Subject ID").foregroundStyle(.secondary).frame(width: 110, alignment: .trailing)
-                    TextField("e.g. P001 or NNC006", text: $state.subjectIdInput)
+                    TextField(detected(state.ingestPlan?.subjectId, or: "e.g. P001 or NNC006"), text: $state.subjectIdInput)
                         .textFieldStyle(.roundedBorder)
                     Text("Session ID").foregroundStyle(.secondary).frame(width: 100, alignment: .trailing)
-                    TextField("Auto (or e.g. 01)", text: $state.sessionIdInput)
+                    TextField(detected(state.ingestPlan?.sessionId, or: "Auto (or e.g. 01)"), text: $state.sessionIdInput)
                         .textFieldStyle(.roundedBorder)
                         .frame(maxWidth: 160)
                 }
@@ -398,10 +403,10 @@ struct IngestWizardView: View {
                 }
                 GridRow {
                     Text("Acq Date").foregroundStyle(.secondary).frame(width: 110, alignment: .trailing)
-                    TextField("Auto from scan / YYYY-MM-DD", text: $state.acqDateInput)
+                    TextField(detected(state.ingestPlan?.acqDate, or: "Auto from scan / YYYY-MM-DD"), text: $state.acqDateInput)
                         .textFieldStyle(.roundedBorder)
                     Text("Notes").foregroundStyle(.secondary).frame(width: 100, alignment: .trailing)
-                    TextField("Optional session notes", text: $state.notesInput)
+                    TextField(detected(state.ingestPlan?.notes, or: "Optional session notes"), text: $state.notesInput)
                         .textFieldStyle(.roundedBorder)
                 }
             }
@@ -412,6 +417,12 @@ struct IngestWizardView: View {
         }
     }
 
+    /// Placeholder of an empty field: what the inspection found for it.
+    private func detected(_ value: String?, or hint: String) -> String {
+        guard let value, !value.isEmpty else { return hint }
+        return "Detected: \(value)"
+    }
+
     // MARK: - Step 2: Review Series & Matching
 
     private var step2View: some View {
@@ -420,13 +431,23 @@ struct IngestWizardView: View {
                 // Top metadata summary strip & session controls
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 14) {
-                        Label("sub-\(plan.subjectId.isEmpty ? "?" : plan.subjectId)", systemImage: "person.fill")
-                            .font(.headline)
-                        Text("ses-\(plan.sessionId.isEmpty ? "01" : plan.sessionId)")
-                            .font(.subheadline)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(.quaternary, in: Capsule())
+                        HStack(spacing: 4) {
+                            Label("sub-", systemImage: "person.fill")
+                                .font(.headline)
+                            TextField("ID", text: Binding(
+                                get: { state.ingestPlan?.subjectId ?? "" },
+                                set: { state.setPlanIdentity(subjectId: $0) }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 100)
+                            Text("ses-")
+                            TextField("01", text: Binding(
+                                get: { state.ingestPlan?.sessionId ?? "" },
+                                set: { state.setPlanIdentity(sessionId: $0) }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 50)
+                        }
                         Text(PipelineConstants.populationDisplayName(plan.population))
                             .font(.caption.weight(.medium))
                             .padding(.horizontal, 7)
@@ -460,17 +481,15 @@ struct IngestWizardView: View {
                             "Follow-up session without T1w (reuse prior session T1w on PC)",
                             isOn: Binding(
                                 get: { state.ingestPlan?.allowNoT1w ?? false },
-                                set: { newValue in
-                                    guard var current = state.ingestPlan else { return }
-                                    current.allowNoT1w = newValue
-                                    state.ingestPlan = current
-                                    Task { await state.revalidateCurrentPlan() }
-                                }
+                                set: { newValue in state.editPlan { $0.allowNoT1w = newValue } }
                             )
                         )
                         .toggleStyle(.checkbox)
                         .font(.caption)
                         Spacer()
+                        Text(identitySummary(plan))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.horizontal, 18)
@@ -483,8 +502,8 @@ struct IngestWizardView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         // Preflight Errors & Warnings
-                        if !plan.errors.isEmpty || !plan.warnings.isEmpty {
-                            preflightAlertsBox(plan: plan)
+                        if !plan.allIssues.isEmpty {
+                            issuesBox(plan: plan)
                         }
 
                         // Editable Series Table
@@ -510,12 +529,18 @@ struct IngestWizardView: View {
 
                     Spacer()
 
-                    HStack(spacing: 8) {
-                        Image(systemName: plan.canStage ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                            .foregroundStyle(plan.canStage ? Color.green : Color.red)
-                        Text(plan.canStage ? "Plan valid — ready to stage" : "Resolve preflight errors before staging")
+                    if state.planNeedsRevalidation {
+                        Text(state.isRevalidating ? "Checking the plan…" : "The plan changed. Revalidate it before staging.")
                             .font(.callout.weight(.medium))
-                            .foregroundStyle(plan.canStage ? Color.primary : Color.red)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        HStack(spacing: 8) {
+                            Image(systemName: plan.canStage ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                                .foregroundStyle(plan.canStage ? Color.green : Color.red)
+                            Text(plan.canStage ? "Plan valid — ready to stage" : "Correct or confirm each error before staging")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(plan.canStage ? Color.primary : Color.red)
+                        }
                     }
 
                     Button {
@@ -525,7 +550,7 @@ struct IngestWizardView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .disabled(!plan.canStage || state.isRevalidating)
+                    .disabled(!state.canStagePlan)
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
@@ -559,42 +584,63 @@ struct IngestWizardView: View {
         return result
     }
 
-    private func preflightAlertsBox(plan: IngestPlan) -> some View {
-        let uniqueErrors = deduplicated(plan.errors)
-        let uniqueWarnings = deduplicated(plan.warnings)
-        return VStack(alignment: .leading, spacing: 8) {
-            if !uniqueErrors.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Preflight Errors (\(uniqueErrors.count))", systemImage: "xmark.octagon.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.red)
-                    ForEach(Array(uniqueErrors.enumerated()), id: \.offset) { _, err in
-                        Text("• \(err)")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.red.opacity(0.3)))
-            }
+    /// What the scans and the behavior logs say about whose visit this is.
+    private func identitySummary(_ plan: IngestPlan) -> String {
+        let identity = plan.inputIdentity
+        let dates = identity.scanDates.isEmpty ? plan.scanDate : identity.scanDates.joined(separator: ", ")
+        let log = [
+            plan.behaviorSubjectId.isEmpty ? "" : "sub-\(plan.behaviorSubjectId)",
+            plan.behaviorSessionId.isEmpty ? "" : "ses-\(plan.behaviorSessionId)",
+            plan.behaviorDate,
+        ].filter { !$0.isEmpty }
+        return [
+            dates.isEmpty ? "" : "Scans: \(dates)",
+            identity.patients > 0 ? "\(identity.patients) patient(s), \(identity.studies) study(ies)" : "",
+            log.isEmpty ? "" : "Stim-PC logs: \(log.joined(separator: " "))",
+        ].filter { !$0.isEmpty }.joined(separator: "  ·  ")
+    }
 
-            if !uniqueWarnings.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Warnings (\(uniqueWarnings.count))", systemImage: "exclamationmark.triangle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    ForEach(Array(uniqueWarnings.enumerated()), id: \.offset) { _, warn in
-                        Text("• \(warn)")
+    private func issuesBox(plan: IngestPlan) -> some View {
+        let issues = plan.allIssues
+        let warnings = deduplicated(issues.filter(\.isWarning).map(\.message))
+        return VStack(alignment: .leading, spacing: 8) {
+            issueGroup("Errors", issues.filter { !$0.isWarning && !$0.confirmed }, icon: "xmark.octagon.fill", color: .red)
+            issueGroup("Confirmed by You", issues.filter { !$0.isWarning && $0.confirmed }, icon: "checkmark.seal.fill", color: .blue)
+            issueGroup("Warnings", warnings.map { PlanIssue(id: $0, severity: "warning", message: $0) }, icon: "exclamationmark.triangle.fill", color: .orange)
+        }
+    }
+
+    @ViewBuilder
+    private func issueGroup(_ title: String, _ issues: [PlanIssue], icon: String, color: Color) -> some View {
+        if !issues.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("\(title) (\(issues.count))", systemImage: icon)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(color)
+                ForEach(Array(issues.enumerated()), id: \.offset) { _, issue in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("• \(issue.message)")
                             .font(.caption)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 8)
+                        if issue.offersOnsetCorrection {
+                            Button("Apply Correction") { state.setOnsetCorrection(seriesId: issue.seriesId, true) }
+                                .help("Shift this run's event onsets by the measured difference when staging")
+                        }
+                        if issue.canConfirm {
+                            Button("Confirm") { state.setIssue(issue, confirmed: true) }
+                                .help("I checked this and want to stage it as it is")
+                        } else if issue.confirmed {
+                            Button("Undo") { state.setIssue(issue, confirmed: false) }
+                        }
                     }
+                    .controlSize(.small)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.3)))
             }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.3)))
         }
     }
 
@@ -624,13 +670,7 @@ struct IngestWizardView: View {
                 SeriesReviewRow(
                     item: bindingForSeries(at: index),
                     taskOptions: state.taskPickerOptions,
-                    behaviorRuns: plan.behaviorRuns,
-                    onEdited: {
-                        state.scheduleRevalidate()
-                    },
-                    onImmediateRevalidate: {
-                        Task { await state.revalidateCurrentPlan() }
-                    }
+                    behaviorRuns: plan.behaviorRuns
                 )
                 if index < plan.series.count - 1 {
                     Divider()
@@ -650,9 +690,10 @@ struct IngestWizardView: View {
                 return series[index]
             },
             set: { newValue in
-                guard var plan = state.ingestPlan, plan.series.indices.contains(index) else { return }
-                plan.series[index] = newValue
-                state.ingestPlan = plan
+                state.editPlan {
+                    guard $0.series.indices.contains(index) else { return }
+                    $0.series[index] = newValue
+                }
             }
         )
     }
@@ -768,7 +809,7 @@ struct IngestWizardView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                        .disabled(state.isExecutingLaunch || state.ingestPlan?.canStage != true)
+                        .disabled(state.isExecutingLaunch || !state.canStagePlan)
 
                         Button {
                             state.executeStageRelayAndLaunch(launchPipeline: false)
@@ -776,7 +817,7 @@ struct IngestWizardView: View {
                             Label("Stage & Upload Only", systemImage: "arrow.up.doc")
                         }
                         .controlSize(.large)
-                        .disabled(state.isExecutingLaunch || state.ingestPlan?.canStage != true)
+                        .disabled(state.isExecutingLaunch || !state.canStagePlan)
 
                         if state.isExecutingLaunch {
                             Button(role: .destructive) {
@@ -938,8 +979,6 @@ private struct SeriesReviewRow: View {
     @Binding var item: SeriesItem
     let taskOptions: [String]
     let behaviorRuns: [BehaviorRun]
-    let onEdited: () -> Void
-    let onImmediateRevalidate: () -> Void
 
     @State private var showDetailsPopover = false
 
@@ -956,7 +995,7 @@ private struct SeriesReviewRow: View {
             HStack(spacing: 8) {
                 Toggle("", isOn: Binding(
                     get: { item.include },
-                    set: { item.include = $0; onEdited() }
+                    set: { item.include = $0 }
                 ))
                 .labelsHidden()
                 .frame(width: 28, alignment: .center)
@@ -993,7 +1032,6 @@ private struct SeriesReviewRow: View {
                         if newVal == "ignore" {
                             item.include = false
                         }
-                        onEdited()
                     }
                 )) {
                     ForEach(PipelineConstants.modalities, id: \.self) { mod in
@@ -1008,7 +1046,7 @@ private struct SeriesReviewRow: View {
                     if item.modality == "bold_task" {
                         Picker("Task", selection: Binding(
                             get: { item.task == "hcprest" ? "" : item.task },
-                            set: { item.task = $0; onEdited() }
+                            set: { item.task = $0 }
                         )) {
                             ForEach(effectiveTaskOptions, id: \.self) { t in
                                 Text(t.isEmpty ? "— Select task —" : t).tag(t)
@@ -1019,7 +1057,7 @@ private struct SeriesReviewRow: View {
 
                         Stepper(value: Binding(
                             get: { max(1, item.run) },
-                            set: { item.run = $0; onEdited() }
+                            set: { item.run = $0 }
                         ), in: 1...20) {
                             Text("r\(item.run)")
                                 .font(.caption.monospacedDigit())
@@ -1033,7 +1071,7 @@ private struct SeriesReviewRow: View {
 
                         Stepper(value: Binding(
                             get: { max(1, item.run) },
-                            set: { item.run = $0; onEdited() }
+                            set: { item.run = $0 }
                         ), in: 1...20) {
                             Text("r\(item.run)")
                                 .font(.caption.monospacedDigit())
@@ -1104,6 +1142,10 @@ private struct SeriesReviewRow: View {
                         if !item.matchedEventsTsv.isEmpty {
                             Text("Events: \(URL(fileURLWithPath: item.matchedEventsTsv).lastPathComponent)")
                                 .font(.caption)
+                            if let shift = item.clockResidualSignedS, item.applyOnsetCorrection || (3...30).contains(abs(shift)) {
+                                Toggle(String(format: "Shift the event onsets by %+.1f s", shift), isOn: $item.applyOnsetCorrection)
+                                    .font(.caption)
+                            }
                         }
                         if !item.errors.isEmpty {
                             Divider()
@@ -1169,7 +1211,9 @@ private struct SeriesReviewRow: View {
                 }
                 .contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton)
+            // The borderless style would show only the first text of the label and hide the clock difference.
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
         }
     }
@@ -1179,20 +1223,29 @@ private struct SeriesReviewRow: View {
         if !item.matchedEventsTsv.isEmpty {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    Circle().fill(Color.green).frame(width: 6, height: 6)
+                    Circle()
+                        .fill(["order", "ambiguous"].contains(item.matchConfidence) ? Color.orange : Color.green)
+                        .frame(width: 6, height: 6)
                     Text(item.matchConfidence)
                         .font(.caption2.weight(.semibold))
-                    if let res = item.clockResidualS {
-                        Text(String(format: "Δ%.1fs", res))
+                    if let res = item.clockResidualSignedS ?? item.clockResidualS {
+                        Text(String(format: item.applyOnsetCorrection ? "shift %+.1fs" : "Δ%+.1fs", res))
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(abs(res) > 5 ? Color.orange : Color.secondary)
+                            .foregroundStyle(abs(res) > 3 && !item.applyOnsetCorrection ? Color.orange : Color.secondary)
                     }
                 }
-                Text(URL(fileURLWithPath: item.matchedEventsTsv).lastPathComponent)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                HStack(spacing: 4) {
+                    if let logRun = item.behaviorRun, logRun != item.run {
+                        Text("log r\(logRun)")
+                            .foregroundStyle(.orange)
+                            .fixedSize()
+                    }
+                    Text(URL(fileURLWithPath: item.matchedEventsTsv).lastPathComponent)
+                        .foregroundStyle(.secondary)
+                        .truncationMode(.middle)
+                }
+                .font(.caption2)
+                .lineLimit(1)
             }
         } else {
             Label("Unmatched", systemImage: "exclamationmark.triangle.fill")
@@ -1217,14 +1270,10 @@ private struct SeriesReviewRow: View {
     }
 
     private func assignBehaviorRun(_ run: BehaviorRun) {
-        item.matchedEventsTsv = run.eventsTsv
-        item.matchedEventsJson = run.eventsJson
-        item.matchConfidence = "manual"
-        item.clockResidualS = nil
+        item.assignEvents(tsv: run.eventsTsv, json: run.eventsJson, confidence: "manual")
         if item.task.isEmpty && !run.task.isEmpty && run.task != "hcprest" {
             item.task = run.task
         }
-        onImmediateRevalidate()
     }
 
     @MainActor
@@ -1251,22 +1300,14 @@ private struct SeriesReviewRow: View {
             siblingJsonPath = FileManager.default.fileExists(atPath: candidate) ? candidate : ""
         }
 
-        item.matchedEventsTsv = tsvPath
-        item.matchedEventsJson = siblingJsonPath
-        item.matchConfidence = "manual"
-        item.clockResidualS = nil
+        item.assignEvents(tsv: tsvPath, json: siblingJsonPath, confidence: "manual")
         if item.task.isEmpty, let inferred = Self.inferTaskFromFilename(url.lastPathComponent), inferred != "hcprest" {
             item.task = inferred
         }
-        onImmediateRevalidate()
     }
 
     private func clearEvents() {
-        item.matchedEventsTsv = ""
-        item.matchedEventsJson = ""
-        item.matchConfidence = "unmatched"
-        item.clockResidualS = nil
-        onImmediateRevalidate()
+        item.assignEvents(tsv: "", json: "", confidence: "unmatched")
     }
 
     private static func inferTaskFromFilename(_ filename: String) -> String? {

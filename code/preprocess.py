@@ -483,7 +483,7 @@ def made_outputs(sub, fast):
     files = [*main.glob("**/anat/*"), *main.glob("**/func/*")]
     if not fast:
         files += (DERIV / "fmriprep_hcprest" / f"sub-{sub}").glob("**/func/*")
-        files += (DERIV / FREESURFER / f"sub-{sub}" / "label").glob("?h.aparc.annot")
+        files += [annot for subject in surface_folders(DERIV, sub) for annot in subject.glob("label/?h.aparc.annot")]
     return {str(p.relative_to(DERIV)): [p.stat().st_size, p.stat().st_mtime_ns] for p in sorted(files) if p.is_file()}
 
 
@@ -646,8 +646,8 @@ class Previous:
         """The subject's own files and folders; the folders that hold them are shared by all subjects."""
         name = f"sub-{self.sub}"
         if surfaces:
-            found = [root / FREESURFER / name, root / FREESURFER / f".{name}_anatomy.json"]
-            return [p for p in found + list((root / FREESURFER).glob(name + "_*")) if p.exists()]
+            record = root / FREESURFER / f".{name}_anatomy.json"
+            return surface_folders(root, self.sub) + [record] * record.exists()
         bases = [root / "fmriprep", root / "fmriprep_hcprest", *(root / "fmriprep_passes").glob("*")]
         return [p for b in bases for p in (b / name, b / f"{name}.html", *b.glob(name + "_*.html")) if p.exists()]
 
@@ -735,6 +735,12 @@ class Previous:
                 shutil.rmtree(folder)
 
 
+def surface_folders(root, sub):
+    """The subject's FreeSurfer folders below `root`: sub-X_ses-Y, or sub-X for a T1w without a session."""
+    folders = root / FREESURFER
+    return [p for p in (folders / f"sub-{sub}", *sorted(folders.glob(f"sub-{sub}_*"))) if p.exists()]
+
+
 def surfaces_record(sub):
     return DERIV / FREESURFER / f".sub-{sub}_anatomy.json"
 
@@ -754,13 +760,21 @@ def surfaces_match(sub, inputs, earlier):
     recon-all continues with an existing subject whatever T1w it was made from, so this has to be checked here.
     `earlier` is the folder with the fMRIPrep outputs that go with the FreeSurfer subject.
     """
-    subject, now = DERIV / FREESURFER / f"sub-{sub}", structural(inputs)
-    if not subject.exists():
+    now, found = structural(inputs), surface_folders(DERIV, sub)
+    if not found:
         return True, None
+    # fMRIPrep names the folder after the T1w's session. Another one would stay and could be read by mistake.
+    session = next((entity(Path(rel), "ses") for rel in now if rel.endswith("_T1w.nii.gz")), None)
+    subject = DERIV / FREESURFER / (f"sub-{sub}" + (f"_ses-{session}" if session else ""))
     record = read_record(surfaces_record(sub))
+    note = record.pop("assumed", None) if record is not None else None
+    if record is not None and record != now:
+        return False, note
+    if found != [subject]:
+        return False, (f"that the FreeSurfer surfaces are of another T1w (fMRIPrep uses {subject.name}, not "
+                       + ", ".join(p.name for p in found if p != subject) + ")")
     if record is not None:
-        note = record.pop("assumed", None)
-        return record == now, note
+        return True, note
     made = subject / "mri" / "orig" / "001.mgz"
     started = made.stat().st_mtime if made.is_file() else 0
     # {time: the images that fMRIPrep was given then}. The last ones before recon-all started show what it used.
@@ -1000,9 +1014,11 @@ def evidence(sub, recipe, fast):
             outputs = sorted((p for p in folder.glob(f"{run}_*") if p.is_file()), key=when)
             if not outputs or not reference:
                 continue  # verify() says what is missing
-            # Within one run the anatomy comes first. Ten minutes allow for files written side by side.
-            if when(outputs[0]) < when(reference[0]) - 600:
-                problems.append(f"{outputs[0].name} ({day(when(outputs[0]))}) is older than the anatomy it should "
+            # Within one run the anatomy comes before whatever is aligned to it, but not before the motion references.
+            # Ten minutes allow for files written side by side.
+            aligned = next((p for p in outputs if "_space-" in p.name or "_to-T1w_" in p.name), None)
+            if aligned and when(aligned) < when(reference[0]) - 600:
+                problems.append(f"{aligned.name} ({day(when(aligned))}) is older than the anatomy it should "
                                 f"be aligned to ({day(when(reference[0]))})")
             view = next((v for v in views if (v / rel).exists()), None)
             used = {p.name for p in view.glob("**/fmap/*_epi.nii.gz")} if view else None
@@ -1027,10 +1043,10 @@ def evidence(sub, recipe, fast):
             problems.append(f"the FreeSurfer surfaces {'seem to ' if note else ''}belong to another T1w")
         if note:
             unproven.append(note)
-    # fMRIPrep leaves its settings, with its version, in <output>/sub-X/log/<run>/fmriprep.toml
+    # fMRIPrep leaves its settings, with its version, in <output>/sub-X/[ses-Y/]log/<run>/fmriprep.toml
     versions = set()
     for out in (primary, DERIV / "fmriprep_hcprest", *(DERIV / "fmriprep_passes").glob("*")):
-        logs = sorted((out / f"sub-{sub}").glob("log/*/fmriprep.toml"), key=when)
+        logs = sorted((out / f"sub-{sub}").glob("**/log/*/fmriprep.toml"), key=when)
         if logs:
             versions.update(re.findall(r'^version = "(.+)"', logs[-1].read_text(), re.M))
     if len(versions) > 1:

@@ -20,7 +20,7 @@ from pathlib import Path
 CODE = Path(__file__).resolve().parents[1]
 
 FAKE_FMRIPREP = r'''
-import json, os, sys, time
+import json, os, re, sys, time
 from pathlib import Path
 
 a = sys.argv[1:]
@@ -50,6 +50,8 @@ put(out / "dataset_description.json", json.dumps({"GeneratedBy": [
     {"Name": "fMRIPrep", "Version": os.environ.get("FAKE_VERSION", "25.2.8")}]}))
 sd = out / f"sub-{sub}"
 t1w = sorted(bids.rglob("*_T1w.nii.gz"))[0]
+put(sd / f"ses-{t1w.name.split('_ses-')[1].split('_')[0]}/log/run/fmriprep.toml",
+    f'[environment]\nversion = "{os.environ.get("FAKE_VERSION", "25.2.8")}"\n')
 if "--derivatives" not in a:
     anat = out / t1w.relative_to(bids).parent
     stem = t1w.name.removesuffix("_T1w.nii.gz")
@@ -59,7 +61,7 @@ if "--derivatives" not in a:
     if not fast:
         subjects = Path(a[a.index("--fs-subjects-dir") + 1])
         for hemi, h in (("L", "lh"), ("R", "rh")):
-            annot = subjects / f"sub-{sub}" / "label" / f"{h}.aparc.annot"
+            annot = subjects / re.match("sub-[^_]+(_ses-[^_]+)?", stem)[0] / "label" / f"{h}.aparc.annot"
             if not annot.exists():  # recon-all keeps whatever is there
                 put(annot, source)
                 put(annot.parents[1] / "mri/orig/001.mgz", "")

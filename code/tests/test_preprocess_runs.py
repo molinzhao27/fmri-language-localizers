@@ -197,7 +197,7 @@ class Rerun(PreprocessCase):
             previous.set_aside()
             self.write(self.p.main / "ses-01/func/new.nii.gz")
             previous.set_aside_surfaces({"T1w": "other"}, None)
-            self.write(self.p.deriv / prep.FREESURFER / f"sub-{self.p.sub}/surf/new.pial")
+            self.write(self.p.deriv / prep.FREESURFER / f"sub-{self.p.sub}_ses-01/surf/new.pial")
             prep.write_record(prep.surfaces_record(self.p.sub), {"T1w": "other"})
             previous.restore()
 
@@ -310,7 +310,8 @@ class Rerun(PreprocessCase):
         self.p.t1w("02")
         self.p.bold(ses="02")
         self.ok(self.p.preprocess("run", stamp="A"))
-        annot = self.p.deriv / f"fmriprep/sourcedata/freesurfer/sub-{self.p.sub}/label/lh.aparc.annot"
+        subjects = self.p.deriv / "fmriprep/sourcedata/freesurfer"
+        annot = subjects / f"sub-{self.p.sub}_ses-01/label/lh.aparc.annot"
         self.assertEqual(json.loads(annot.read_text())["stamp"], "A")
         self.ok(self.p.preprocess("run", stamp="B"))
         self.assertEqual(json.loads(annot.read_text())["stamp"], "A")  # same T1w: hours of recon-all are kept
@@ -321,12 +322,36 @@ class Rerun(PreprocessCase):
         self.assertTrue(anat)
         self.assertEqual({f.parent.parent.name for f in anat}, {"ses-02"})
         self.assertEqual({json.loads(f.read_text())["stamp"] for f in anat}, {"C"})
-        self.assertEqual(json.loads(annot.read_text())["stamp"], "C")
+        # native_regions.py must not find the surfaces of the other session beside the new ones.
+        self.assertEqual([p.parent.parent.name for p in subjects.rglob("lh.aparc.annot")], [f"sub-{self.p.sub}_ses-02"])
         self.assertTrue(self.in_work("ses-01/anat/*"))
+        self.assertTrue(self.in_work(f"sub-{self.p.sub}_ses-01/label/lh.aparc.annot"))
+
+    def test_surfaces_in_a_folder_that_fmriprep_would_not_use_are_set_aside(self):
+        self.p.t1w()
+        self.p.bold()
+        self.ok(self.p.preprocess("run", stamp="A"))
+        subjects = self.p.deriv / prep.FREESURFER
+        for name in (f"sub-{self.p.sub}", f"sub-{self.p.sub}_ses-02"):  # an older fMRIPrep, another session
+            with self.subTest(name):
+                self.write(subjects / name / "label/lh.aparc.annot")
+                time.sleep(1)  # each run names the folder for what it kept by the second
+                self.assertIn(f"not {name}", self.ok(self.p.preprocess("run", stamp="B")))
+                self.assertEqual([p.name for p in prep.surface_folders(self.p.deriv, self.p.sub)],
+                                 [f"sub-{self.p.sub}_ses-01"])
+                self.assertTrue(self.in_work(f"{name}/label/lh.aparc.annot"))
+
+    def test_surfaces_belong_to_the_record(self):
+        self.p.t1w()
+        self.p.bold()
+        self.ok(self.p.preprocess("run", stamp="A"))
+        annot = next((self.p.deriv / prep.FREESURFER).rglob("lh.aparc.annot"))
+        annot.write_text("edited")
+        self.refused(self.p.preprocess("verify"), "lh.aparc.annot")
 
     def surfaces(self):
         """The run whose surfaces are in use."""
-        annot = self.p.deriv / prep.FREESURFER / f"sub-{self.p.sub}/label/lh.aparc.annot"
+        annot = self.p.deriv / prep.FREESURFER / f"sub-{self.p.sub}_ses-01/label/lh.aparc.annot"
         return json.loads(annot.read_text())["stamp"]
 
     def unproven(self):
@@ -392,7 +417,7 @@ class Rerun(PreprocessCase):
                 shutil.rmtree(self.p.deriv, ignore_errors=True)
                 shutil.rmtree(self.p.root / "work", ignore_errors=True)
                 self.ok(self.p.preprocess("run", stamp="A"))
-                edit = self.p.deriv / prep.FREESURFER / f"sub-{self.p.sub}/mri/brainmask.mgz"
+                edit = self.p.deriv / prep.FREESURFER / f"sub-{self.p.sub}_ses-01/mri/brainmask.mgz"
                 edit.write_text("edited by hand")
                 self.forget()
                 if case == "no processing view":
@@ -544,6 +569,14 @@ class Adopt(PreprocessCase):
         self.forget()
         shutil.rmtree(self.p.root / "work/passes")
         self.assertGreater(self.ok(self.p.preprocess("adopt")).count("NOT PROVEN"), out.count("NOT PROVEN"))
+
+    def test_motion_references_written_before_the_anatomy_are_normal(self):
+        self.forget()
+        os.utime(self.b1, (0, 0))
+        name = self.b1.name.replace("_bold.nii.gz", "_desc-hmc_boldref.nii.gz")
+        self.write(self.p.main / "ses-01/func" / name)
+        self.age(1, name)
+        self.assertNotIn("PROBLEM", self.ok(self.p.preprocess("adopt")))
 
     def test_mixed_runs_are_refused(self):
         self.forget()

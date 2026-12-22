@@ -33,6 +33,19 @@ VMAX = 10
 CONDITION_COLORS = ["#555555", "#2f5d8a", "#6e4b8a", "#2e7d5b", "#8a5a2b", "#7a3b4e"]
 
 
+def clear_frames(folder):
+    """An empty frame folder. ffmpeg would append frames left by a longer earlier run."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("frame_*.png"):
+        old.unlink()
+
+
+def task_columns(columns, spec):
+    """Indices of the task's design columns, its baseline condition included where that is modelled."""
+    conditions = [*spec["labels"], spec["baseline"][0]]
+    return [i for i, col in enumerate(columns) if col.removesuffix("_derivative") in conditions]
+
+
 def zmap_path(sub, task, contrast):
     return fl.OUT / f"sub-{sub}" / f"sub-{sub}_task-{task}_contrast-{contrast}_stat-z.nii.gz"
 
@@ -83,7 +96,7 @@ def spin(sub, zmap, out, title):
         s = surfaces(sub, hemi)
         tex = surface.vol_to_surf(zmap, s["pial"], inner_mesh=s["white"], kind="depth", n_samples=10)
         data[hemi] = (surface.load_surf_mesh(s["inflated"]), tex, surface.load_surf_data(s["sulc"]))
-    out.mkdir(parents=True, exist_ok=True)
+    clear_frames(out)
     with ProcessPoolExecutor(8) as pool:
         list(pool.map(spin_frame, [(i, data, out, title) for i in range(SPIN_FRAMES)]))
 
@@ -113,7 +126,7 @@ def sweep(sub, zmap, out, title):
     brain = nib.load(brain_path)
     xs = fl.apply_affine(brain.affine, np.argwhere(np.asarray(brain.dataobj) > 0))[:, 0]
     cuts = np.arange(xs.min() + 4, xs.max() - 4, SWEEP_STEP_MM)
-    out.mkdir(parents=True, exist_ok=True)
+    clear_frames(out)
     with ProcessPoolExecutor(8) as pool:
         list(pool.map(sweep_frame, [(i, x, zmap, t1w, out, title) for i, x in enumerate(cuts)]))
 
@@ -166,12 +179,8 @@ def timecourse(sub, task, zmap, out, title):
     dm = make_first_level_design_matrix(frame_times, events, hrf_model=fl.HRF_MODEL, drift_model="cosine",
                                         high_pass=fl.high_pass(spec), add_regs=confounds.to_numpy(),
                                         add_reg_names=list(confounds.columns))
-    task_conds = list(spec["labels"])
     X = dm.to_numpy()
-    task_idx = [
-        i for i, col in enumerate(dm.columns)
-        if col in task_conds or any(col == f"{c}_derivative" for c in task_conds)
-    ]
+    task_idx = task_columns(dm.columns, spec)
     nuisance_idx = [i for i in range(X.shape[1]) if i not in task_idx and dm.columns[i] != "constant"]
 
     data = np.asarray(img.dataobj)
@@ -198,7 +207,7 @@ def timecourse(sub, task, zmap, out, title):
     cond_patches = [mpatches.Patch(color=cond_colors[c], alpha=0.6, label=cond_labels[c]) for c in cond_labels]
     baseline_name = spec["baseline"][1]
 
-    out.mkdir(parents=True, exist_ok=True)
+    clear_frames(out)
     t = frame_times  # the times the design (and so the block shading) is built at
     colors = {"left IFG": "#ff7b39", "right IFG": "#4fb3ff"}
     ylim = max(np.abs(c).max() for c, _, _ in traces.values()) * 1.1

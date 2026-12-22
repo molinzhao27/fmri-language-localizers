@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import re
+import sys
 import tempfile
 import unittest
 import warnings
@@ -12,12 +13,17 @@ from unittest.mock import patch
 
 import nibabel as nib
 import numpy as np
+import pandas as pd
 from scipy.spatial.transform import Rotation
 
 import firstlevel as fl
 import make_report
 import regional_qc
 import surface_report as report
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "extras"))
+import animate
+import brainmovie
 
 LPS = np.diag([-1.0, -1.0, 1.0])
 
@@ -227,6 +233,98 @@ class RunCoverage(unittest.TestCase):
         self.assertNotIn("Runs left out", old)
         new = self.page(f"{self.head}\tused\texclusion_reason\n{self.ran.format('production', '01')}\tyes\t\n")
         self.assertNotIn("Runs left out", new)
+
+
+class SerialPool:
+    """Stands in for the process pool: every rendering job leaves its empty frame file."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def map(self, function, jobs, chunksize=1):
+        for job in jobs:
+            if isinstance(job[0], Path):
+                job[0].touch()
+            else:
+                (next(a for a in job if isinstance(a, Path)) / f"frame_{job[0]:04d}.png").touch()
+        return []
+
+
+class AnimationFrames(unittest.TestCase):
+    """ffmpeg reads whatever frame_*.png is there, so frames of a longer earlier run must go."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def leftovers(self, folder):
+        folder.mkdir(parents=True)
+        (folder / "frame_9000.png").touch()
+        (folder / "notes.txt").touch()  # not ours
+
+    def frames(self, folder):
+        return sorted(p.name for p in folder.glob("frame_*.png"))
+
+    def test_spin_and_sweep_start_from_an_empty_folder(self):
+        brain = self.root / "brain.nii.gz"
+        nib.save(nib.Nifti1Image(np.ones((30, 4, 4), np.uint8), np.eye(4)), brain)
+        for name in ("spin", "sweep"):
+            self.leftovers(self.root / name)
+        with patch.object(animate, "ProcessPoolExecutor", SerialPool), \
+                patch.object(animate, "surfaces", lambda *a: dict.fromkeys(("pial", "white", "inflated", "sulc"), "x")), \
+                patch("nilearn.surface.vol_to_surf", return_value=None), \
+                patch("nilearn.surface.load_surf_mesh", return_value=None), \
+                patch("nilearn.surface.load_surf_data", return_value=None), \
+                patch.object(fl, "anat_file", lambda sub, name: brain):
+            animate.spin("X", "z.nii.gz", self.root / "spin", "t")
+            animate.sweep("X", "z.nii.gz", self.root / "sweep", "t")
+        self.assertEqual(len(self.frames(self.root / "spin")), animate.SPIN_FRAMES)
+        self.assertEqual(self.frames(self.root / "sweep"), [f"frame_{i:04d}.png" for i in range(14)])
+        self.assertTrue((self.root / "sweep/notes.txt").exists())
+
+    def test_movie_clears_run_and_cycle(self):
+        out = self.root / "derivatives/animations/sub-X/movie-almsemanticvisual"
+        for name in ("run", "cycle"):
+            self.leftovers(out / name)
+        blocks = pd.DataFrame({"trial_type": ["language"], "onset": [0.0], "duration": [8.0]})  # one block: no cycle
+
+        class Masker:
+            def __init__(self, **kwargs):
+                pass
+
+            fit_transform = inverse_transform = lambda self, x, **kwargs: x
+
+        with contextlib.ExitStack() as s:
+            for target, name, value in (
+                (fl, "ROOT", self.root), (fl, "usable_runs", lambda *a: [Path("sub-X_space-T1w_bold.nii.gz")]),
+                (fl, "timing", lambda bold: (2.0, 0.5)), (fl, "confounds_for", lambda path: (pd.DataFrame({"a": [0.0]}),)),
+                (fl, "events_for", lambda bold: blocks), (fl, "blocks", lambda raw, conditions: blocks),
+                (fl, "press_events", lambda raw: pd.DataFrame()),
+                (brainmovie, "find_anat", lambda *a: "x"), (brainmovie, "ProcessPoolExecutor", SerialPool),
+                (sys, "argv", ["brainmovie.py", "X"]),
+            ):
+                s.enter_context(patch.object(target, name, value))
+            s.enter_context(patch("nilearn.maskers.NiftiMasker", Masker))
+            s.enter_context(patch("nilearn.surface.vol_to_surf", return_value=np.zeros((3, 5))))
+            s.enter_context(patch("nilearn.surface.load_surf_mesh", return_value=None))
+            s.enter_context(patch("nilearn.surface.load_surf_data", return_value=np.zeros(3)))
+            s.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            brainmovie.main()
+        self.assertEqual(self.frames(out / "run"), [f"frame_{i:04d}.png" for i in range(10)])
+        self.assertEqual(self.frames(out / "cycle"), [])
+
+    def test_modelled_baseline_blocks_are_task_not_nuisance(self):
+        columns = ["language", "language_derivative", "control", "control_derivative", "trans_x", "drift_1", "constant"]
+        spec = {"labels": {"language": "language blocks"}, "baseline": ("control", "control blocks")}
+        self.assertEqual(animate.task_columns(columns, spec), [0, 1, 2, 3])
+        self.assertEqual(animate.task_columns(["language", "trans_x", "constant"], spec), [0])
 
 
 if __name__ == "__main__":

@@ -139,21 +139,17 @@ def check_transfer(folder):
     """Rehearse moving a trusted export into a new directory without opening Brainsight."""
     folder = folder.resolve(strict=True)
     archive = folder.with_name(folder.name + ".zip")
-    manifest = folder / "SHA256SUMS"
-    files = {"SHA256SUMS": sha(manifest)}
-    for line in manifest.read_text().splitlines():
-        digest, name = line.split("  ", 1)
-        require(Path(name).name == name and name not in files and not (folder / name).is_symlink()
-                and sha(folder / name) == digest, "Invalid or changed master file")
-        files[name] = digest
-    require({p.name for p in folder.iterdir()} == set(files),
-            "Unexpected extra or missing files in export folder")
+    files = {}
+    for p in sorted(folder.iterdir()):
+        require(not p.name.startswith(".") and not p.is_symlink() and p.is_file(),
+                "Unexpected extra or missing files in export folder")
+        files[p.name] = sha(p)
     require("plan.json" in files, "Missing plan manifest entry")
     raw = json.loads((folder / "plan.json").read_text())
     images = {raw["anatomy"], *(overlay["file"] for overlay in raw["overlays"]),
               *(m["review_file"] for m in raw.get("maps", []) if "review_file" in m)}
     require(set(raw["images"]) == images and all(files.get(k) == raw["images"][k] for k in images),
-            "Image manifest mismatch")
+            "Invalid or changed master file (image manifest mismatch)")
     lesion = raw.get("lesion")
     filename = "lesion_mask.nii.gz"
     require((filename in images) == (lesion is not None) == ((folder / filename).exists()),

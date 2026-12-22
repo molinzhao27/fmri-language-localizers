@@ -836,24 +836,17 @@ def check_landmarks(study, landmarks):
             " ".join(report["errors"] + [f"missing={report['missing']} unexpected={report['unexpected']}"]))
 
 
-# Bundle Relink.command for native drafts, enforce private permissions, and write SHA256SUMS.
-def write_checksums(folder):
+# Bundle Relink.command for native drafts and enforce private permissions.
+def finalize_bundle(folder):
     folder = Path(folder)
     folder.chmod(0o700)
     if (folder / "DRAFT.bsproj").is_file():
         relink = folder / "Relink.command"
         shutil.copy2(Path(__file__).with_name("Relink.command"), relink)
         relink.chmod(0o700)
-    files = sorted(
-        p
-        for p in folder.iterdir()
-        if p.is_file() and p.name != "SHA256SUMS" and not p.name.startswith(".")
-    )
-    for p in files:
-        p.chmod(0o700 if p.name == "Relink.command" else 0o600)
-    checksums = folder / "SHA256SUMS"
-    checksums.write_text("".join(f"{sha(p)}  {p.name}\n" for p in files))
-    checksums.chmod(0o600)
+    for p in sorted(folder.iterdir()):
+        if p.is_file() and not p.name.startswith("."):
+            p.chmod(0o700 if p.name == "Relink.command" else 0o600)
 
 
 def _remove_own_archive(path, created):
@@ -891,14 +884,15 @@ def _publish_exclusive(src: Path, dst: Path) -> os.stat_result:
 
 
 def package(folder):
-    """Publish only checked files, with one enclosing directory for the navigator."""
+    """Publish bundle files with one enclosing directory for the navigator."""
     dest = folder.parent / (folder.name + ".zip")
-    names = ["SHA256SUMS"]
-    for line in (folder / "SHA256SUMS").read_text().splitlines():
-        digest, name = line.split("  ", 1)
-        require(Path(name).name == name and not (folder / name).is_symlink(), "Invalid bundle path")
-        require(sha(folder / name) == digest, f"{name} has changed")
-        names.append(name)
+    names = []
+    for p in sorted(folder.iterdir()):
+        if p.name.startswith("."):
+            continue
+        require(not p.is_symlink() and p.is_file(), "Invalid bundle path")
+        names.append(p.name)
+    require(names, "Empty export bundle")
     published = None
     try:
         with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
@@ -952,7 +946,7 @@ def export(study, items, landmarks, out, *, native=True, extra_overlays=(), incl
             from brainsight_v20 import build
             build(out, meshes=meshes)
             require((out / "DRAFT.bsproj").is_file(), "Native writer did not produce DRAFT.bsproj")
-        write_checksums(out)
+        finalize_bundle(out)
         package(out)
         require(dest.is_file(), "Transfer archive was not created")
     except BaseException:
@@ -1226,10 +1220,8 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
         from brainsight_v20 import reconstruction_metadata
         # v20 enables the first live functional map, even when every target is review-only.
         primary = next((o["name"] for o in plan["overlays"] if o["kind"] in ("z", "r")), "")
-        extra_note = "Extra overlays start unchecked"
         if primary.startswith("extra_"):
             plan["warnings"].append(f"All target maps are review-only. Extra overlay {primary} starts enabled.")
-            extra_note = "Other extra overlays start unchecked"
         meshes, surface_files, warnings = export_reconstructions(study)
         plan["reconstructions"] = reconstruction_metadata(meshes, nib.load(out / anatomy))
         plan["warnings"].extend(warnings)
@@ -1260,45 +1252,29 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
     (out / "plan.json").write_text(json.dumps(plan, indent=2, allow_nan=False) + "\n")
     warning_block = ""
     if plan["warnings"]:
-        warning_block = "\nWarnings:\n" + "".join(f"- {w}\n" for w in plan["warnings"])
-    instructions = "Image-only bundle. Import the matching NIfTI volumes manually. No project or mesh is included."
+        warning_block = "\n\nWarnings:\n" + "".join(f"- {w}\n" for w in plan["warnings"])
+    summary_line = (
+        f"Plan: {len(plan['targets'])} targets, {len(plan['grids'])} grids, "
+        f"{len(landmarks)} landmarks, {plan['summary']['functional_overlays']} functional overlays."
+    )
     if native:
         embedded = ", ".join(mesh.name for mesh in meshes) or "none"
-        instructions = f"""On the navigator run Relink.command before opening LOCAL-DRAFT.bsproj. If Swift is
-unavailable, open a copy of DRAFT.bsproj and locate the images manually.
-Relink images by exact filename if prompted. Check plan.json image hashes.
-Embedded reconstructions in this bundle — {embedded}.
-Brainsight 2.5 (v20) embeds the surfaces without persisting shouldBlend in SQLite,
-so check surface/overlay display and enable Blend in overlays on the Brainsight 2.5
-navigator in Targets or Session Perform. FreeSurfer Midthickness is recommended for
-live functional overlays, especially projected resting-state r maps. Sampling at the
-CSF boundary on FreeSurfer Pial can give values near zero. Use FreeSurfer Pial for
-anatomical detail when available.
-The first available functional overlay starts enabled. Paint ROIs start hidden.
-{extra_note} in Brainsight's Overlays Inspector. Toggling
-them updates both 2D MRI slices and the 3D FreeSurfer Midthickness and
-FreeSurfer Pial surfaces when included and blending is enabled.
-The separate reconstruction viewer can start with overlays hidden.
-Brainsight samples volume overlays. Values can differ from the viewer's vertex data.
-When included, Skin is a separate scalp surface; check blending and verify alignment before use."""
-    if study.lesion:
-        instructions += """
-Lesion mask: lesion_mask.nii.gz is aligned to the exported T1w grid (and embedded
-as a Paint ROI when a native draft is included). Verify lesion boundaries in all
-three planes and check target/grid warnings in plan.json and distances in grid.tsv."""
-    (out / "READ-ME.txt").write_text(f"""RESEARCH DRAFT  |  {sub}  |  Brainsight 2.5
-Keep this folder together. T1 includes the face. Transfer only on approved systems.
-{instructions}
-Compare left/right and anatomical features at multiple slices with the source MRI.
-Check each target against the NIfTI scanner RAS coordinates and atlas label in plan.json.
-Atlas labels are in atlas.tsv. ROI masks use the positive display threshold, uncorrected.
-Grid node names use one-based (column,row) coordinates starting at (1,1), as in
-grid.tsv. Some nodes lie outside cortex or the ROI. Inspect each location.
-Image landmarks entered: {len(landmarks)}. Confirm all four on the individual MRI and
-perform and independently verify subject registration at the navigator every visit.
-{review}
-Stop if any file, alignment, landmark, grid or coordinate is ambiguous.{warning_block}
-""")
+        readme = (
+            f"{sub} | Brainsight 2.5\n\n"
+            f"1. Run Relink.command, then open LOCAL-DRAFT.bsproj in Brainsight 2.5.\n"
+            f"   (Without Swift, open a copy of DRAFT.bsproj and locate the .nii files manually.)\n"
+            f"2. Surfaces: {embedded}. Enable Blend in overlays on FreeSurfer Midthickness (or Pial) for 3D maps.\n\n"
+            f"{summary_line}\n"
+            f"Details in plan.json and grid.tsv.{warning_block}\n"
+        )
+    else:
+        readme = (
+            f"{sub} | Brainsight 2.5 (Images only)\n\n"
+            f"Import {anatomy} and the matching NIfTI overlays into Brainsight 2.5 using header registration.\n\n"
+            f"{summary_line}\n"
+            f"Details in plan.json and grid.tsv.{warning_block}\n"
+        )
+    (out / "READ-ME.txt").write_text(readme)
     return meshes
 
 

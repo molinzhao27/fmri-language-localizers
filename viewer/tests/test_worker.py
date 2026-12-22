@@ -365,9 +365,10 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual((report["summary"]["functional_overlays"], report["summary"]["overlays"]), (3, 6))
         self.assertEqual(v20.validate(folder)["overlays"], 4)  # three functional maps plus aparc
         instructions = (folder / "READ-ME.txt").read_text()
-        for phrase in ("Extra overlays start unchecked", "Overlays Inspector", "2D MRI slices",
-                       "FreeSurfer Midthickness", "FreeSurfer Pial"):
+        for phrase in ("Relink.command", "Blend in overlays",
+                       "FreeSurfer Midthickness", "FreeSurfer Pial", "Skin"):
             self.assertIn(phrase, instructions)
+        self.assertFalse((folder / "SHA256SUMS").exists())
         app = Path("/Applications/Brainsight.app")
         if (app / "Contents/Resources/BSProjectDocument.momd/BSProjectDocument20.mom").is_file():
             check = subprocess.run(["swift", ROOT / "tests/check_brainsight_model.swift", app, folder],

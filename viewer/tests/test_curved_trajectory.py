@@ -499,7 +499,8 @@ class CurvedTrajectories(unittest.TestCase):
             self.assertEqual((row["angle_mode"], row["alignment_status"]), ("manual", "unavailable"))
             for key in ("gyrus_angle", "gyrus_coherence", "gyrus_trace", "gyrus_sign_score", "alignment_vertex"):
                 self.assertEqual(row[key], "")
-        self.assertIn("twist and accessibility", (self.folder / "READ-ME.txt").read_text())
+        self.assertIn("Brainsight 2.5", (self.folder / "READ-ME.txt").read_text())
+        self.assertIn("plan.json", (self.folder / "READ-ME.txt").read_text())
 
     def test_plan_rejects_bad_poses_and_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:

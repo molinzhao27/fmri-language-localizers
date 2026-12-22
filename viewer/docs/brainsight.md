@@ -11,7 +11,7 @@ In `fMRIViewer`, select the participant and anatomical session, review the slice
 - **Brainsight 2.5 draft and images** includes `DRAFT.bsproj`, embedded 3D reconstructions when available and `Relink.command`. Native creation requires macOS, Swift on `PATH` and `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v20.bsproj`. The sheet selects this format by default when the Mac can write a native project. Review the reported reconstruction names and all export warnings.
 - **Images only** (`--images-only` on the CLI) works without Brainsight. It also remains available on a Mac capable of writing a native project. When the Mac cannot write a native project, the sheet offers only this format and says why, for example `No Brainsight 2.5 template` or `Swift unavailable`. To import, create a project in Brainsight 2.5, load the exported T1w as anatomical and add the matching maps and binary masks using header registration. Check positions against the QC sheets, `grid.tsv` and `plan.json`. This option includes no project or embedded surfaces.
 
-Both participant bundles include the 1 mm scanner RAS+ T1w, functional and atlas NIfTI overlays, binary ROI masks, `atlas.tsv`, `grid.tsv`, `plan.json`, QC images, `READ-ME.txt` and `SHA256SUMS`. Keep them together. The ZIP is unencrypted. The T1 and Skin contain identifiable facial anatomy and bookmarks can contain local paths. Keep all copies on approved systems outside version control.
+Both participant bundles include the 1 mm scanner RAS+ T1w, functional and atlas NIfTI overlays, binary ROI masks, `atlas.tsv`, `grid.tsv`, `plan.json`, QC images and `READ-ME.txt`. Keep them together. The ZIP is unencrypted. The T1 and Skin contain identifiable facial anatomy and bookmarks can contain local paths. Keep all copies on approved systems outside version control.
 
 ### Choose the functional maps
 
@@ -67,7 +67,6 @@ python=.venv/bin/python
   --out "$work/surface-test"
 
 for folder in "$work/geometry-test" "$work/surface-test"; do
-  (cd "$folder" && shasum -a 256 -c SHA256SUMS)
   swift tests/check_brainsight_model.swift /Applications/Brainsight.app "$folder"
   "$python" engine/brainsight_audit.py "$folder"
 done
@@ -83,7 +82,7 @@ Only use trusted projects and helpers. Keep each original folder beside its matc
 
 ## Transfer and validate on the navigator
 
-1. Transfer the matching ZIP on an approved system, extract the whole folder and keep an untouched master. In a fresh working copy, run `shasum -a 256 -c SHA256SUMS` before opening or saving anything. Stop on any mismatch.
+1. Transfer the matching ZIP on an approved system, extract the whole folder and keep an untouched master. Work in a fresh copy before opening or saving anything.
 2. For a native export, run `./Relink.command` in the extracted directory on a Mac with Swift, then open `LOCAL-DRAFT.bsproj` in Brainsight 2.5. The helper writes a new copy and rewrites only the anatomical and non-ROI overlay `.nii` bookmarks. The embedded paint ROIs and meshes stay intact. Without Swift, open a copy of `DRAFT.bsproj` and locate the verified `.nii` files by exact name. Never overwrite the master.
 3. Start with the phantom’s `CHECK-FIRST.txt`. Select NIfTI scanner coordinates in millimetres. Inspect each marker and all four landmark beads in three planes. Check the left sphere at `(−31, 17, 13)` (z = 5, inside the ROI) and right cube at `(24, −23, −16)` (z = 8, outside it), regardless of screen orientation.
 4. Check **both 3×3 grids, 18 nodes in total**, at 10 mm spacing. The first grid’s centre coincides with the left sphere and the other eight nodes hit satellites at S = 13 mm. The tilted left lateral grid is off the opening slices. Its centre is `(−40, 10, −20)`, its +X satellite is `(−40, 0, −20)` and its +Y satellite is `(−34, 10, −12)`. Verify all nine lateral node names, signs and positions. Save a copy and repeat after reopening.

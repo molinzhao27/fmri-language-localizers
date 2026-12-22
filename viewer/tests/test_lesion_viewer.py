@@ -350,7 +350,7 @@ class LesionTests(unittest.TestCase):
         self.assertTrue(bp.same_grid(image, nib.load(folder / plan["anatomy"])))
         self.assertEqual(image.get_data_dtype(), np.uint8)
         np.testing.assert_array_equal(np.asarray(image.dataobj), self.mask)
-        self.assertIn(f"{bp.sha(file)}  {file.name}", (folder / "SHA256SUMS").read_text())
+        self.assertFalse((folder / "SHA256SUMS").exists())
         self.assertEqual(plan["images"][file.name], bp.sha(file))
         self.assertEqual(plan["lesion"]["source"], "nnunet")
         self.assertTrue(any("inside lesion" in w for w in plan["lesion"]["warnings"]))

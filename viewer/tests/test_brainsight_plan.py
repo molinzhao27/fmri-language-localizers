@@ -423,7 +423,7 @@ class PlanningTests(unittest.TestCase):
     def test_all_publication_failures_clean_the_private_draft(self):
         s = self.study()
         item = s.draft("L-precentral", 3.1, size=1)
-        for name in ("brainsight_plan._write", "brainsight_v20.build", "brainsight_plan.write_checksums",
+        for name in ("brainsight_plan._write", "brainsight_v20.build", "brainsight_plan.finalize_bundle",
                      "brainsight_plan.package"):
             out = self.root / name
             with self.subTest(step=name), patch(name, side_effect=RuntimeError("interrupted")):
@@ -708,17 +708,18 @@ class PlanningTests(unittest.TestCase):
                 mode = (info.external_attr >> 16) & 0o777
                 self.assertEqual(mode, 0o600, info.filename)
 
-        # Verify write_checksums sets 0o700 on Relink.command and 0o600 on data files.
+        # Verify finalize_bundle sets 0o700 on Relink.command and 0o600 on data files, without SHA256SUMS.
         native_dir = self.root / "native_perms"
         native_dir.mkdir(mode=0o755)
         (native_dir / "DRAFT.bsproj").write_bytes(b"sqlite")
         (native_dir / "DRAFT.bsproj").chmod(0o644)
         (native_dir / "sub-X_T1w.nii").write_bytes(b"nifti")
         (native_dir / "sub-X_T1w.nii").chmod(0o644)
-        bp.write_checksums(native_dir)
+        bp.finalize_bundle(native_dir)
         self.assertEqual(stat.S_IMODE(native_dir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((native_dir / "Relink.command").stat().st_mode), 0o700)
-        for name in ("DRAFT.bsproj", "sub-X_T1w.nii", "SHA256SUMS"):
+        self.assertFalse((native_dir / "SHA256SUMS").exists())
+        for name in ("DRAFT.bsproj", "sub-X_T1w.nii"):
             self.assertEqual(stat.S_IMODE((native_dir / name).stat().st_mode), 0o600, name)
 
         # Verify picker.render guards study.window <= 0 without division by zero.

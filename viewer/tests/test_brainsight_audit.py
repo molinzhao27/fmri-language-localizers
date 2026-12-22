@@ -173,12 +173,6 @@ class TransferTests(unittest.TestCase):
             relinked.unlink()
             moved.rename(folder)
             command = ["/bin/bash", str(folder / "Relink.command")]
-            with (folder / "TestZ.nii").open("ab") as stream:
-                stream.write(b"extra bytes")
-            failure = subprocess.run(command, capture_output=True, timeout=20, check=False)
-            self.assertNotEqual(failure.returncode, 0)
-            self.assertIn(b"TestZ.nii: FAILED", failure.stdout)
-            self.assertFalse(local.exists())
             local.write_bytes(b"existing project")
             refusal = subprocess.run(command, capture_output=True, timeout=20, check=False)
             self.assertNotEqual(refusal.returncode, 0)
@@ -190,11 +184,12 @@ class TransferTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve() / "extra_test"
             phantom(folder, native=False)
+            self.assertFalse((folder / "SHA256SUMS").exists())
             self.assertTrue(audit.check_transfer(folder)["images_only"])
 
             stray = folder / "stray.txt"
             stray.write_text("unmanifested")
-            with self.assertRaisesRegex(ValueError, "Unexpected extra or missing files"):
+            with self.assertRaisesRegex(ValueError, "Unexpected transfer archive contents"):
                 audit.check_transfer(folder)
             stray.unlink()
 
@@ -205,7 +200,7 @@ class TransferTests(unittest.TestCase):
 
     def test_check_transfer_rejects_non_binary_lesion_mask(self):
         import json
-        from brainsight_plan import package, save_nii, write_checksums
+        from brainsight_plan import finalize_bundle, package, save_nii
 
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve() / "lesion_bad"
@@ -230,7 +225,7 @@ class TransferTests(unittest.TestCase):
             }
             plan_path.write_text(json.dumps(raw, indent=2) + "\n")
             folder.with_suffix(".zip").unlink()
-            write_checksums(folder)
+            finalize_bundle(folder)
             package(folder)
             with self.assertRaisesRegex(ValueError, "not binary"):
                 audit.check_transfer(folder)

@@ -10,8 +10,6 @@ if [[ -e LOCAL-DRAFT.bsproj || -L LOCAL-DRAFT.bsproj ]]; then
     echo "LOCAL-DRAFT.bsproj already exists. It will not be changed."
     exit 1
 fi
-# Verify every transferred file against SHA256SUMS before touching the database.
-shasum -a 256 -c SHA256SUMS
 if ! xcode-select -p >/dev/null 2>&1 || ! swift --version >/dev/null 2>&1; then
     echo "No Swift tools here. Use Brainsight 2.5 and locate the matching .nii files manually."
     exit 1

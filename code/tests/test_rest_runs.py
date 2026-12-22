@@ -494,7 +494,10 @@ class HcpRestChecks(unittest.TestCase):
                     SliceTiming=list(np.linspace(0.0, 0.72, 72)))
         self.assertEqual(list(hcp.differences(good, expected, zooms)), [])
 
-        # PartialFourier != 1 or missing or bool.
+        # PartialFourier is written only when it is used, so a missing field means off.
+        absent = {k: v for k, v in good.items() if k != "PartialFourier"}
+        self.assertEqual(list(hcp.differences(absent, expected, zooms)), [])
+        self.assertEqual(list(hcp.differences(dict(good, PartialFourier=1), expected, zooms)), [])
         self.assertTrue(any("PartialFourier" in m for m in hcp.differences(dict(good, PartialFourier=0.75), expected, zooms)))
         self.assertTrue(any("PartialFourier" in m for m in hcp.differences(dict(good, PartialFourier=True), expected, zooms)))
 

@@ -16,10 +16,12 @@ TARGET = {
     "RepetitionTime": 0.800, "EchoTime": 0.037, "FlipAngle": 52,
     "MultibandAccelerationFactor": 8, "PercentPhaseFOV": 100,
     "BaseResolution": 104, "ReconMatrixPE": 104, "AcquisitionMatrixPE": 104,
-    "PhaseResolution": 1, "PartialFourier": 1, "MagneticFieldStrength": 3,
+    "PhaseResolution": 1, "MagneticFieldStrength": 3,
     "PixelBandwidth": 2290, "SliceThickness": 2,
     "EffectiveEchoSpacing": 0.00058, "TotalReadoutTime": 103 * 0.00058,
 }
+# Acceleration factors the converter writes only when they are in use: missing means off.
+ABSENT_OR_ONE = ("PartialFourier", "ParallelReductionFactorInPlane")
 OPPOSITE = {"L": "R", "R": "L", "P": "A", "A": "P", "I": "S", "S": "I"}
 EXPECTED_SLICES = 72
 
@@ -47,10 +49,10 @@ def differences(meta, shape, zooms):
         tolerance = 0.01 if field in ("EffectiveEchoSpacing", "TotalReadoutTime") else 0.001
         if not _is_number(value) or not math.isclose(value, target, rel_tol=tolerance):
             yield f"{field} {value}, expected {target:g}"
-    in_plane = meta.get("ParallelReductionFactorInPlane")
-    if in_plane is not None:
-        if not _is_number(in_plane) or not math.isclose(in_plane, 1, rel_tol=0.001):
-            yield f"ParallelReductionFactorInPlane {in_plane}, expected absent or 1"
+    for field in ABSENT_OR_ONE:
+        value = meta.get(field)
+        if value is not None and (not _is_number(value) or not math.isclose(value, 1, rel_tol=0.001)):
+            yield f"{field} {value}, expected absent or 1"
     tr = meta.get("RepetitionTime")
     if len(zooms) >= 4 and _is_number(tr):
         if not _is_number(zooms[3]) or not math.isclose(zooms[3], tr, rel_tol=0.001, abs_tol=0.001):

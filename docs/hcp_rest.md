@@ -25,7 +25,7 @@ See [Harms et al.](https://doi.org/10.1016/j.neuroimage.2018.09.060) for the des
 3. Record the acquisition version and keep the old long-TE runs in a separate stratum. Estimate AP/PA agreement within each session and independent agreement between sessions. Preserve single-run summaries. The pipeline's split-half value compares phase-encoding polarities across all runs, so it cannot establish cross-session stability.
 4. The native-surface connectivity branch here uses fMRIPrep, nuisance regression, censoring and band-pass filtering. Its seeds are study-specific. For processing parity, also retain the correct structural and field-map inputs and plan a separate validated [HCP pipeline](https://github.com/Washington-University/HCPpipelines) branch. The [2026 AABC release](https://www.humanconnectome.org/study/hcp-lifespan-aging/data-releases) recommends multimodal registration and cleaning of spatially and temporally structured noise. That data release does not imply a new scanner prescription.
 
-Run this read-only check once per AP/PA pair, in acquisition order, with converted NIfTI files and their adjacent JSON sidecars. It flags missing fields for review. It does not validate the spin echoes or certify equivalence to HCP.
+Run this read-only check once per AP/PA pair, in acquisition order, with converted NIfTI files and their adjacent JSON sidecars. It flags missing fields for review, except partial Fourier and in-plane acceleration, which converters write only when they are in use. It does not validate the spin echoes or certify equivalence to HCP.
 
 ```bash
 python3 code/check_hcp_rest.py path/to/AP_bold.nii.gz path/to/PA_bold.nii.gz

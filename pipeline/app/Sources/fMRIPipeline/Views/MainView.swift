@@ -17,7 +17,7 @@ struct MainView: View {
         } detail: {
             VStack(spacing: 0) {
                 if let message = state.bannerMessage {
-                    bannerView(message: message, isError: state.bannerIsError)
+                    bannerView(message: message, style: state.bannerStyle)
                 }
 
                 Group {
@@ -38,6 +38,17 @@ struct MainView: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
+        // The buttons answer the question and thereby close it.
+        .alert(
+            state.confirmations.first?.title ?? "",
+            isPresented: Binding(get: { !state.confirmations.isEmpty }, set: { _ in }),
+            presenting: state.confirmations.first
+        ) { request in
+            Button("Cancel", role: .cancel) { state.answer(request, false) }
+            Button(request.confirmLabel, role: .destructive) { state.answer(request, true) }
+        } message: { request in
+            Text(request.message)
+        }
     }
 
     // MARK: - Sidebar
@@ -201,14 +212,19 @@ struct MainView: View {
 
     // MARK: - Banner & Footer
 
-    private func bannerView(message: String, isError: Bool) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(isError ? Color.red : Color.green)
+    private func bannerView(message: String, style: BannerStyle) -> some View {
+        let color: Color = switch style {
+        case .success: .green
+        case .warning: .orange
+        case .error: .red
+        }
+        return HStack(spacing: 10) {
+            Image(systemName: style == .success ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(color)
             Text(message)
                 .font(.callout)
                 .textSelection(.enabled)
-                .lineLimit(2)
+                .lineLimit(style == .success ? 2 : 8)
             Spacer()
             Button {
                 state.dismissBanner()
@@ -220,7 +236,7 @@ struct MainView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(isError ? Color.red.opacity(0.10) : Color.green.opacity(0.10))
+        .background(color.opacity(0.10))
         .overlay(alignment: .bottom) { Divider() }
     }
 

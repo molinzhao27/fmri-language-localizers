@@ -73,6 +73,30 @@ public struct LaunchStageItem: Identifiable, Equatable, Sendable {
     public var detail: String
 }
 
+public enum BannerStyle: Equatable, Sendable {
+    case success
+    case warning
+    case error
+}
+
+/// A question the engine asked by refusing a command. The user's answer decides whether the command is repeated.
+public struct ConfirmationRequest: Identifiable, Equatable, Sendable {
+    public let id = UUID()
+    public let title: String
+    public let message: String
+    public let confirmLabel: String
+}
+
+/// Everything an inspection depends on. A plan is only valid for the inputs it was made from.
+struct InspectionInputs: Equatable, Sendable {
+    var mode: IngestInputMode
+    var dicomPaths: [String]
+    var behaviorPath: String
+    var bidsPath: String
+    var subjectId: String
+    var sessionId: String
+}
+
 @MainActor
 @Observable
 public final class AppState {
@@ -92,27 +116,42 @@ public final class AppState {
 
     // Global feedback & active work bar
     public var bannerMessage: String?
-    public var bannerIsError: Bool = false
+    public var bannerStyle: BannerStyle = .success
+    /// Questions waiting for an answer; the first one is shown.
+    public private(set) var confirmations: [ConfirmationRequest] = []
+    @ObservationIgnored private var confirmationReplies: [UUID: CheckedContinuation<Bool, Never>] = [:]
     public var activeOperationLabel: String?
     public var activeOperationProgress: Double?
 
-    // Ingest Wizard state
+    // Ingest Wizard state. Text fields hold only what the user typed; what the inspection found stays in the plan, so
+    // that nothing of one participant is carried over to the next.
     public var ingestStep: Int = 1
-    public var ingestMode: IngestInputMode = .rawDicom
-    public var dicomPaths: [String] = []
-    public var behaviorPath: String = ""
-    public var bidsPath: String = ""
-    public var lesionMaskPath: String = ""
-    public var subjectIdInput: String = ""
-    public var sessionIdInput: String = ""
-    public var populationInput: String = "stroke"
-    public var acqDateInput: String = ""
-    public var responseHandInput: String = "n/a"
-    public var notesInput: String = ""
+    public var ingestMode: IngestInputMode = .rawDicom { didSet { inspectionInputsChanged() } }
+    public var dicomPaths: [String] = [] { didSet { inspectionInputsChanged() } }
+    public var behaviorPath: String = "" { didSet { inspectionInputsChanged() } }
+    public var bidsPath: String = "" { didSet { inspectionInputsChanged() } }
+    public var subjectIdInput: String = "" { didSet { inspectionInputsChanged() } }
+    public var sessionIdInput: String = "" { didSet { inspectionInputsChanged() } }
+    public var lesionMaskPath: String = "" {
+        didSet {
+            guard lesionMaskPath != oldValue, ingestPlan != nil else { return }
+            lesionMode = defaultLesionMode()
+            metadataChanged()
+        }
+    }
+    public var populationInput: String = "stroke" { didSet { if populationInput != oldValue { metadataChanged() } } }
+    public var acqDateInput: String = "" { didSet { if acqDateInput != oldValue { metadataChanged() } } }
+    public var responseHandInput: String = "n/a" { didSet { if responseHandInput != oldValue { metadataChanged() } } }
+    public var notesInput: String = "" { didSet { if notesInput != oldValue { metadataChanged() } } }
     public var populationUserEdited: Bool = false
     public var responseHandUserEdited: Bool = false
 
     public var ingestPlan: IngestPlan?
+    /// The plan was edited and the engine has not checked it since, so its `canStage` is out of date.
+    public private(set) var planNeedsRevalidation: Bool = false
+    private var inspectedInputs: InspectionInputs?
+    private var detectedAcqDate: String = ""
+    private var detectedNotes: String = ""
     public var isInspecting: Bool = false
     public var isRevalidating: Bool = false
     public var inspectLogs: [String] = []
@@ -161,6 +200,8 @@ public final class AppState {
     private var launchTask: Task<Void, Never>?
     private var bannerClearTask: Task<Void, Never>?
     private var didBootstrap = false
+    /// Time for a start command that was cut off to take effect on the PC, before asking the PC about it.
+    @ObservationIgnored var startCheckDelay: Duration = .seconds(3)
 
     public init() {}
 
@@ -247,10 +288,14 @@ public final class AppState {
     // MARK: - Banners
 
     public func showBanner(_ message: String, isError: Bool = false, autoDismiss: Bool = true) {
+        showBanner(message, style: isError ? .error : .success, autoDismiss: autoDismiss)
+    }
+
+    public func showBanner(_ message: String, style: BannerStyle, autoDismiss: Bool = true) {
         bannerMessage = message
-        bannerIsError = isError
+        bannerStyle = style
         bannerClearTask?.cancel()
-        if autoDismiss && !isError {
+        if autoDismiss && style == .success {
             bannerClearTask = Task {
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled else { return }
@@ -264,6 +309,53 @@ public final class AppState {
     public func dismissBanner() {
         bannerClearTask?.cancel()
         bannerMessage = nil
+    }
+
+    // MARK: - Confirmations
+
+    /// Ask the user and wait. Cancelling the task that asks counts as a no.
+    public func confirm(_ request: ConfirmationRequest) async -> Bool {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { return continuation.resume(returning: false) }
+                confirmationReplies[request.id] = continuation
+                confirmations.append(request)
+            }
+        } onCancel: {
+            Task { @MainActor in self.answer(request, false) }
+        }
+    }
+
+    public func answer(_ request: ConfirmationRequest, _ yes: Bool) {
+        confirmations.removeAll { $0.id == request.id }
+        confirmationReplies.removeValue(forKey: request.id)?.resume(returning: yes)
+    }
+
+    /// Run a command that the engine may refuse with a question, and repeat it with what the user agreed to.
+    /// Returns nil if the user said no.
+    private func asking<T: Sendable>(
+        _ questions: [String: (title: String, confirmLabel: String)],
+        _ command: (_ agreed: Set<String>) async throws -> T
+    ) async throws -> T? {
+        var agreed: Set<String> = []
+        while true {
+            do {
+                return try await command(agreed)
+            } catch let error as WorkerError {
+                guard let question = questions[error.code], !agreed.contains(error.code) else { throw error }
+                let details = (error.detail ?? "").split(separator: "\n").prefix(14).joined(separator: "\n")
+                let request = ConfirmationRequest(
+                    title: question.title,
+                    message: error.message + (details.isEmpty ? "" : "\n\n\(details)"),
+                    confirmLabel: question.confirmLabel
+                )
+                guard await confirm(request) else {
+                    try Task.checkCancellation()
+                    return nil
+                }
+                agreed.insert(error.code)
+            }
+        }
     }
 
     // MARK: - Profiles & Connectivity
@@ -353,9 +445,7 @@ public final class AppState {
 
     public func resetWizard() {
         launchTask?.cancel()
-        revalidateTask?.cancel()
-        revalidationGeneration += 1
-        ingestStep = 1
+        discardPlan()
         dicomPaths = []
         behaviorPath = ""
         bidsPath = ""
@@ -367,15 +457,8 @@ public final class AppState {
         notesInput = ""
         populationUserEdited = false
         responseHandUserEdited = false
-        ingestPlan = nil
         inspectLogs = []
-        stagedBundle = nil
-        launchRemotePlan = nil
-        launchLogs = []
-        launchStages = Self.initialLaunchStages()
         isExecutingLaunch = false
-        launchCompleted = false
-        launchError = nil
         fastMode = false
         reusePreproc = false
         reuseQc = false
@@ -384,6 +467,68 @@ public final class AppState {
             applyProfileDefaultsToWizard(profile)
         }
         selectedSection = .ingest
+    }
+
+    private var inspectionInputs: InspectionInputs {
+        InspectionInputs(
+            mode: ingestMode,
+            dicomPaths: dicomPaths,
+            behaviorPath: behaviorPath,
+            bidsPath: bidsPath,
+            subjectId: subjectIdInput.trimmingCharacters(in: .whitespacesAndNewlines),
+            sessionId: sessionIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    /// A plan made from other scans, logs or IDs must not be staged, so drop it and start over at step 1.
+    private func inspectionInputsChanged() {
+        if ingestPlan != nil && inspectionInputs != inspectedInputs {
+            discardPlan()
+        }
+    }
+
+    /// Metadata that only goes along with the scans: check the plan again, without a new inspection.
+    private func metadataChanged() {
+        if ingestPlan != nil {
+            scheduleRevalidate()
+        }
+    }
+
+    /// Forget the plan, everything read from its scans, and the upload made from it.
+    private func discardPlan() {
+        revalidateTask?.cancel()
+        revalidationGeneration += 1
+        isRevalidating = false
+        planNeedsRevalidation = false
+        ingestPlan = nil
+        inspectedInputs = nil
+        detectedAcqDate = ""
+        detectedNotes = ""
+        if !populationUserEdited {
+            populationInput = activeProfile?.defaultPopulation ?? "stroke"
+        }
+        if !responseHandUserEdited {
+            responseHandInput = "n/a"
+        }
+        ingestStep = 1
+        stagedBundle = nil
+        launchRemotePlan = nil
+        launchLogs = []
+        launchStages = Self.initialLaunchStages()
+        launchCompleted = false
+        launchError = nil
+    }
+
+    /// The plan passed its checks in its current form.
+    public var canStagePlan: Bool {
+        ingestPlan?.canStage == true && !planNeedsRevalidation
+    }
+
+    private func defaultLesionMode() -> LesionMode {
+        let population = ingestPlan?.population ?? populationInput
+        if !lesionMaskPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .reuse }
+        let wanted = population == "stroke" || (activeProfile?.defaultLesion == true && population != "nnc")
+        return wanted ? .auto : .none
     }
 
     public func addDicomPaths(_ urls: [URL]) {
@@ -397,24 +542,18 @@ public final class AppState {
 
     public func inspectInputs() {
         guard !isInspecting else { return }
+        discardPlan()
         isInspecting = true
         inspectLogs = []
         activeOperationLabel = ingestMode == .rawDicom ? "Inspecting DICOMs & Stim-PC…" : "Inspecting BIDS folder…"
         activeOperationProgress = 0.05
 
-        let mode = ingestMode
-        let dicoms = dicomPaths
-        let behavior = behaviorPath
-        let bids = bidsPath
-        let subj = subjectIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ses = sessionIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inputs = inspectionInputs
+        let mode = inputs.mode
+        let subj = inputs.subjectId
+        let ses = inputs.sessionId
         let pop = populationInput
         let hand = responseHandInput
-        let acq = acqDateInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let notes = notesInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lesion = lesionMaskPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let popOverridden = populationUserEdited
-        let handOverridden = responseHandUserEdited
         let dcm2niix = activeProfile?.dcm2niixPath ?? ""
 
         Task {
@@ -441,8 +580,8 @@ public final class AppState {
                 var plan: IngestPlan
                 if mode == .rawDicom {
                     plan = try await worker.inspectRaw(
-                        dicomPaths: dicoms,
-                        behaviorPath: behavior,
+                        dicomPaths: inputs.dicomPaths,
+                        behaviorPath: inputs.behaviorPath,
                         subjectId: subj,
                         sessionId: ses,
                         population: pop,
@@ -452,7 +591,7 @@ public final class AppState {
                     )
                 } else {
                     plan = try await worker.inspectBids(
-                        bidsPath: bids,
+                        bidsPath: inputs.bidsPath,
                         subjectId: subj,
                         sessionId: ses,
                         population: pop,
@@ -461,65 +600,30 @@ public final class AppState {
                     )
                 }
 
-                var needsRevalidate = false
-
-                // Preserve discovered DICOM/BIDS metadata unless explicitly overridden in Step 1.
-                if !subj.isEmpty && plan.subjectId != subj {
-                    plan.subjectId = subj
-                    needsRevalidate = true
+                detectedAcqDate = plan.acqDate
+                detectedNotes = plan.notes
+                // A pre-BIDS folder can say more than the pickers' defaults.
+                if mode == .preBids {
+                    if !populationUserEdited { populationInput = plan.population }
+                    if !responseHandUserEdited { responseHandInput = plan.responseHand }
                 }
-                if !ses.isEmpty && plan.sessionId != ses {
-                    plan.sessionId = ses
-                    needsRevalidate = true
-                }
-                if !acq.isEmpty {
-                    plan.acqDate = acq
-                }
-                if !notes.isEmpty {
-                    plan.notes = notes
-                }
-                if mode == .rawDicom {
-                    plan.population = pop
-                    plan.responseHand = hand
-                } else {
-                    if popOverridden {
-                        plan.population = pop
-                    }
-                    if handOverridden {
-                        plan.responseHand = hand
-                    }
-                }
-
-                if !lesion.isEmpty {
-                    plan.lesionMaskPath = lesion
-                    needsRevalidate = true
-                }
-
-                if needsRevalidate {
+                // Values typed in step 1 win over the detected ones.
+                let found = plan
+                if !subj.isEmpty { plan.subjectId = subj }
+                if !ses.isEmpty { plan.sessionId = ses }
+                applyMetadata(to: &plan)
+                if plan != found {
                     activeOperationLabel = "Validating plan & lesion mask…"
                     plan = try await worker.revalidatePlan(plan)
                 }
 
-                // Sync Step 1/2 fields back from the discovered/validated plan.
-                subjectIdInput = plan.subjectId
-                sessionIdInput = plan.sessionId
-                populationInput = plan.population
-                responseHandInput = plan.responseHand
-                acqDateInput = plan.acqDate
-                notesInput = plan.notes
-
-                // Default lesion mode for Step 3
-                if !lesion.isEmpty {
-                    lesionMode = .reuse
-                } else if plan.population == "stroke" || (activeProfile?.defaultLesion == true && plan.population != "nnc") {
-                    lesionMode = .auto
-                } else {
-                    lesionMode = .none
+                guard inspectionInputs == inputs else {
+                    showBanner("The inputs changed during the inspection. Inspect them again.", style: .warning)
+                    return
                 }
-
-                revalidateTask?.cancel()
-                revalidationGeneration += 1
                 ingestPlan = plan
+                inspectedInputs = inputs
+                lesionMode = defaultLesionMode()
                 ingestStep = 2
             } catch {
                 showBanner("Inspection failed: \(error.localizedDescription)", isError: true)
@@ -527,7 +631,56 @@ public final class AppState {
         }
     }
 
+    /// Write the metadata fields into a plan. An empty text field means the detected value.
+    private func applyMetadata(to plan: inout IngestPlan) {
+        let acq = acqDateInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notes = notesInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        plan.population = populationInput
+        plan.responseHand = responseHandInput
+        plan.acqDate = acq.isEmpty ? detectedAcqDate : acq
+        plan.notes = notes.isEmpty ? detectedNotes : notes
+        plan.lesionMaskPath = lesionMaskPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Change the plan in step 2. It cannot be staged until the engine has checked it again.
+    public func editPlan(_ change: (inout IngestPlan) -> Void) {
+        guard var plan = ingestPlan else { return }
+        change(&plan)
+        ingestPlan = plan
+        scheduleRevalidate()
+    }
+
+    /// Correct the IDs in step 2. They count as typed, but the scans are the same, so no new inspection is needed.
+    public func setPlanIdentity(subjectId: String? = nil, sessionId: String? = nil) {
+        guard var inputs = inspectedInputs else { return }
+        if let subjectId { inputs.subjectId = subjectId.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let sessionId { inputs.sessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines) }
+        inspectedInputs = inputs
+        if let subjectId { subjectIdInput = subjectId }
+        if let sessionId { sessionIdInput = sessionId }
+        editPlan {
+            if let subjectId { $0.subjectId = subjectId }
+            if let sessionId { $0.sessionId = sessionId }
+        }
+    }
+
+    public func setIssue(_ issue: PlanIssue, confirmed: Bool) {
+        guard issue.overridable, !issue.isWarning else { return }
+        editPlan {
+            $0.confirmedIssueIds.removeAll { $0 == issue.id }
+            if confirmed { $0.confirmedIssueIds.append(issue.id) }
+        }
+    }
+
+    public func setOnsetCorrection(seriesId: String, _ apply: Bool) {
+        editPlan {
+            guard let i = $0.series.firstIndex(where: { $0.id == seriesId }) else { return }
+            $0.series[i].applyOnsetCorrection = apply
+        }
+    }
+
     public func scheduleRevalidate() {
+        planNeedsRevalidation = true
         revalidationGeneration += 1
         revalidateTask?.cancel()
         revalidateTask = Task {
@@ -539,16 +692,10 @@ public final class AppState {
 
     public func revalidateCurrentPlan() async {
         guard var plan = ingestPlan else { return }
+        planNeedsRevalidation = true
         revalidationGeneration += 1
         let gen = revalidationGeneration
-
-        plan.subjectId = subjectIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        plan.sessionId = sessionIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        plan.population = populationInput
-        plan.acqDate = acqDateInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        plan.responseHand = responseHandInput
-        plan.notes = notesInput
-        plan.lesionMaskPath = lesionMaskPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        applyMetadata(to: &plan)
 
         isRevalidating = true
         defer {
@@ -560,6 +707,7 @@ public final class AppState {
             let updated = try await worker.revalidatePlan(plan)
             guard gen == revalidationGeneration else { return }
             ingestPlan = updated
+            planNeedsRevalidation = false
         } catch is CancellationError {
             return
         } catch {
@@ -569,7 +717,7 @@ public final class AppState {
     }
 
     public func executeStageRelayAndLaunch(launchPipeline: Bool) {
-        guard !isExecutingLaunch, let plan = ingestPlan, let profile = activeProfile else { return }
+        guard !isExecutingLaunch, canStagePlan, let plan = ingestPlan, let profile = activeProfile else { return }
         isExecutingLaunch = true
         launchCompleted = false
         launchError = nil
@@ -635,6 +783,7 @@ public final class AppState {
                 }
                 setLaunchStage(0, .done, detail: "\(bundle.rawdataFiles.count) BIDS files staged")
                 appendLog("Staged BIDS bundle at \(bundle.stagingDir)")
+                for warning in bundle.preflight.warnings { appendLog("WARNING: \(warning)") }
 
                 // Stage 2 & 3: Upload to Mac mini + Relay to molinpc
                 if isDirect {
@@ -644,28 +793,39 @@ public final class AppState {
                     setLaunchStage(1, .active, detail: "Uploading to Mac mini relay (\(profile.relayHost))…")
                 }
 
-                let pushRes = try await worker.pushStaged(profileId: profileId, bundle: bundle) { [weak state = self] event in
+                let onPushEvent: @Sendable (WorkerEvent) -> Void = { [weak state = self] event in
                     Task { @MainActor [weak state] in
                         guard let state else { return }
                         switch event {
                         case .progress(_, let stage, let frac, let msg):
                             state.activeOperationLabel = msg
                             state.activeOperationProgress = 0.25 + frac * 0.50
-                            if stage.lowercased().contains("pc") || stage.lowercased().contains("relay_to_pc") {
-                                if !isDirect {
-                                    state.setLaunchStage(1, .done, detail: "Uploaded to Mac mini")
-                                }
-                                state.setLaunchStage(2, .active, detail: msg)
-                            } else if !isDirect {
-                                state.setLaunchStage(1, .active, detail: msg)
-                            } else {
-                                state.setLaunchStage(2, .active, detail: msg)
-                            }
+                            state.showPushProgress(stage: stage, message: msg, isDirect: isDirect)
                         case .log(_, let line):
                             state.launchLogs.append(line)
                         }
                     }
                 }
+                let ids = "sub-\(bundle.subjectId), ses-\(bundle.sessionId)"
+                let push = try await asking([
+                    "CONFIRM_NEW_SESSION": ("Add a session to an existing participant? (\(ids))", "Add Session"),
+                    "EXISTING_DATA": ("Replace the stored scans of \(ids)?", "Replace Stored Session"),
+                ]) { agreed in
+                    try await self.worker.pushStaged(
+                        profileId: profileId,
+                        bundle: bundle,
+                        confirmNewSession: agreed.contains("CONFIRM_NEW_SESSION"),
+                        overwriteExisting: agreed.contains("EXISTING_DATA"),
+                        onEvent: onPushEvent
+                    )
+                }
+                guard let pushRes = push else {
+                    launchError = "Not uploaded. Nothing on the Mac mini or the PC was changed."
+                    markActiveStageFailed("Not uploaded")
+                    showBanner("\(ids) was not uploaded. Nothing on the Mac mini or the PC was changed.", style: .warning)
+                    return
+                }
+                for folder in pushRes.replacedDirs { appendLog("The replaced session was kept: \(folder)") }
 
                 if !isDirect {
                     setLaunchStage(1, pushRes.uploadedToRelay ? .done : .failed, detail: pushRes.uploadedToRelay ? "Synced to Mac mini" : "Relay upload failed")
@@ -682,13 +842,14 @@ public final class AppState {
                 let passSummary = rPlan.passes.map { "\($0.key) [\($0.correction)]" }.joined(separator: ", ")
                 setLaunchStage(3, .done, detail: passSummary.isEmpty ? "\(rPlan.passes.count) passes" : passSummary)
                 appendLog("Remote plan verified: \(rPlan.passes.count) pass(es).")
+                for warning in rPlan.warnings { appendLog("WARNING: \(warning)") }
 
                 // Stage 5: Launch job (optional)
                 if launchPipeline {
                     setLaunchStage(4, .active, detail: "Starting pipeline on \(profile.pcHost)…")
                     activeOperationLabel = "Starting pipeline job…"
                     activeOperationProgress = 0.92
-                    let startRes = try await worker.startJob(
+                    let outcome = await start(
                         profileId: profileId,
                         subjectId: bundle.subjectId,
                         lesionMode: selectedLesionMode,
@@ -698,23 +859,27 @@ public final class AppState {
                         totalThreads: threads,
                         totalMemMb: memMb
                     )
-                    let pidText = startRes.pid.map { "PID \($0)" } ?? "started"
-                    setLaunchStage(4, .done, detail: "\(pidText) — \(startRes.message)")
-                    appendLog("Pipeline started for sub-\(bundle.subjectId): \(startRes.message)")
-                    showBanner("Pipeline launched for sub-\(bundle.subjectId) (\(pidText)).")
+                    let stage: StageState = outcome.isRunning ? .done : (outcome.style == .warning ? .skipped : .failed)
+                    setLaunchStage(4, stage, detail: outcome.message)
+                    appendLog(outcome.message)
+                    showBanner(outcome.message, style: outcome.style)
+                    if outcome.style == .error { launchError = outcome.message }
                 } else {
                     setLaunchStage(4, .skipped, detail: "Stage & upload only")
                     showBanner("Staged and uploaded sub-\(bundle.subjectId).")
                 }
 
-                launchCompleted = true
+                launchCompleted = launchError == nil
                 activeOperationProgress = 1.0
-                await refreshSubjects()
+                // In a task of its own, because a cancelled one cannot ask the PC anything.
+                await Task { await refreshSubjects(silent: true) }.value
                 selectedSubjectId = bundle.subjectId
             } catch is CancellationError {
-                launchError = "Operation cancelled."
+                let uploading = launchStages[1].state == .active || launchStages[2].state == .active
+                let text = uploading ? "Cancelled during the upload. Uploading the same scans again continues it." : "Operation cancelled."
+                launchError = text
                 markActiveStageFailed("Cancelled")
-                showBanner("Operation cancelled.", isError: true)
+                showBanner(text, isError: true)
             } catch {
                 launchError = error.localizedDescription
                 markActiveStageFailed(error.localizedDescription)
@@ -732,6 +897,18 @@ public final class AppState {
         guard launchStages.indices.contains(index) else { return }
         launchStages[index].state = state
         launchStages[index].detail = detail
+    }
+
+    /// Progress is delivered separately from the result, so it can arrive after a stage was already closed.
+    func showPushProgress(stage: String, message: String, isDirect: Bool) {
+        let toRelay = !isDirect && ["push_check", "push_relay"].contains(stage)
+        if !isDirect && !toRelay && launchStages[1].state == .active {
+            setLaunchStage(1, .done, detail: "Uploaded to Mac mini")
+        }
+        let index = toRelay ? 1 : 2
+        if [.pending, .active].contains(launchStages[index].state) {
+            setLaunchStage(index, .active, detail: message)
+        }
     }
 
     private func markActiveStageFailed(_ detail: String) {
@@ -810,6 +987,57 @@ public final class AppState {
         }
     }
 
+    /// Start a run and say what came of it, also when the app stopped waiting for the answer.
+    private func start(
+        profileId: String,
+        subjectId: String,
+        lesionMode: String,
+        fast: Bool,
+        reusePreproc: Bool,
+        reuseQc: Bool,
+        totalThreads: Int?,
+        totalMemMb: Int?
+    ) async -> (isRunning: Bool, style: BannerStyle, message: String) {
+        let reason: String
+        do {
+            let result = try await asking([
+                "OTHER_JOB_RUNNING": ("Start sub-\(subjectId) while another run is active?", "Start Anyway"),
+            ]) { agreed in
+                try await self.worker.startJob(
+                    profileId: profileId,
+                    subjectId: subjectId,
+                    lesionMode: lesionMode,
+                    fast: fast,
+                    reusePreproc: reusePreproc,
+                    reuseQc: reuseQc,
+                    totalThreads: totalThreads,
+                    totalMemMb: totalMemMb,
+                    allowConcurrent: agreed.contains("OTHER_JOB_RUNNING")
+                )
+            }
+            guard let result else { return (false, .warning, "sub-\(subjectId) was not started.") }
+            return (true, .success, "Started sub-\(subjectId): \(result.message)")
+        } catch let error as WorkerError where ["VALIDATION_ERROR", "CONFLICT_ERROR", "CONFIG_ERROR"].contains(error.code) {
+            return (false, .error, "sub-\(subjectId) was not started: \(error.localizedDescription)")
+        } catch is CancellationError {
+            reason = "The start of sub-\(subjectId) was cancelled"
+        } catch {
+            reason = "Starting sub-\(subjectId) failed (\(error.localizedDescription))"
+        }
+        // The command may have reached the PC all the same. A new task, because this one may be cancelled.
+        let status = await Task {
+            try? await Task.sleep(for: startCheckDelay)
+            return try? await worker.jobStatus(profileId: profileId, subjectId: subjectId)
+        }.value
+        guard let status else {
+            return (false, .error, "\(reason), and the PC did not say whether it is running. Refresh the list before starting it again.")
+        }
+        if status.state == "RUNNING" {
+            return (true, .warning, "\(reason), but it is running on the PC. Use Stop to end it.")
+        }
+        return (false, .error, "\(reason). It is not running on the PC.")
+    }
+
     public func startOrRerunJob(
         subjectId: String,
         lesionMode: LesionMode,
@@ -822,23 +1050,19 @@ public final class AppState {
         guard !activeProfileId.isEmpty else { return }
         isMutatingJob = true
         defer { isMutatingJob = false }
-        do {
-            let res = try await worker.startJob(
-                profileId: activeProfileId,
-                subjectId: subjectId,
-                lesionMode: lesionMode.rawValue,
-                fast: fast,
-                reusePreproc: reusePreproc,
-                reuseQc: reuseQc,
-                totalThreads: totalThreads,
-                totalMemMb: totalMemMb
-            )
-            showBanner("Started sub-\(subjectId): \(res.message)")
-            await refreshSubjects()
-            await refreshLogTail(subjectId: subjectId, silent: true)
-        } catch {
-            showBanner("Failed to start job: \(error.localizedDescription)", isError: true)
-        }
+        let outcome = await start(
+            profileId: activeProfileId,
+            subjectId: subjectId,
+            lesionMode: lesionMode.rawValue,
+            fast: fast,
+            reusePreproc: reusePreproc,
+            reuseQc: reuseQc,
+            totalThreads: totalThreads,
+            totalMemMb: totalMemMb
+        )
+        showBanner(outcome.message, style: outcome.style)
+        await refreshSubjects(silent: true)
+        await refreshLogTail(subjectId: subjectId, silent: true)
     }
 
     public func stopJob(subjectId: String) async {
@@ -847,8 +1071,8 @@ public final class AppState {
         defer { isMutatingJob = false }
         do {
             let res = try await worker.stopJob(profileId: activeProfileId, subjectId: subjectId)
-            showBanner(res.message.isEmpty ? "Stopped job for sub-\(subjectId)." : res.message)
-            await refreshSubjects()
+            showBanner(res.message.isEmpty ? "Stopped job for sub-\(subjectId)." : res.message, style: res.stopped ? .success : .warning)
+            await refreshSubjects(silent: true)
         } catch {
             showBanner("Failed to stop job: \(error.localizedDescription)", isError: true)
         }
@@ -857,6 +1081,7 @@ public final class AppState {
     public func uploadReviewedLesion(subjectId: String, maskPath: String) async {
         guard !activeProfileId.isEmpty else { return }
         isUploadingLesion = true
+        dashboardLogs = []
         activeOperationLabel = "Uploading reviewed lesion mask for sub-\(subjectId)…"
         activeOperationProgress = 0.1
         defer {
@@ -881,8 +1106,16 @@ public final class AppState {
                     }
                 }
             }
-            showBanner("Uploaded reviewed lesion mask for sub-\(subjectId) (sha256: \(res.sha256.prefix(12))…).")
-            await refreshSubjects()
+            let done = "Uploaded reviewed lesion mask for sub-\(subjectId) (sha256: \(res.sha256.prefix(12))…)."
+            if res.metricsUpdated && res.warnings.isEmpty {
+                showBanner(done)
+            } else {
+                let why = res.warnings.isEmpty
+                    ? "Its volume and QC image could not be refreshed and still describe the previous mask."
+                    : res.warnings.joined(separator: " ")
+                showBanner("\(done) \(why)", style: .warning)
+            }
+            await refreshSubjects(silent: true)
             await loadRemotePlan(subjectId: subjectId, silent: true)
         } catch {
             showBanner("Lesion mask upload failed: \(error.localizedDescription)", isError: true)
@@ -901,7 +1134,8 @@ public final class AppState {
             activeOperationProgress = nil
         }
         do {
-            let res = try await worker.syncResults(profileId: activeProfileId, subjectId: subjectId) { [weak self] event in
+            let profileId = activeProfileId
+            let onEvent: @Sendable (WorkerEvent) -> Void = { [weak self] event in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     switch event {
@@ -913,8 +1147,26 @@ public final class AppState {
                     }
                 }
             }
-            showBanner("Synced derivatives locally to \(res.localDerivativesDir).")
-            await refreshSubjects()
+            let synced = try await asking([
+                "SUBJECT_RUNNING": ("Sync while the pipeline is running?", "Sync Anyway"),
+            ]) { agreed in
+                try await self.worker.syncResults(
+                    profileId: profileId,
+                    subjectId: subjectId,
+                    allowRunning: agreed.contains("SUBJECT_RUNNING"),
+                    onEvent: onEvent
+                )
+            }
+            guard let res = synced else {
+                showBanner("Not synced. Nothing on this Mac was changed.", style: .warning)
+                return
+            }
+            var parts = ["Synced derivatives locally to \(res.localDerivativesDir)."]
+            if res.replaced > 0 { parts.append("\(res.replaced) replaced, earlier versions in \(res.backupDir).") }
+            if res.keptNewer > 0 { parts.append("\(res.keptNewer) newer on this Mac kept.") }
+            parts += res.warnings
+            showBanner(parts.joined(separator: " "), style: res.warnings.isEmpty ? .success : .warning)
+            await refreshSubjects(silent: true)
         } catch {
             showBanner("Sync failed: \(error.localizedDescription)", isError: true)
         }

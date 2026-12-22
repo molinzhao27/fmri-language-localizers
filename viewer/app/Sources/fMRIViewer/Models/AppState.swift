@@ -125,7 +125,10 @@ final class AppState {
     var supportsGyrusAlignment: Bool { loaded?.supportsGyrusAlignment == true }
     // True when the next picked target asks the engine for the gyrus-aligned angle.
     var autoAlignsNewTargets: Bool { autoAlignToGyrus && supportsGyrusAlignment }
-    var hasUnsavedTargets: Bool { dirty && !targets.isEmpty }
+    // Automatic proposals can be made again. Placed, moved and verified landmarks are the operator's work.
+    var hasUnsavedWork: Bool {
+        dirty && (!targets.isEmpty || landmarks.contains { $0.ras != nil && ($0.verified || $0.source == "manual") })
+    }
 
     func cancel(_ channel: Channel) {
         requests.removeValue(forKey: channel)?.task.cancel()
@@ -224,10 +227,10 @@ final class AppState {
 
     func confirmDiscard() -> Bool {
         if running.contains(.export) { return false }
-        guard hasUnsavedTargets else { return true }
+        guard hasUnsavedWork else { return true }
         let alert = NSAlert()
-        alert.messageText = "Discard unexported targets?"
-        alert.informativeText = "Changes to the plan for \(study?.id.label ?? "this subject") will be lost."
+        alert.messageText = "Discard unexported work?"
+        alert.informativeText = "Targets and landmarks for \(study?.id.label ?? "this subject") that you have not exported will be lost."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Discard").hasDestructiveAction = true
         return alert.runModal() == .alertSecondButtonReturn

@@ -34,8 +34,8 @@ func checkExtendedViewer(_ root: URL, source: URL, install: EngineInstallation) 
     let pick = try await bridge.pick(study, key: key, hit: SurfaceHit(ras: ras), threshold: 3.1)
     try expect(pick.inLesion == true && pick.distanceToLesionMm == 0 && pick.gridPoints.first?.inLesion == true,
                "Reviewed lesion pick and centre node")
-    let shown = try await bridge.slices(study, key: key, ras: ras, threshold: 3.1, showLesion: true, out: root)
-    let hidden = try await bridge.slices(study, key: key, ras: ras, threshold: 3.1, showLesion: false, out: root)
+    let shown = try await bridge.slices(study, key: key, ras: ras, threshold: 3.1, vmax: 10, showLesion: true, out: root)
+    let hidden = try await bridge.slices(study, key: key, ras: ras, threshold: 3.1, vmax: 10, showLesion: false, out: root)
     for (a, b) in zip(shown.planes, hidden.planes) {
         try expect(!FileManager.default.contentsEqual(atPath: a.path, andPath: b.path), "Lesion slice toggle")
     }

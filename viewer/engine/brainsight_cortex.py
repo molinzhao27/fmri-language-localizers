@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import itertools
 from pathlib import Path
 import warnings as _warnings
 
@@ -192,7 +193,42 @@ def _load_aparc_labels(
     return out, None
 
 
-# Read vertices, triangles, any non-identity coordinate transform, and GIFTI space codes.
+def _volume_centre(meta):
+    """FreeSurfer's c_ras, the scanner position of the tkRAS origin, or None when not recorded.
+
+    mris_convert writes it for tkRAS and --to-scanner output alike. fMRIPrep zeroes or drops it
+    after converting to scanner RAS.
+    """
+    try:
+        value = np.array([float(meta[f"VolGeomC_{axis}"]) for axis in "RAS"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return value if np.isfinite(value).all() else None
+
+
+# Overlap with the undilated ribbon separates frames a few mm apart, where the 80% check cannot.
+# On folded template cortex a 2 mm shift costs 12% and 4.5 mm costs 45%. Aligned cortex gains
+# nothing from any shift, even with eroded, lesioned or missing labels.
+RIBBON_GAIN = .05
+_LATTICE = np.arange(-8., 9., 2.)
+_SHIFTS = np.array([d for d in itertools.product(_LATTICE, repeat=3) if np.dot(d, d) <= 64.])
+
+
+def _displacement(mid, ribbon, inv_affine):
+    """Find a 2 to 8 mm translation that puts materially more vertices in the ribbon, or None."""
+    vox = apply_affine(inv_affine, mid[::max(1, len(mid) // 8000)])
+
+    def fraction(shift):
+        ijk = np.rint(vox + inv_affine[:3, :3] @ shift).astype(int)
+        ijk = ijk[np.all((ijk >= 0) & (ijk < ribbon.shape), axis=1)]
+        return np.count_nonzero(ribbon[tuple(ijk.T)]) / len(vox)
+
+    scores = [fraction(shift) for shift in _SHIFTS]
+    now, best = scores[len(scores) // 2], int(np.argmax(scores))  # the middle shift is zero
+    return (_SHIFTS[best], now, scores[best]) if scores[best] >= now + RIBBON_GAIN else None
+
+
+# Read vertices, triangles, any non-identity coordinate transform, GIFTI space codes and c_ras.
 def _read_gifti_surface_with_space(path):
     gii = nib.load(str(path))
     coords = None
@@ -226,12 +262,7 @@ def _read_gifti_surface_with_space(path):
                 f"Invalid transform in {path.name}: expected a finite, nonsingular affine")
         if not np.allclose(matrix, np.eye(4), atol=1e-5):
             transform = matrix
-    return coords, faces.astype(np.int32, copy=False), transform, xformspace, dataspace
-
-
-def _read_gifti_surface(path):
-    coords, faces, transform, _, _ = _read_gifti_surface_with_space(path)
-    return coords, faces, transform
+    return coords, faces.astype(np.int32, copy=False), transform, xformspace, dataspace, _volume_centre(coords_darray.meta)
 
 
 # Subdivide a unit icosahedron to build a spherical mesh for the fallback surface.
@@ -333,6 +364,7 @@ class Hemisphere:
     white: np.ndarray | None = None
     mid_method: str | None = None
     cortex_mask: np.ndarray | None = None
+    warnings: tuple = ()
 
     def shading(self):
         if self.sulc is None:
@@ -356,6 +388,7 @@ def hemisphere(study, h):
     mid_method = None
     sulc = None
     white = cortex_mask = None
+    warnings = []
     if pial is None:
         require(study.has_atlas, f"No native cortical mesh or atlas for hemisphere {h}")
         verts, faces = _fallback_hemi_mesh(study, h)
@@ -364,15 +397,17 @@ def hemisphere(study, h):
     else:
         files.append(pial)
         study.hashes([pial])
-        verts, faces, transform, xformspace, dataspace = _read_gifti_surface_with_space(pial)
+        verts, faces, transform, xformspace, dataspace, c_ras = _read_gifti_surface_with_space(pial)
 
         def inner_surface(path):
-            inner, other_faces, other_transform = _read_gifti_surface(path)
+            inner, other_faces, other_transform, _, _, other_c_ras = _read_gifti_surface_with_space(path)
             require(len(inner) == len(verts) and np.array_equal(faces, other_faces),
                     f"{h} pial and inner surface topology mismatch")
             require((transform is None and other_transform is None) or
                     (transform is not None and other_transform is not None and
                      np.allclose(transform, other_transform, atol=1e-4)), f"{h} surface transforms differ")
+            require(c_ras is None or other_c_ras is None or np.allclose(c_ras, other_c_ras, atol=.01),
+                    f"{h} surfaces record different c_ras values and may be in different coordinate frames")
             return inner
 
         mid_path, white_path = surface("midthickness"), surface("white")
@@ -399,38 +434,75 @@ def hemisphere(study, h):
                 return float(ndi.map_coordinates(envelope.view(np.uint8), vox.T, order=0).mean())
 
             alignment = fraction(mid, near)
-            if transform is not None and xformspace in (0, 1, 2):
+            move = transform if xformspace in (0, 1, 2) else None
+            # c_ras alone leaves the frame open, because mris_convert --to-scanner keeps it.
+            from_c_ras = move is None and dataspace != 1 and c_ras is not None and np.any(np.abs(c_ras) > 1e-3)
+            if from_c_ras:
+                move = nib.affines.from_matvec(np.eye(3), c_ras)
+            if move is not None:
                 # Apply the GIFTI transform when it improves alignment or resolves a valid sub-mm c_ras shift.
-                candidate_verts = apply_affine(transform, verts).astype(np.float32)
+                candidate_verts = apply_affine(move, verts).astype(np.float32)
                 # A display-only inward offset is one scanner mm even if the file uses scaled units.
-                candidate = (apply_affine(transform, mid).astype(np.float32) if measured
+                candidate = (apply_affine(move, mid).astype(np.float32) if measured
                              else candidate_verts - _compute_vertex_normals(candidate_verts, faces)[0])
                 score = fraction(candidate, near)
-                apply_xform = False
-                if score > alignment and alignment < 0.8:
-                    apply_xform = True
-                elif score >= 0.8 and alignment >= 0.8:
-                    require(np.max(np.linalg.norm(candidate - mid, axis=1)) < 1.,
-                            f"Ambiguous scanner RAS transform for {h} surface")
-                    # Resolve sub-mm non-identity transforms against the undilated cortical ribbon and xformspace.
+                apply_xform = score > alignment and alignment < 0.8
+                if score >= 0.8 and alignment >= 0.8:
+                    distance = np.max(np.linalg.norm(candidate - mid, axis=1))
+                    # Both frames pass, so compare them against the undilated cortical ribbon and the header.
                     exact_alignment = fraction(mid, mask)
                     exact_score = fraction(candidate, mask)
-                    if (score > alignment
-                            or (score == alignment and exact_score > exact_alignment)
-                            or (xformspace in (1, 2) and dataspace != xformspace
-                                and score >= alignment and exact_score >= exact_alignment)):
-                        apply_xform = True
+                    if from_c_ras:
+                        # Move stored coordinates only on clear evidence.
+                        apply_xform = exact_score >= exact_alignment + RIBBON_GAIN
+                        if distance >= 1. and abs(exact_score - exact_alignment) < RIBBON_GAIN:
+                            warnings.append(
+                                f"{h} surface frame is uncertain by {distance:.1f} mm. The file records c_ras "
+                                f"{np.round(c_ras, 1).tolist()} but not whether it is already applied, and both fit the "
+                                "cortical ribbon about equally well. It was not added. Check the surface outline on the T1.")
+                    elif distance >= 1.:
+                        # A tkRAS transform translates by exactly c_ras. Any other recorded value,
+                        # such as the zero left by fMRIPrep, means the transform is already applied.
+                        apply_xform = (dataspace != 1 and np.allclose(move[:3, 3], c_ras, atol=.01)
+                                       if c_ras is not None else dataspace != xformspace)
+                        settled = (dataspace == 1 or c_ras is not None or xformspace in (1, 2)) and (
+                            exact_score >= exact_alignment if apply_xform else exact_alignment >= exact_score)
+                        if not settled:
+                            require(exact_alignment >= exact_score + RIBBON_GAIN,
+                                    f"Ambiguous scanner RAS transform for {h} surface")
+                            apply_xform = False
+                            warnings.append(
+                                f"{h} surface: the GIFTI transform would move it {distance:.1f} mm and was not applied, "
+                                f"because the stored coordinates fit the cortical ribbon better ({exact_alignment:.0%} "
+                                f"against {exact_score:.0%}). Check the surface outline on the T1.")
+                    else:
+                        # Resolve sub-mm non-identity transforms.
+                        apply_xform = (score > alignment
+                                       or (score == alignment and exact_score > exact_alignment)
+                                       or (xformspace in (1, 2) and dataspace != xformspace
+                                           and score >= alignment and exact_score >= exact_alignment))
                 if apply_xform:
                     verts = candidate_verts
                     if white is not None:
-                        white = apply_affine(transform, white).astype(np.float32)
+                        white = apply_affine(move, white).astype(np.float32)
                     mid, alignment = candidate, score
                     require(all(np.isfinite(points).all() for points in (verts, mid, white) if points is not None),
                             f"Invalid transformed {h} surface coordinates")
             require(alignment >= 0.8, f"{h} surface alignment failed. Only {alignment:.1%} of "
                     "midthickness vertices near ipsilateral cortex (need 80%).")
+            displaced = _displacement(mid, mask, study.inv_affine)
+            if displaced:
+                shift, now, best = displaced
+                warnings.append(
+                    f"{h} surface may be displaced by about {np.linalg.norm(shift):.0f} mm. Moving it "
+                    f"{', '.join(f'{x:+.0f}' for x in shift)} mm (right, anterior, superior) would raise its overlap "
+                    f"with the cortical ribbon from {now:.0%} to {best:.0%}. Check the surface outline on the T1 and "
+                    "the coordinate frame of the file before you use any target.")
         elif transform is not None:
             raise ValueError("A native atlas is required to resolve the GIFTI transform")
+        elif dataspace != 1 and c_ras is not None and np.any(np.abs(c_ras) > 1e-3):
+            warnings.append(f"{h} surface frame is unknown. The file records c_ras {np.round(c_ras, 1).tolist()} and "
+                            "no native atlas is available to tell whether it is already applied.")
         # These distances are in scanner mm. A shared scaling transform can turn
         # plausible file-space separations into grossly displaced outer surfaces.
         if white is not None:
@@ -461,7 +533,7 @@ def hemisphere(study, h):
         files.append(annot)
     mesh = Hemisphere(verts, normals, faces, mid, labels, cKDTree(mid), tuple(files),
                       pial is not None, measured, alignment, sulc=sulc, white=white, mid_method=mid_method,
-                      cortex_mask=cortex_mask)
+                      cortex_mask=cortex_mask, warnings=tuple(warnings))
     study.hemispheres[h] = mesh
     return mesh
 
@@ -1066,6 +1138,7 @@ def locate(study, key, threshold, *, ras=None, peak=None, h=None, vertex=None, r
     warnings = []
     if h and _has_native_pial(study, h):
         mesh = hemisphere(study, h)
+        warnings.extend(mesh.warnings)
         if vertex is not None:
             index = vertex
         else:

@@ -4,7 +4,7 @@ import AppKit
 import SwiftUI
 import os
 
-// Keeps the app active when launched directly and confirms before quitting with unsaved targets.
+// Keeps the app active when launched directly and confirms before quitting with unexported targets or landmarks.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var state: AppState?
@@ -76,7 +76,7 @@ private struct WindowGuard: NSViewRepresentable {
 
     func updateNSView(_ view: Attachment, context: Context) {
         view.guardDelegate.state = state
-        view.window?.isDocumentEdited = state.hasUnsavedTargets
+        view.window?.isDocumentEdited = state.hasUnsavedWork
     }
 
     // Owns one NSEvent local monitor handle and guarantees balanced removal on replace or deinit.

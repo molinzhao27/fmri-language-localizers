@@ -182,15 +182,17 @@ extension AppState {
         clearPreview()
         self.crosshair = nextRAS
         if placingLandmark != nil { landmarkCursor = nextRAS }
-        refreshSlices(delay: .milliseconds(24))
+        refreshSlices(scrolling: true)
     }
 
     // Fetches updated axial, coronal, and sagittal PNGs for the current crosshair voxel and map.
-    func refreshSlices(delay: Duration = .zero) {
+    // Scrolling lets a running render finish and shows it, then renders only the newest position.
+    // `requestedSlice` stays set until that one arrives, so a passing slice takes no click or landmark.
+    func refreshSlices(delay: Duration = .zero, scrolling: Bool = false) {
         guard tmsMode, viewMode != .surface3D, let study, let space, let crosshair,
               let voxel = space.voxel(for: crosshair), let ras = space.ras(for: voxel),
               !running.contains(.overlay) else { return }
-        let key = SliceKey(map: planningKey ?? "", threshold: threshold, voxel: voxel,
+        let key = SliceKey(map: planningKey ?? "", threshold: threshold, vmax: vmax, voxel: voxel,
                            showLesion: showLesionOverlay)
         if sliceFrame?.key == key {
             cancel(.slices)
@@ -199,24 +201,29 @@ extension AppState {
             return
         }
         guard key != requestedSlice else { return }
+        let rendering = requestedSlice != nil && running.contains(.slices)
         requestedSlice = key
+        if scrolling && rendering { return }
         request(.slices, delay: delay, operation: { [bridge] in
             let dir = study.cache.appendingPathComponent("slices-\(UUID().uuidString)", isDirectory: true)
             try Self.makePrivateDirectory(dir)
             defer { try? FileManager.default.removeItem(at: dir) }
-            let info = try await bridge.slices(study, key: key.map, ras: ras, threshold: key.threshold,
+            let info = try await bridge.slices(study, key: key.map, ras: ras, threshold: key.threshold, vmax: key.vmax,
                                                showLesion: key.showLesion, out: dir)
             guard info.shape == space.shape, space.voxel(for: info.ras) == voxel else {
                 throw PlanningError("The slice does not match the selected anatomy.")
             }
             return try await DecodedSlices.load(info, expected: key)
         }, failure: { [self] message in
+            let newest = requestedSlice == key
             requestedSlice = nil
             sliceFrame = nil
-            report(message, in: .slices)
+            if newest { report(message, in: .slices) } else { refreshSlices() }
         }) { [self] decoded in
+            let newest = requestedSlice == key
             requestedSlice = nil
             sliceFrame = SliceFrame(key: key, decoded: decoded)
+            guard newest else { return refreshSlices() }
             if let warnings = decoded.info.warnings, !warnings.isEmpty {
                 report(warnings.joined(separator: " · "), in: .slices)
             }

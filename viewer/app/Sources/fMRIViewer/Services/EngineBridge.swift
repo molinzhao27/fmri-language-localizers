@@ -457,13 +457,14 @@ struct EngineBridge: Sendable {
         return try await worker.run(LandmarkCheck.self, "check_landmarks", args)
     }
 
-    func slices(_ study: StudyContext, key: String, ras: [Double], threshold: Double,
+    func slices(_ study: StudyContext, key: String, ras: [Double], threshold: Double, vmax: Double,
                 showLesion: Bool = true, out: URL) async throws -> SlicesResponse {
         var args = study.arguments
         args["show_lesion"] = .flag(showLesion)
         if !key.isEmpty { args["map"] = .text(key) }
         args["ras"] = .vector(ras)
         args["threshold"] = .number(threshold)
+        args["vmax"] = .number(vmax)
         args["out"] = .text(out.path)
         return try await worker.run(SlicesResponse.self, "slices", args)
     }

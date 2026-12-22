@@ -128,7 +128,7 @@ extension AppState {
     }
 
     func swapConditions() {
-        guard let task, let pair, !pair.b.isEmpty else { return }
+        guard let task, let pair = task.pair(conditionB, conditionA), !pair.b.isEmpty else { return }
         choose(task: task, pair: pair, a: conditionB, b: conditionA)
     }
 
@@ -210,7 +210,10 @@ extension AppState {
     func setVmax(_ value: Double) {
         guard value.isFinite else { return }
         let rounded = (value / scaleStep).rounded() * scaleStep
-        vmax = min(max(rounded, scaleRange.lowerBound), scaleRange.upperBound)
+        let next = min(max(rounded, scaleRange.lowerBound), scaleRange.upperBound)
+        guard next != vmax else { return }
+        vmax = next
+        if viewMode != .surface3D, planningKey != nil { refreshSlices(delay: .milliseconds(145)) }
     }
 
     func inspect(side: String, vertex: Int, point: SIMD3<Double>? = nil) {

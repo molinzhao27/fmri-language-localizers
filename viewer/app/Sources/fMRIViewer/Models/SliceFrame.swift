@@ -108,6 +108,7 @@ struct SliceProjection: Sendable {
 struct SliceKey: Equatable, Sendable {
     let map: String
     let threshold: Double
+    let vmax: Double
     let voxel: [Int]
     let showLesion: Bool
 }
@@ -121,7 +122,8 @@ struct DecodedSlices: Sendable {
         try await offMain {
             guard response.ijk == expected.voxel, response.ras.isPoint,
                   (response.key ?? expected.map) == expected.map,
-                  abs((response.threshold ?? expected.threshold) - expected.threshold) < 1e-8 else {
+                  abs((response.threshold ?? expected.threshold) - expected.threshold) < 1e-8,
+                  abs((response.vmax ?? expected.vmax) - expected.vmax) < 1e-8 else {
                 throw PlanningError("Slice position differs from the requested T1 voxel.")
             }
             let images = try response.planes.map { plane -> CGImage in

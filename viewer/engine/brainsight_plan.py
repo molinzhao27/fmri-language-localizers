@@ -354,6 +354,19 @@ def plan_geometry(study, ras, size, spacing, coil_angle=0., curved=False, trajec
                 else:
                     node.update(study.lesion.sample(node["ras"], voxel))
     pose["warnings"] = geometry_warnings(pose, site=site)
+    if size > 1 and not pose["trajectory"] and study.head.envelope.full:
+        # Trajectory nodes report this themselves. Nodes outside the T1 are named and rejected separately.
+        air = []
+        for i, j, point in grid_points(dict(pose, ras=ras, size=size, spacing=spacing)):
+            try:
+                inside = study.head.envelope.mask[study.voxel(point)]
+            except ValueError:
+                continue
+            if not inside:
+                air.append(f"({i}, {j})")
+        if air:
+            pose["warnings"].append(f"Grid node{'s' * (len(air) > 1)} {', '.join(air)} outside the head. "
+                                    "Reduce grid size or spacing.")
     return pose
 
 
@@ -1232,6 +1245,9 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
     require(expected == plan["sources"], "Source files changed. Reload.")
     require(src.find_lesion(study.deriv, study.subject) == (study.lesion.paths if study.lesion else {}),
             "Lesion inputs changed. Reload.")
+    # Every surface that placed a pose or entered the project, whether or not its target was picked on it.
+    for h in sorted(study.hemispheres):
+        plan["warnings"].extend(study.hemispheres[h].warnings)
     plan["warnings"] = list(dict.fromkeys(plan["warnings"]))
     plan["images"] = {p.name: sha(p) for p in sorted(out.iterdir()) if p.name.endswith((".nii", ".nii.gz"))}
     if study.lesion:
@@ -1261,8 +1277,9 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
         embedded = ", ".join(mesh.name for mesh in meshes) or "none"
         readme = (
             f"{sub} | Brainsight 2.5\n\n"
-            f"1. Run Relink.command, then open LOCAL-DRAFT.bsproj in Brainsight 2.5.\n"
-            f"   (Without Swift, open a copy of DRAFT.bsproj and locate the .nii files manually.)\n"
+            f"1. Run Relink.command. It checks the linked .nii files against plan.json and refuses to link\n"
+            f"   a changed or missing one. Then open LOCAL-DRAFT.bsproj in Brainsight 2.5.\n"
+            f"   (Without Swift it only checks the files. Then open a copy of DRAFT.bsproj and locate them manually.)\n"
             f"2. Surfaces: {embedded}. Enable Blend in overlays on FreeSurfer Midthickness (or Pial) for 3D maps.\n\n"
             f"{summary_line}\n"
             f"Details in plan.json and grid.tsv.{warning_block}\n"

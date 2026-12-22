@@ -1,5 +1,6 @@
 #!/bin/bash
-# Optional offline helper for a transferred, unmodified Brainsight 2.5 bundle.
+# Optional offline helper for a transferred Brainsight 2.5 bundle. It links only
+# images whose SHA-256 matches plan.json, and uses only tools shipped with macOS.
 # Only anatomy and user overlays have file bookmarks. Embedded surfaces and
 # paint segmentations stay byte-for-byte intact in the new copy.
 set -euo pipefail
@@ -10,8 +11,36 @@ if [[ -e LOCAL-DRAFT.bsproj || -L LOCAL-DRAFT.bsproj ]]; then
     echo "LOCAL-DRAFT.bsproj already exists. It will not be changed."
     exit 1
 fi
+# Check before looking for Swift, so images located by hand are checked too.
+if [[ ! -f plan.json ]] || ! linked=$(sqlite3 -batch -bail -list -noheader -separator $'\t' :memory: "
+    WITH plan(j) AS (SELECT CAST(readfile('plan.json') AS TEXT)),
+    linked(f) AS (SELECT json_extract(j,'\$.anatomy') FROM plan UNION
+        SELECT json_extract(value,'\$.file') FROM plan, json_each(j,'\$.overlays')
+        WHERE json_extract(value,'\$.kind') IS NOT 'roi')
+    SELECT f, (SELECT value FROM plan, json_each(j,'\$.images') WHERE key=f) FROM linked") || [[ -z "$linked" ]]; then
+    echo "Could not read the image list in plan.json. Copy the whole bundle again. Nothing was linked." >&2
+    exit 1
+fi
+bad=0
+while IFS=$'\t' read -r file expected; do
+    if [[ -z "$expected" ]]; then
+        echo "plan.json has no hash for ${file:-an image}." >&2
+    elif [[ ! -f "$file" ]]; then
+        echo "Missing image: $file" >&2
+    elif [[ "$(shasum -a 256 < "$file" | cut -d ' ' -f 1)" != "$expected" ]]; then
+        echo "Image does not match the hash in plan.json: $file" >&2
+    else
+        continue
+    fi
+    bad=1
+done <<< "$linked"
+if (( bad )); then
+    echo "Nothing was linked. Copy the whole bundle again before opening it in Brainsight." >&2
+    exit 1
+fi
+echo "All linked images match plan.json."
 if ! xcode-select -p >/dev/null 2>&1 || ! swift --version >/dev/null 2>&1; then
-    echo "No Swift tools here. Use Brainsight 2.5 and locate the matching .nii files manually."
+    echo "No Swift tools here. Use Brainsight 2.5 and locate these .nii files manually."
     exit 1
 fi
 # Stage a temporary SQLite copy and rewrite only ZFILEREFERENCE.ZBOOKMARK via Foundation.
@@ -54,7 +83,7 @@ guard expected.isEmpty else { exit(1) }
 print((updates+["COMMIT;"]).joined(separator:"\n"))
 SWIFT
 if ! swift "$tmp/relink.swift" < "$tmp/refs" > "$tmp/update.sql"; then
-    echo "Failed to build local file bookmarks. Confirm all .nii files are present and unmodified." >&2
+    echo "Failed to build local file bookmarks. DRAFT.bsproj and plan.json must list the same .nii files." >&2
     exit 1
 fi
 printf 'PRAGMA wal_checkpoint(TRUNCATE);\nPRAGMA journal_mode=DELETE;\n' >> "$tmp/update.sql"

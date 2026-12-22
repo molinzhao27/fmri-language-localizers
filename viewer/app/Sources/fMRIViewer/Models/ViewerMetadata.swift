@@ -66,8 +66,9 @@ struct ViewerTask: Decodable, Identifiable, Sendable {
         }
     }
 
+    // Prefer the map stored in this direction. The opposite map serves only when it is the only one.
     func pair(_ a: String, _ b: String) -> Pair? {
-        pairs.first { ($0.a == a && $0.b == b) || ($0.a == b && $0.b == a) }
+        pairs.first { $0.a == a && $0.b == b } ?? pairs.first { $0.a == b && $0.b == a }
     }
 
     // Older engines expose the directed map once, with no model selector.

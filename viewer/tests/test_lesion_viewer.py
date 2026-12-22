@@ -85,6 +85,22 @@ class LesionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Stale lesion metrics"):
             self.run_engine("load", cache=self.cache)
 
+    def test_cached_skin_is_bound_to_the_lesion(self):
+        # The lesion takes part in the symmetry frame that shapes the nose.
+        def skin():
+            return bridge.Worker().run("landmarks", dict(self.common, cache=self.cache))["skin"]["path"]
+
+        without = skin()
+        self.assertEqual(skin(), without)
+        self.save(self.mask)
+        first = skin()
+        self.assertNotEqual(first, without)
+        self.assertEqual(skin(), first)
+        self.save(np.roll(self.mask, 4, 1))
+        self.assertNotIn(skin(), (without, first))
+        shutil.rmtree(self.folder)
+        self.assertEqual(skin(), without)
+
     def test_nearest_neighbor_flipped_coarse_grid(self):
         a = np.diag([-2., 2., 2., 1.])
         a[:3, 3] = [58, -58, -58]

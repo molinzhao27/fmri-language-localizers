@@ -305,6 +305,13 @@ func checkIntegration(_ root: URL) async throws {
     state.setViewMode(.slices)
     try await settle(state, "fresh slices")
     try expect(state.sliceFrame?.key.threshold == 8 && state.sliceFrame !== frame, "Stale slices on view switch")
+    let scale = state.vmax
+    try expect(state.sliceFrame?.info.vmax == scale, "Slices must use the colour-scale maximum of the legend")
+    state.setVmax(scale + 2)
+    try await settle(state, "slices follow the colour scale")
+    try expect(state.sliceFrame?.info.vmax == scale + 2 && state.vmax == scale + 2, "Slices kept the old colour scale")
+    state.setVmax(scale)
+    try await settle(state, "restore the colour scale")
     state.setViewMode(.surface3D)
 
     state.selectContrast("rest/55b_L")

@@ -39,6 +39,7 @@ struct CheckMain {
             try checkGyrusAlignment(root)
             try checkSurfaceBoundaries(root, mesh: mesh, descriptor: descriptor)
             try await checkStaleRequests()
+            try await checkPlanState(root)
             try await checkWorker(root)
             try checkRendering(mesh, overlay: texcoords, root: root)
             if CommandLine.arguments.contains("--integration") { try await checkIntegration(root) }

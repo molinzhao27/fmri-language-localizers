@@ -52,7 +52,7 @@ common=(--root "$study_dir" --subject DEMO --anat-session ses-01)
 | `landmarks` | `S [--cache DIR]` |
 | `head` | `S --cache DIR`, same as `landmarks` with a cache |
 | `check_landmarks` | `S --landmarks JSON_OR_FILE` |
-| `slices` | `S --ras R A S --out DIR [--map KEY] [--threshold T] [--landmarks JSON_OR_FILE] [--show-lesion or --no-show-lesion]` |
+| `slices` | `S --ras R A S --out DIR [--map KEY] [--threshold T] [--vmax V] [--landmarks JSON_OR_FILE] [--show-lesion or --no-show-lesion]` |
 | `export` | `S --request JSON_OR_FILE --out NEW_FOLDER [--images-only]` |
 | `demo` | `--out DIR` |
 
@@ -104,7 +104,18 @@ Skin = Mesh + {t1_sha256:SHA, detector_version:str}
 
 The T1 needs a scanner sform (code 1), millimetres, matching coded qform and sform within 0.0001 mm, `SkullStripped:false` in the sidecar and a matching brain mask. Standalone `head`, `landmarks`, `check_landmarks` and anatomy-only `slices` read the T1, sidecar, brain mask and any active lesion inputs. A later `load` reuses that anatomy and any computed skin and proposals. Cortex targeting needs the aligned native aparcaseg. Oblique, flipped or non-unit data are resampled to a 1 mm RAS+ grid covering the original voxel centres. The identity tolerance is 0.000001. Intensity sampling is linear and discrete labels use nearest neighbour. Use the returned affine to map working-grid voxel centres to scanner RAS. The engine also checks the acquired source bounds so padded corners outside an oblique scan cannot become grid nodes. The source T1 hash identifies the original file.
 
-`meshes` has `L` and/or `R` keys and may be empty. `center_ras` is a viewing centre. A mesh derived from the mask is display-only (`native:false`). Native surfaces must have consistent geometry. Where an atlas is available at least 80% of the midthickness points must be within one voxel of ipsilateral cortex. Ambiguous transforms are rejected. `skin:null` is accompanied by a warning. The default map can be null. A rest contrast has `has_volume:false` because the source is a GIFTI pair. Its native overlay is computed on demand. Each `Cortex` descriptor includes `flags_path` pointing to its per-vertex uint8 flag mask (`flags_L.bin` / `flags_R.bin`).
+`meshes` has `L` and/or `R` keys and may be empty. `center_ras` is a viewing centre. A mesh derived from the mask is display-only (`native:false`). Native surfaces must have consistent geometry. Where an atlas is available at least 80% of the midthickness points must be within one voxel of ipsilateral cortex. See [Surface coordinate frames](#surface-coordinate-frames) for how the frame is chosen and reported. `skin:null` is accompanied by a warning. The default map can be null. A rest contrast has `has_volume:false` because the source is a GIFTI pair. Its native overlay is computed on demand. Each `Cortex` descriptor includes `flags_path` pointing to its per-vertex uint8 flag mask (`flags_L.bin` / `flags_R.bin`).
+
+#### Surface coordinate frames
+
+Surfaces must resolve to scanner RAS. FreeSurfer's own files hold tkRAS coordinates, which are scanner RAS minus `c_ras`. fMRIPrep's native surfaces are already in scanner RAS. The 80% check above cannot separate the two frames when `c_ras` is a few millimetres, so the engine also reads the GIFTI transform, its space codes and `VolGeomC_R/A/S` (`c_ras`), and compares each frame with the undilated cortical ribbon:
+
+- When only one frame passes the 80% check, that frame is used.
+- When both pass and the file has a scanner or aligned transform (`xformspace` 0, 1 or 2) that moves the surface by at least 1 mm, the header decides. A transform whose translation equals `c_ras` is applied. One that differs from the recorded `c_ras` is stale, for example after fMRIPrep zeroed `c_ras`, and is not applied. Without `c_ras` the space codes decide. When the header is silent or the ribbon fits the other frame better, the stored coordinates are kept with a warning if they fit better by at least 5 percentage points. Otherwise the load fails with `Ambiguous scanner RAS transform`.
+- When both pass and the file has only a nonzero `c_ras`, the header cannot tell, because `mris_convert --to-scanner` adds `c_ras` and still records it. `c_ras` is added only when that improves the fit by at least 5 percentage points. A warning appears when the fits are closer than that and the shift is at least 1 mm.
+- Surfaces of one hemisphere that record different `c_ras` values are refused.
+
+The engine then moves the chosen surface by up to 8 mm in 2 mm steps. It warns `L surface may be displaced by about …` when some shift raises the share of midthickness vertices inside the undilated ribbon by 5 percentage points or more. The surface is still loaded as stored. Frame warnings appear in `load`, in every pick on that hemisphere, in `plan.json` and in `READ-ME.txt`. A shift under about 2 mm, or one that leaves the overlap nearly unchanged, is not detected, so check the surface outline on the T1.
 
 `load.viewer` (`ViewerMetadata`) supplies the interactive 3D viewer catalog and display defaults matching the offline web viewer: `threshold` (3.1), `vmax` (10.0), `rest_threshold` (0.25), `rest_vmax` (0.8), `hatch_mm` (4.0), ordered task groups (`tasks`, each with condition `levels`, default condition pair `first`, and contrast `pairs` listing every discovered display `version`), `rest` (or null without resting seeds), and `myelin` (with `available:true`, `[vmin, vmax]` 2nd–98th percentile cortical `range`, and `map_key:"myelin"`, or null when bilateral myelin maps are absent).
 
@@ -136,7 +147,7 @@ All scalars are little-endian. Arrays are contiguous with no padding. Triples ar
 | `nodata_L.bin`, `nodata_R.bin` | 0 | `uint8[V]` binary 0/1 in mesh order, no header, linked by `overlay.nodata_L` / `nodata_R` (`1` = missing/non-finite cortical vertex outside the medial wall) |
 | `partial_L.bin`, `partial_R.bin` | 0 | optional `uint8[V]` binary 0/1 in mesh order, no header, linked by `overlay.partial_L` / `partial_R` (present for `version:"surface"` when run counts exist; `1` = cortical vertex with fewer valid runs than total) |
 
-Check total bytes before reading. Skin uses `8+24V+12F`, cortex `8+32V+12F`, overlays `4V`, and `flags`/`lesion`/`nodata`/`partial` masks `V`. Skin cache entries include a `skin.sha256` sidecar. The descriptor binds the mesh to the T1 and detector version. The cache path is also derived from the detector version, the head inputs and the affine, so a Skin cached by an earlier detector version is rebuilt instead of reused.
+Check total bytes before reading. Skin uses `8+24V+12F`, cortex `8+32V+12F`, overlays `4V`, and `flags`/`lesion`/`nodata`/`partial` masks `V`. Skin cache entries include a `skin.sha256` sidecar. The descriptor binds the mesh to the T1 and detector version. The cache path is also derived from the detector version, the head inputs, the affine and any active lesion mask, so a Skin cached by an earlier detector version or for another lesion mask is rebuilt instead of reused.
 
 ```text
 overlay = {
@@ -258,7 +269,7 @@ The engine warns for a target or any flat, curved or trajectory node inside the 
 
 Flat positions are `ras + spacing × (i X + j Y)` with j outermost and i innermost, each from −floor(size/2) to +floor(size/2). Curved grids bend each radial offset along a circular arc of the same length toward −Z. The working envelope is an 8 mm spherical closing of the brain mask with its signed distance blurred at 2 mm sigma. The centre is exact. The solver follows its relative depth, easing extreme offsets toward −8 to +2 mm, keeping flat or concave directions planar and limiting the bend to 1.4 radians. The envelope bridges narrow sulci. Reduce size or spacing if the bend limit leaves a node outside both the envelope allowance and the head mask. Inspect individual nodes for anatomical fit.
 
-Task node values use linear interpolation. Their membership uses the nearest voxel. Rest nodes sample the nearest midthickness vertex in the target hemisphere, preserving the clicked vertex at the centre. The distance and vertex are reported for in-volume rest nodes. Missing node correlations display as zero. Rest `in_roi` compares the vertex r with the threshold and the nearest voxel label with the requested parcel. `volume_in_roi` always describes the voxel ROI. For custom targets the parcel mask is all labelled cortex. A node outside the T1 has `in_volume:false`, a null volume value, zero display value and false membership. Unlabelled nodes use `region:"-"`. Block acceptance if `grid_in_volume:false`. Export rejects any such node and identifies the target.
+Task node values use linear interpolation. Their membership uses the nearest voxel. Rest nodes sample the nearest midthickness vertex in the target hemisphere, preserving the clicked vertex at the centre. The distance and vertex are reported for in-volume rest nodes. Missing node correlations display as zero. Rest `in_roi` compares the vertex r with the threshold and the nearest voxel label with the requested parcel. `volume_in_roi` always describes the voxel ROI. For custom targets the parcel mask is all labelled cortex. A node outside the T1 has `in_volume:false`, a null volume value, zero display value and false membership. Unlabelled nodes use `region:"-"`. Block acceptance if `grid_in_volume:false`. Export rejects any such node and identifies the target. On a marker grid, a node inside the T1 but outside the head mask stays valid and adds a warning that names it: `Grid nodes (2, -2), (2, 2) outside the head. Reduce grid size or spacing.` The check needs full-head anatomy.
 
 ### Scalp contact solver
 
@@ -298,7 +309,7 @@ An accepted pose has `trajectory_method:"scalp_normal"` and `contact_status:"ok"
 
 An accepted contact means that a plane through `scalp_ras` at right angles to Z is tangent to the smoothed Skin at that point. It does not mean that a coil housing touches the scalp over its width, and the disk screen is not a coil model. A flat face on a convex scalp leaves a gap under the wings. See [What flush contact does not guarantee](brainsight.md#what-flush-contact-does-not-guarantee). All thresholds are research engineering choices from an offline benchmark on seven pilot participants.
 
-On a trajectory grid, each node other than the centre gets its own contact from this solver. A failed node falls back by itself and its warning is prefixed with `Grid node (i, j) needs review. `. A node outside the T1 gets a fallback with null depth and the reason `Grid node (i, j) is outside the T1.`, so that the preview can show it and export can reject it by name. A node inside the T1 whose trajectory cannot be computed at all, for example because the brain mask gives no clear outward direction there, is an error for the whole pick: `Grid node (i, j) has no usable trajectory. … Reduce grid size or spacing.` When the spacing is exactly 6 or 10 mm, the engine also compares each node with its neighbours at (i − 1, j) and (i, j − 1). If the angle between their Z axes or between their handle directions exceeds 25°, it adds a warning that names both nodes and gives both angles. The 25° limit was examined only at these two spacings.
+On a trajectory grid, each node other than the centre gets its own contact from this solver. A failed node falls back by itself and its warning is prefixed with `Grid node (i, j) needs review. `. A node outside the T1 gets a fallback with null depth and the reason `Grid node (i, j) is outside the T1.`, so that the preview can show it and export can reject it by name. A node inside the T1 whose trajectory cannot be computed at all, for example because the brain mask gives no clear outward direction there, is an error for the whole pick: `Grid node (i, j) has no usable trajectory. … Reduce grid size or spacing.` At every spacing the engine also compares each node with its neighbours at (i − 1, j) and (i, j − 1). If the angle between their Z axes or between their handle directions exceeds 25°, it adds a warning that names both nodes and gives both angles. The 25° limit was examined only at 6 and 10 mm.
 
 ### Gyrus handle alignment
 
@@ -391,7 +402,7 @@ In the top-level `errors` and `warnings`, a message about one landmark starts wi
 
 ```text
 slices = {
-  size:[width,height], shape:I, ijk:I, ras:V, affine:A, key:str?, threshold:num?,
+  size:[width,height], shape:I, ijk:I, ras:V, affine:A, key:str?, threshold:num?, vmax:num?,
   unit:("z"|"r")?, has_overlay:bool, warnings:[str],
   axial:Plane, coronal:Plane, sagittal:Plane
 }
@@ -399,7 +410,7 @@ Plane = {path:str, box:[left,top,width,height], axes:[horizontal,vertical,fixed]
          flip_x:bool, labels:[left,right,top,bottom]}
 ```
 
-Each request publishes three 384×384 PNGs. The optional worker boolean `show_lesion` defaults to true. A translucent magenta fill and crisp contour mark the active mask over anatomy and any functional overlay. The Swift toggle also controls the cortical tint. Hiding it leaves proximity checks and export enabled. With no map, key, unit and threshold are null. A view-only task key yields anatomy and a warning. Rest slices use the actual projected r image. Optional landmark dots appear within three slices of the fixed plane. The crosshair marks the nearest voxel to the requested RAS position.
+Each request publishes three 384×384 PNGs. The optional worker boolean `show_lesion` defaults to true. A translucent magenta fill and crisp contour mark the active mask over anatomy and any functional overlay. The Swift toggle also controls the cortical tint. Hiding it leaves proximity checks and export enabled. With no map, key, unit, threshold and vmax are null. A view-only task key yields anatomy and a warning. Rest slices use the actual projected r image. The overlay uses the scale of the 3D map and its legend: nilearn's two-sided `cold_hot` over ±`vmax`, shown where |value| is above `threshold`, so negative effects appear in blue. It is blended over the anatomy at 72%. Send the `vmax` of the legend. It must be positive and defaults to 10 for z maps and 0.8 for rest r. The stored contrast direction is drawn. Optional landmark dots appear within three slices of the fixed plane. The crosshair marks the nearest voxel to the requested RAS position.
 
 | Plane | Axes | flip_x | Left, right, top, bottom |
 |---|---|---|---|
@@ -470,7 +481,7 @@ A marker target with a grid records only the angle group, in which `coil_angle` 
 
 The surface files behind the alignment are bound like the map files. Their digests are stored in `selection[].display_hash` for every trajectory target, including a batch target without a pick, and they enter `sources`. The final rehash of all sources must match, or the export fails with `Source files changed. Reload.` During the write the engine compares the recomputed pose with the drafted one. A difference fails with `Stale coil_angle. Review the orientation again.`, `Stale grid axes`, `Stale grid nodes`, `Stale trajectory`, `Stale surface selection` or `Stale surface inputs`. The combined per-target warnings (including condensed off-centre disk-rise warnings, plus alignment warnings when `angle_mode` is `"gyrus"`) are copied to the top-level `warnings` with the prefix `Target N (name): `, and from there to `READ-ME.txt` and `export.warnings`, while individual per-node `contact_warnings` and per-pose `alignment_warnings` remain preserved in `selection[]`, `targets[]` and `grids[]`.
 
-`plan.json` stores detailed records in `reconstructions`. The validated vertex, normal and face arrays go directly to the native writer. Only the metadata below is needed in the manifest. `images` contains hashes of `.nii` files only. The relinker handles the anatomical image and non-ROI volume overlays. Paint segmentations and embedded meshes have no external file bookmarks.
+`plan.json` stores detailed records in `reconstructions`. The validated vertex, normal and face arrays go directly to the native writer. Only the metadata below is needed in the manifest. `images` contains hashes of `.nii` files only. The relinker handles the anatomical image and non-ROI volume overlays. It compares each with its hash in `images` and refuses to link when one is changed, missing or has no hash. The bundle has no separate checksum file. Paint segmentations and embedded meshes have no external file bookmarks.
 
 ```text
 Reconstruction = {

@@ -3,6 +3,7 @@ from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1040,6 +1041,48 @@ class EngineRegressions(unittest.TestCase):
             with Image.open(first[name]["path"]) as img, Image.open(second[name]["path"]) as gray:
                 self.assertTrue(np.any(np.asarray(img) != np.asarray(gray)))
 
+    def test_slices_use_the_two_sided_scale_of_the_surface_map(self):
+        root = self.copy_data()
+        path = root / Path(self.study.maps[TASK]).relative_to(self.root)
+        source = nib.load(path)
+        data = np.asarray(source.dataobj).astype(np.float32)
+        anterior = nib.affines.apply_affine(source.affine, np.argwhere(np.ones(data.shape, bool)))[:, 1] > 0
+        inside = np.asarray(source.dataobj) != 0
+        data = np.where(inside, np.where(anterior.reshape(data.shape), 6., -6.), 0.).astype(np.float32)
+        nib.save(nib.Nifti1Image(data, source.affine, source.header), path)
+        # nilearn's cold_hot, as checked against the Metal table in RenderChecks.swift.
+        self.assertEqual(hashlib.sha256(bridge.COLD_HOT.tobytes()).hexdigest(),
+                         "cc264071a1355f4c1e7553b94b7a35fc8d5474cc404cee1dbb04e5216c351436")
+        common = dict(self.common, root=str(root), ras=[-35., 0., 30.], out=str(self.tmp / "two_sided"))
+
+        def pixels(**kw):
+            reply = self.worker.run("slices", dict(common, **kw))
+            found = []
+            with Image.open(reply["axial"]["path"]) as image:
+                for a in (25., -25.):
+                    voxel = np.linalg.solve(np.asarray(reply["affine"]), [-35., a, 30., 1.])[:3]
+                    u, v = bridge._voxel_to_slice_pixel(reply["shape"], voxel, 0, 1, True, reply["axial"]["box"])
+                    found.append(image.getpixel((round(u), round(v))))
+            return reply, np.array(found, float)
+
+        _, gray = pixels()
+        self.assertLess(np.ptp(gray, axis=1).max(), 1.)
+        for options, vmax, codes in (({}, 10., (204, 51)), ({"vmax": 20.}, 20., (166, 89)), ({"vmax": 5}, 5., (255, 0))):
+            with self.subTest(options):
+                reply, colour = pixels(map=TASK, threshold=3.1, **options)
+                self.assertEqual(reply["vmax"], vmax)
+                self.assertEqual([int(np.floor(np.clip((z + vmax) / (2 * vmax), 0, 1) * 255 + .5)) for z in (6, -6)],
+                                 list(codes))
+                np.testing.assert_allclose(colour, .28 * gray + .72 * bridge.COLD_HOT[list(codes)], atol=2.)
+        # The surface shader hides |z| at the threshold as well as below it.
+        for threshold in (6., 6.5):
+            np.testing.assert_array_equal(pixels(map=TASK, threshold=threshold)[1], gray)
+        self.assertEqual(self.worker.run("slices", dict(common, root=str(self.root), map=FC))["vmax"], .8)
+        self.assertIsNone(pixels()[0]["vmax"])
+        for bad in (0, -1., float("nan"), float("inf")):
+            with self.subTest(vmax=bad), self.assertRaisesRegex(ValueError, "colour-scale maximum"):
+                pixels(map=TASK, vmax=bad)
+
     def test_hash_and_raw_selection_are_independent_of_worker_history(self):
         # A deep custom point need not read any surface to be located. It must
         # nevertheless carry the same source digest as a point picked after load.
@@ -1176,6 +1219,105 @@ class EngineRegressions(unittest.TestCase):
             nib.save(gii, p)
         loaded2 = cortex.hemisphere(plan.Study("DEMO", root2, "ses-01"), "L")
         np.testing.assert_allclose(loaded2.verts, orig_mesh.verts, atol=1e-4)
+
+
+    def reframe(self, name, offset=(0., 0., 0.), *, c_ras=None, spaces=(0, 0), xform=None):
+        """Store the left surfaces displaced by offset, with the headers a converter would leave."""
+        root = shutil.copytree(self.root, self.tmp / f"{self._testMethodName}_{name}")
+        for kind in ("pial", "midthickness"):
+            path = sources.find_surface_file(root, "DEMO", "L", kind, "ses-01")
+            gii = nib.load(path)
+            points = gii.darrays[0]
+            points.data[:] += np.float32(offset)
+            points.coordsys.dataspace, points.coordsys.xformspace = spaces
+            points.coordsys.xform = np.eye(4) if xform is None else nib.affines.from_matvec(np.eye(3), xform)
+            if c_ras is not None:
+                points.meta.update({f"VolGeomC_{axis}": f"{x:.6f}" for axis, x in zip("RAS", c_ras)})
+            nib.save(gii, path)
+        return root
+
+    def left(self, root):
+        return cortex.hemisphere(plan.Study("DEMO", root, "ses-01"), "L")
+
+    def test_header_settles_which_frame_a_surface_is_in(self):
+        truth, c_ras = cortex.hemisphere(self.study, "L"), np.array([.5, -4.5, .5])
+        self.assertEqual(truth.warnings, ())
+        # tkRAS coordinates are scanner RAS minus c_ras. mris_convert --to-scanner adds it and
+        # keeps the header, old fMRIPrep adds and zeroes it, and new fMRIPrep adds and drops it.
+        for name, offset, header in (
+            ("tkras", -c_ras, dict(c_ras=c_ras)),
+            ("tkras_with_transform", -c_ras, dict(c_ras=c_ras, spaces=(0, 1), xform=c_ras)),
+            ("tkras_transform_only", -c_ras, dict(spaces=(0, 1), xform=c_ras)),
+            ("tkras_template_transform", -c_ras, dict(c_ras=c_ras, spaces=(0, 3), xform=(1., 20., 5.))),
+            ("to_scanner", 0., dict(c_ras=c_ras)),
+            ("to_scanner_declared", 0., dict(c_ras=c_ras, spaces=(1, 1))),
+            ("fmriprep_zeroed", 0., dict(c_ras=np.zeros(3), spaces=(0, 1), xform=c_ras)),
+            ("fmriprep_dropped", 0., {}),
+            ("tkras_far", (40., 20., -10.), dict(c_ras=(-40., -20., 10.))),
+        ):
+            with self.subTest(name=name):
+                mesh = self.left(self.reframe(name, offset, **header))
+                np.testing.assert_allclose(mesh.verts, truth.verts, atol=1e-4)
+                np.testing.assert_allclose(mesh.mid, truth.mid, atol=1e-4)
+                self.assertEqual(mesh.warnings, ())
+
+    def test_unsettled_frames_are_refused_or_reported(self):
+        c_ras = np.array([.5, -4.5, .5])
+        truth = cortex.hemisphere(self.study, "L")
+        # The ribbon asks for a move that the header does not, or cannot confirm the one that it does.
+        for name, offset, header in (("silent", -c_ras, dict(spaces=(0, 0), xform=c_ras)),
+                                     ("stale", -c_ras, dict(spaces=(0, 1), xform=c_ras, c_ras=(0., 0., 0.))),
+                                     ("inconclusive", 0., dict(spaces=(0, 1), xform=(0., 1.5, 0.)))):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Ambiguous scanner RAS transform"):
+                self.left(self.reframe(name, offset, **header))
+        # The header asks for a move, or says nothing, but the stored coordinates clearly fit.
+        for name, spaces in (("left_over", (0, 1)), ("undeclared", (0, 0))):
+            with self.subTest(name=name):
+                mesh = self.left(self.reframe(name, spaces=spaces, xform=c_ras))
+                np.testing.assert_allclose(mesh.verts, truth.verts, atol=1e-4)
+                self.assertRegex(" ".join(mesh.warnings), r"transform would move it 4\.6 mm and was not applied")
+        # Too small for the ribbon to be conclusive, too large to ignore.
+        mesh = self.left(self.reframe("small", c_ras=(0., 1.5, 0.)))
+        np.testing.assert_allclose(mesh.verts, truth.verts, atol=1e-4)
+        self.assertRegex(" ".join(mesh.warnings), r"uncertain by 1\.5 mm.*was not added")
+        small = self.left(self.reframe("sub_mm", (0., -.8, 0.), c_ras=(0., .8, 0.)))
+        np.testing.assert_allclose(small.verts, truth.verts - np.float32([0., .8, 0.]), atol=1e-4)
+        root = self.reframe("mixed", c_ras=(0., 0., 0.))
+        path = sources.find_surface_file(root, "DEMO", "L", "pial", "ses-01")
+        gii = nib.load(path)
+        gii.darrays[0].meta["VolGeomC_A"] = "4.0"
+        nib.save(gii, path)
+        with self.assertRaisesRegex(ValueError, "different c_ras"):
+            self.left(root)
+
+    def test_displaced_surface_is_reported_at_load_pick_and_export(self):
+        root = self.reframe("shifted", (0., 4.5, 0.))
+        expected = r"L surface may be displaced by about 4 mm\. Moving it \+0, -4, \+0 mm"
+        loaded = bridge.cmd_load(args(root, cache=str(self.tmp / "displaced_cache")))
+        self.assertRegex(" ".join(loaded["warnings"]), expected)
+        self.assertNotIn("R surface", " ".join(loaded["warnings"]))
+        pick = bridge.Worker().run("pick", {"subject": "DEMO", "root": str(root), "anat_session": "ses-01", "map": TASK,
+                                            "threshold": 3.1, "peak_in_region": "L-precentral", "size": 1})
+        self.assertRegex(" ".join(pick["warnings"]), expected)
+        folder, raw, result = self.export([target(pick, trajectory=True)], root=root)
+        self.assertEqual(sum(w.startswith("L surface may be displaced") for w in raw["warnings"]), 1)
+        self.assertRegex((folder / "READ-ME.txt").read_text(), expected)
+
+    def test_displacement_check_accepts_folded_cortex_with_missing_labels(self):
+        points, _ = cortex._icosphere(6)
+        azimuth, height = np.arctan2(points[:, 1], points[:, 0]), points[:, 2]
+        points = points * (50. + 5. * np.cos(14 * azimuth) * np.sqrt(1 - height**2) + 4. * np.cos(18 * height))[:, None]
+        grid = np.moveaxis(np.indices((140, 140, 140)), 0, -1) - 70.
+        ribbon = (cKDTree(points).query(grid.reshape(-1, 3), distance_upper_bound=1.5)[0] <= 1.5).reshape(grid.shape[:3])
+        inverse = np.linalg.inv(nib.affines.from_matvec(np.eye(3), [-70., -70., -70.]))
+        partial = ribbon & ~((grid[..., 1] > 25.) | (np.linalg.norm(grid - [-50., 0., 10.], axis=-1) < 20.))
+        for name, labels in (("complete", ribbon), ("lobe and lesion missing", partial)):
+            with self.subTest(name=name):
+                self.assertIsNone(cortex._displacement(points, labels, inverse))
+                self.assertIsNone(cortex._displacement(points + [0., 1., 0.], labels, inverse))
+                shift, now, best = cortex._displacement(points + [0., 4., 0.], labels, inverse)
+                np.testing.assert_array_equal(shift, [0., -4., 0.])
+                self.assertGreater(best, now + .2)
 
 
 class VolumeSamplingRegressions(unittest.TestCase):

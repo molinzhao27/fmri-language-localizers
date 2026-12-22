@@ -408,6 +408,52 @@ class ProductionBlocks(unittest.TestCase):
         self.assertTrue(visits.family_sign_p[~lost].notna().all())
 
 
+class ConstantVoxels(unittest.TestCase):
+    def test_voxels_without_signal_are_zero_and_change_nothing_else(self):
+        maps = {}
+        for flat in (False, True):
+            s = FakeSubject(self)
+
+            def edit(data, flat=flat):
+                if flat:
+                    data[0, 0, 0] = 700.0  # constant
+                    data[5, 5, 5] = 0.0
+                return data
+
+            for run in (1, 2):
+                s.run("almwordgeneration", fake.alm_blocks(12), run=run, weights={"task": 1.0}, edit=edit if run == 2 else None)
+            with s.project(), captured() as text, patch.object(fl, "SMOOTHING_FWHM", 0.01):
+                fl.fit_subject("S1")
+            maps[flat] = [nib.load(p).get_fdata() for p in sorted((s.out / "sub-S1").rglob("*.nii.gz"))]
+        self.assertIn("2 brain voxels with a constant signal", text.getvalue())
+        for before, after in zip(maps[False], maps[True]):
+            self.assertTrue(np.isfinite(after).all())
+            self.assertEqual((after[0, 0, 0], after[5, 5, 5]), (0, 0))
+            rest = np.ones(after.shape, bool)
+            rest[0, 0, 0] = rest[5, 5, 5] = False
+            np.testing.assert_allclose(after[rest], before[rest], rtol=1e-5, atol=1e-5)
+
+    def test_constant_voxels_are_not_sampled(self):
+        s = FakeSubject(self)
+
+        def edit(data):
+            data[:3] = 500.0
+            return data
+
+        s.run("readinglocalizer", fake.reading_blocks(), edit=edit, weights={"sentence": 1.0, "nonword": 1.0})
+        with patch.object(fl, "SMOOTHING_FWHM", None):
+            validation(s)
+        ids = np.load(s.checks / "sub-S1_task-readinglocalizer_volume_mask_indices.npy")
+        self.assertEqual(len(ids), 108)
+        self.assertGreaterEqual(ids.min(), 108)
+
+    def test_has_signal(self):
+        rng = np.random.default_rng(0)
+        y = np.column_stack([100 + rng.normal(size=50), np.full(50, 100.0), np.zeros(50),
+                             np.r_[np.nan, rng.normal(size=49)], np.full(50, 100.0) + 1e-6 * rng.normal(size=50)])
+        np.testing.assert_array_equal(fl.has_signal(y), [True, False, False, False, False])
+
+
 class TimingTest(unittest.TestCase):
     def curve(self, best, height=6.0, width=3.0, floor=3.2):
         return floor + height * np.exp(-0.5 * ((np.array(val.SHIFTS) - best) / width) ** 2)

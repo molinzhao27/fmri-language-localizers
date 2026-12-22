@@ -748,40 +748,57 @@ def _smooth_excluding_lesion(bold_path, lesion_mask, fwhm, ref_mask):
     return nib.Nifti1Image(data, img.affine, img.header)
 
 
-class _VolumeGLM:
-    """Single-pass multi-run native-space GLM exposing fixed-effects and per-run contrasts."""
+def has_signal(series):
+    """Sites (columns) of a time x site array whose signal varies. A constant series leaves only
+    rounding error as residual noise, so its t and z values are meaningless."""
+    high, low = np.max(series, axis=0).astype(np.float64), np.min(series, axis=0).astype(np.float64)
+    with np.errstate(invalid="ignore"):  # NaN and inf carry over to high and low
+        return np.isfinite(high) & np.isfinite(low) & (high - low > 1e-6 * np.maximum(np.abs(high), np.abs(low)))
 
-    def __init__(self, masker, labels, results, design_matrices):
+
+def select_sites(con, keep):
+    """A nilearn Contrast restricted to the sites in the boolean mask `keep`."""
+    return con.__class__(effect=con.effect[..., keep], variance=con.variance[..., keep], dim=con.dim,
+                         dof=con.dof, stat_type=con.stat_type)
+
+
+class _VolumeGLM:
+    """Single-pass multi-run native-space GLM exposing fixed-effects and per-run contrasts, for the
+    voxels with signal in every run (masker_). All other voxels are 0 in every map."""
+
+    def __init__(self, masker, labels, results, design_matrices, keep):
         self.masker_ = masker
         self.labels_ = labels
         self.results_ = results
         self.design_matrices_ = design_matrices
+        self.keep_ = keep  # per run: which of its fitted voxels have signal in all runs
 
     def run_contrast(self, run_idx, expr):
         from nilearn.glm.contrasts import compute_contrast, expression_to_contrast_vector
 
         cvec = expression_to_contrast_vector(expr, self.design_matrices_[run_idx].columns.tolist())
-        return compute_contrast(self.labels_[run_idx], self.results_[run_idx], cvec)
+        return select_sites(compute_contrast(self.labels_[run_idx], self.results_[run_idx], cvec), self.keep_[run_idx])
 
     def compute_contrast(self, expr, output_type="z_score"):
-        from nilearn.glm.contrasts import compute_fixed_effect_contrast, expression_to_contrast_vector
-
-        cvecs = [expression_to_contrast_vector(expr, dm.columns.tolist()) for dm in self.design_matrices_]
-        con = compute_fixed_effect_contrast(self.labels_, self.results_, cvecs)
+        con = self.run_contrast(0, expr)
+        for i in range(1, len(self.labels_)):
+            con = con + self.run_contrast(i, expr)
+        con = con * (1.0 / len(self.labels_))  # fixed effects: equal-weight mean of the runs
         img = self.masker_.inverse_transform(getattr(con, output_type)())
         img.header["descrip"] = f"{output_type} of contrast {expr}"
         return img
 
 
 def fit_volume_glm(bolds, design_matrices, mask_img, smoothing_fwhm, lesion_mask=None, steady_masks=None):
-    """Fit each run once with steady-state mean scaling and optional lesion-aware smoothing."""
+    """Fit each run once with steady-state mean scaling and optional lesion-aware smoothing. Voxels
+    whose signal is constant over the steady-state frames of any run are left out (0 in the maps)."""
     from nilearn.glm.first_level import run_glm
     from nilearn.glm.regression import SimpleRegressionResults
     from nilearn.maskers import NiftiMasker
 
     use_lesion_smooth = lesion_mask is not None and lesion_mask.any() and smoothing_fwhm is not None
     masker = NiftiMasker(mask_img=mask_img, smoothing_fwhm=None if use_lesion_smooth else smoothing_fwhm).fit()
-    labels_list, results_list = [], []
+    labels_list, results_list, signal = [], [], []
     if steady_masks is None:
         steady_masks = [None] * len(bolds)
     for bold, dm, steady in zip(bolds, design_matrices, steady_masks):
@@ -791,13 +808,21 @@ def fit_volume_glm(bolds, design_matrices, mask_img, smoothing_fwhm, lesion_mask
         if Y.shape[0] != len(dm):
             raise ValueError(f"BOLD frames ({Y.shape[0]}) != design rows ({len(dm)}) for {bold.name}")
         ref_y = Y[steady] if steady is not None else Y
+        signal.append(has_signal(ref_y))
+        if not signal[-1].any():
+            raise ValueError(f"No voxels with signal in {bold.name}")
         mean = np.maximum(ref_y.mean(axis=0), 1.0)
-        Y = 100.0 * (Y / mean - 1.0)
+        Y = 100.0 * (Y / mean - 1.0)[:, signal[-1]]
         labels, results = run_glm(Y, dm.to_numpy(), noise_model=NOISE_MODEL, random_state=0)
         labels_list.append(labels)
         results_list.append({k: SimpleRegressionResults(v) for k, v in results.items()})
         del Y
-    return _VolumeGLM(masker, labels_list, results_list, design_matrices)
+    common = np.logical_and.reduce(signal)
+    if not common.any():
+        raise ValueError("No voxels with signal in every run")
+    if not common.all():
+        masker = NiftiMasker(mask_img=masker.inverse_transform(common.astype(np.uint8))).fit()
+    return _VolumeGLM(masker, labels_list, results_list, design_matrices, [common[s] for s in signal])
 
 
 # One row per preprocessed task run, used or not. "n/a" marks what only a fit can tell.
@@ -940,6 +965,11 @@ def fit_subject(sub):
         glm = fit_volume_glm(bolds, dms, glm_mask, SMOOTHING_FWHM, lesion_mask=lesion_bold, steady_masks=steady_masks)
         unsmoothed = fit_volume_glm(bolds, dms, glm_mask, None, lesion_mask=None, steady_masks=steady_masks)
         labels = run_labels(bolds)
+        for fitted, which in ((glm, "smoothed"), (unsmoothed, "unsmoothed")):
+            n_constant = int((np.asarray(glm_mask.dataobj) > 0).sum() - (np.asarray(fitted.masker_.mask_img_.dataobj) > 0).sum())
+            if n_constant:
+                print(f"sub-{sub} {task}: {n_constant} brain voxels with a constant signal in at least one run "
+                      f"left out of the {which} maps (z = 0)", flush=True)
 
         for name, expr in spec["contrasts"].items():
             z = glm.compute_contrast(expr, output_type="z_score")

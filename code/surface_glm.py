@@ -121,9 +121,7 @@ def pooled_z(runs):
         total = None
         for j in np.flatnonzero(pattern):
             con, mask = runs[j]
-            keep = selected[mask]
-            c = con.__class__(effect=con.effect[..., keep], variance=con.variance[..., keep],
-                              dim=con.dim, dof=con.dof, stat_type=con.stat_type)
+            c = fl.select_sites(con, selected[mask])
             total = c if total is None else total + c
         z[selected] = total.z_score()
     return z

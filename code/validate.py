@@ -23,7 +23,7 @@ Usage: validate.py [SUBJECT ...]     writes derivatives/validation/
 
 import os
 import re
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import sys
 import warnings
 from concurrent.futures import ProcessPoolExecutor
@@ -115,6 +115,15 @@ class Run:
     def img(self):
         return smoothed_image(str(self.bold))
 
+    @cached_property
+    def signal(self):
+        """Image of the voxels whose smoothed signal varies (see fl.has_signal)."""
+        import nibabel as nib
+        img = self.img
+        steady = fl.steady_state_mask(self.confounds, self.n)
+        varies = fl.has_signal(np.asarray(img.dataobj)[..., steady].reshape(-1, int(steady.sum())).T)
+        return nib.Nifti1Image(varies.reshape(img.shape[:3]).astype(np.uint8), img.affine)
+
     def shifted(self, seconds):
         ev = self.raw_events.assign(onset=self.raw_events["onset"] + seconds)
         ev = ev[(ev["onset"] < self.n * self.tr) & (ev["onset"] + ev["duration"] > 0)].copy()
@@ -131,13 +140,13 @@ class Run:
         return ev
 
 
-# Intersect brain masks across runs on the first run's voxel grid.
-def joint_mask(runs):
+# Intersect masks (default: the runs' brain masks) on the first one's voxel grid.
+def joint_mask(runs, imgs=None):
     import nibabel as nib
     from nilearn.image import resample_to_img
     from nilearn.masking import intersect_masks
 
-    imgs = [nib.load(r.mask) for r in runs]
+    imgs = [nib.load(r.mask) for r in runs] if imgs is None else imgs
     ref = imgs[0]
     aligned = [m if m.shape == ref.shape and np.allclose(m.affine, ref.affine, atol=1e-3)
                else resample_to_img(m, ref, interpolation="nearest", force_resample=True, copy_header=True)
@@ -152,7 +161,7 @@ def fit(runs, events, noise_model=fl.NOISE_MODEL, hrf_model=fl.HRF_MODEL):
 
     if len({round(r.tr, 3) for r in runs}) > 1:
         raise ValueError(f"{runs[0].bold.name}: runs differ in TR")
-    mask = joint_mask(runs)
+    mask = joint_mask(runs, [joint_mask(runs), *(r.signal for r in runs)])
     refs = [r.slice_ref for r in runs]
     model = FirstLevelModel(t_r=runs[0].tr, slice_time_ref=refs[0], hrf_model=hrf_model, drift_model="cosine",
                             high_pass=fl.high_pass(runs[0].spec), mask_img=mask, smoothing_fwhm=None,
@@ -478,14 +487,16 @@ def validate(sub):
         mask = joint_mask(task_runs)
         # Same fixed random sample for real labels, both noise models and every draw.
         ids = np.sort(np.random.default_rng(42).choice(brain.sum(), min(brain.sum(),8192), replace=False))
-        np.save(out / f"sub-{sub}_task-{task}_volume_mask_indices.npy", ids)
         series = []
         for x in task_runs:
             img = x.img
             if img.shape[:3] != mask.shape or not np.allclose(img.affine, mask.affine):
                 img = resample_to_img(img, mask, force_resample=True, copy_header=True)
-            series.append(mean_scaling(apply_mask(img, mask)[:, ids])[0])
+            series.append(apply_mask(img, mask)[:, ids])
         smoothed_image.cache_clear()
+        varies = np.logical_and.reduce([fl.has_signal(y) for y in series])
+        ids, series = ids[varies], [mean_scaling(y[:, varies])[0] for y in series]
+        np.save(out / f"sub-{sub}_task-{task}_volume_mask_indices.npy", ids)
         if any(x.shape[1] != len(ids) for x in series):
             raise ValueError("Inconsistent volume masks")
         for nm in NULL_NOISE_MODELS:

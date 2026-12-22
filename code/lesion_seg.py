@@ -276,6 +276,18 @@ def _stage_nifti_gz(src, dst):
             shutil.copyfileobj(fin, fout)
 
 
+def _stage_canonical(src, dst):
+    """Write src as RAS+ (x, y, z axis order) by permuting and mirroring axes. No voxel is resampled."""
+    import nibabel as nib
+    import numpy as np
+
+    img = nib.load(src)
+    ornt = nib.orientations.io_orientation(img.affine)
+    data = np.asanyarray(img.dataobj)  # scaled integers arrive as floating point and stay so
+    nib.save(nib.Nifti1Image(nib.orientations.apply_orientation(data, ornt),
+                             img.affine @ nib.orientations.inv_ornt_aff(ornt, img.shape), dtype=data.dtype), dst)
+
+
 def _output_nifti(data, affine, reference_header, dtype):
     """Build a NIfTI image inheriting spatial header metadata from reference_header."""
     import nibabel as nib
@@ -934,7 +946,7 @@ def metrics(sub, deriv=DERIV):
         record = write_metrics(
             deriv, sub, "nnunet", active.path, t1w, probseg_for_active, brain,
             auto.get("brain_mask_voxels_removed"), brain_masked,
-            extra={k: auto[k] for k in ("device", "nnunet_commands", "inputs_sha256",
+            extra={k: auto[k] for k in ("device", "inference_axes", "nnunet_commands", "inputs_sha256",
                                         "brain_mask_path", "brain_mask_sha256") if k in auto},
             brain_mask_file=brain_mask_for_active,
         )
@@ -1004,15 +1016,24 @@ def run(sub, t1w=None, acute=False, dwi=None, adc=None, device="auto", threads=1
         shutil.rmtree(work)
     (work / "input").mkdir(parents=True)
     (work / ".generated").touch()
+    # nnU-Net reads voxel axes and ignores the affine, and was trained on x, y, z volumes. A volume stored in
+    # another axis order (e.g. sagittal slices first) is permuted for inference and the outputs are put back.
+    # Mirrored axes alone are left as they are: the models were trained with mirroring.
+    stored_ornt = nib.orientations.io_orientation(reference.affine)
+    permuted = stored_ornt[:, 0].tolist() != [0, 1, 2]
     for channel, p in enumerate(inputs):
-        _stage_nifti_gz(p, work / "input" / f"{case}_{channel:04d}.nii.gz")
+        (_stage_canonical if permuted else _stage_nifti_gz)(p, work / "input" / f"{case}_{channel:04d}.nii.gz")
+    grid = nib.load(work / "input" / f"{case}_0000.nii.gz") if permuted else reference  # what the models see
+    axes = {"stored": "".join(nib.aff2axcodes(reference.affine)), "used": "".join(nib.aff2axcodes(grid.affine))}
+    if permuted:
+        print(f"sub-{sub}: stored axes {axes['stored']} reordered to {axes['used']} for inference", flush=True)
     for step, argv in steps:
         print(f"=== {step}: {' '.join(argv)}", flush=True)
         subprocess.run(argv, check=True, env={**os.environ, **env})
 
-    prob, prob_affine = average_nnunet_probabilities([work / "MODEL_1", work / "MODEL_2"], case, reference.shape)
+    prob, prob_affine = average_nnunet_probabilities([work / "MODEL_1", work / "MODEL_2"], case, grid.shape)
     pred_img = nib.load(work / "PP" / f"{case}.nii.gz")
-    assert_matching_grid(pred_img, reference, "postprocessed prediction", str(inputs[0]))
+    assert_matching_grid(pred_img, grid, "postprocessed prediction", str(inputs[0]))
     if not (np.isfinite(prob).all() and float(prob.min()) >= 0.0 and float(prob.max()) <= 1.0001):
         raise ValueError("Averaged nnU-Net probabilities contain invalid values")
     if not np.allclose(prob_affine, pred_img.affine, rtol=0.0, atol=1e-4):
@@ -1021,7 +1042,7 @@ def run(sub, t1w=None, acute=False, dwi=None, adc=None, device="auto", threads=1
     if brain_mask:
         brain_file = synthstrip_brain(work / "input" / f"{case}_0000.nii.gz", work, synthstrip, threads)
         brain_img = nib.load(brain_file)
-        assert_matching_grid(brain_img, reference, "SynthStrip brain mask", str(inputs[0]))
+        assert_matching_grid(brain_img, grid, "SynthStrip brain mask", str(inputs[0]))
         brain = np.asarray(brain_img.dataobj) > 0
         final, removed = brain_mask_prediction(pred_arr, brain)
         brain_cm3 = float(brain.sum() * abs(np.linalg.det(brain_img.affine[:3, :3])) / 1000)
@@ -1050,13 +1071,16 @@ def run(sub, t1w=None, acute=False, dwi=None, adc=None, device="auto", threads=1
         if brain_mask:
             targets["brain"] = mask_path(deriv, sub, "synthstrip")
 
+    def output(data, affine, dtype):
+        if permuted:  # undo the reordering exactly, back onto the input's own grid
+            to_stored = nib.orientations.ornt_transform(nib.orientations.io_orientation(grid.affine), stored_ornt)
+            data, affine = nib.orientations.apply_orientation(data, to_stored), reference.affine
+        return _output_nifti(data, affine, reference.header, dtype)
+
     # Stage final NIfTIs in target.parent before os.replace() to avoid cross-device EXDEV errors.
-    outputs = [
-        ("mask", _output_nifti(final, pred_img.affine, reference.header, np.uint8)),
-        ("probseg", _output_nifti(prob, prob_affine, reference.header, np.float32)),
-    ]
+    outputs = [("mask", output(final, pred_img.affine, np.uint8)), ("probseg", output(prob, prob_affine, np.float32))]
     if brain_mask:
-        outputs.append(("brain", _output_nifti(brain.astype(np.uint8), brain_img.affine, reference.header, np.uint8)))
+        outputs.append(("brain", output(brain.astype(np.uint8), brain_img.affine, np.uint8)))
     staged = []
     try:
         for key, nifti_img in outputs:
@@ -1073,7 +1097,7 @@ def run(sub, t1w=None, acute=False, dwi=None, adc=None, device="auto", threads=1
             tmp.unlink(missing_ok=True)
         raise
 
-    extra = {"device": device, "nnunet_commands": [c for _, c in steps],
+    extra = {"device": device, "inference_axes": axes, "nnunet_commands": [c for _, c in steps],
              "inputs_sha256": {project_relative(p): sha256(p) for p in inputs}}
     if brain_mask:
         extra["brain_mask_path"] = project_relative(targets["brain"])

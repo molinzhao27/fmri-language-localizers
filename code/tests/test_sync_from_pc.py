@@ -158,6 +158,17 @@ class SyncFromPcTests(unittest.TestCase):
         # Nothing changed since, so there is nothing to warn about.
         self.assertNotIn("different versions", self.sync("X1"))
 
+    def test_warns_when_the_reviewed_masks_differ(self):
+        rel = "lesion/sub-X1/anat/sub-X1_space-T1w_desc-reviewed_mask.nii.gz"
+        self.put(self.pc, "lesion/sub-X1/anat/sub-X1_space-T1w_desc-nnunet_mask.nii.gz", "automatic")
+        mine = self.put(self.local, rel, "my review")
+        self.assertRegex(self.sync("X1"), r"WARNING: no reviewed lesion mask of sub-X1 .* on the PC")
+        self.put(self.pc, rel, "another review", NEW)
+        self.assertRegex(self.sync("X1"), r"WARNING: the reviewed lesion mask of sub-X1 here is not the one on the PC")
+        self.assertEqual(mine.read_text(), "my review")
+        self.put(self.pc, rel, "my review", NEW)
+        self.assertNotIn("WARNING", self.sync("X1"))
+
     def test_dry_run_reports_and_writes_nothing(self):
         self.put(self.pc, "rest/sub-X1/a.tsv", "pc", NEW)
         self.put(self.pc, "rest/sub-X1/b.tsv", "pc")

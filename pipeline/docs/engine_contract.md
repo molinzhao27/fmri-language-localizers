@@ -110,7 +110,7 @@ Allowed `modality` values:
 Allowed `fmap_pairing` values:
 - `"pepolar"` (reversed-PE pair linked), `"syn_fallback"` (no valid pair, fMRIPrep uses SyN), `"none"` (not a BOLD series)
 Allowed `match_confidence` values:
-- `"exact"` / `"clock"`: the log's trigger time is within 3 s / 30 s of the scan start, by a clock offset that at least two runs agree on (three if it exceeds 10 min)
+- `"exact"` / `"clock"`: the log's trigger time is within 3 s / 30 s of the scan start, by a clock offset that at least two runs agree on (three if it exceeds 10 min). No run is `"exact"` when as many runs support another offset.
 - `"ambiguous"`: another offset fits about as well with other partners, or a single run is the only evidence. Needs confirmation.
 - `"order"`: a time is missing on one side, so runs of one task family were paired by trigger or session-log order. Needs confirmation.
 - `"manual"` (chosen by the user), `"unmatched"` (task BOLD without events), `"none"` (not a task BOLD)
@@ -194,7 +194,9 @@ Other fields:
 - `issues` is the full list of problems; `series_id` is `""` for the plan as a whole. `errors` holds the messages of unconfirmed error issues, `warnings` those of warning issues, and `can_stage` is true when `errors` is empty.
 - To accept an overridable error, the UI adds its `id` to `confirmed_issue_ids` and calls `revalidate_plan`. An id contains a hash of the facts it concerns, so a confirmation lapses when they change. Confirmed issues are listed again in the staging preflight warnings.
 - Not overridable: several patients in one input, one events file on two scans, no usable events, missing events, invalid IDs, missing scans, duplicate output paths.
-- Overridable: an `order` or `ambiguous` match; a residual over 3 s without `apply_onset_correction`; behavior subject, session or date that disagrees with the plan or scan; several scan dates; events of another task than the scan's; events that outlast the scan by more than one block (20 s); behavior run different from the staged run.
+- Overridable: an `order` or `ambiguous` match; a residual over 3 s without `apply_onset_correction`; equally large groups of runs that disagree on the clock offset (`clock-tie`, for the whole plan, without an offered correction); a second log of the same task, run and trigger time with other events (`log-versions`); behavior subject, session or date that disagrees with the plan or scan; scans of several visits; events of another task than the scan's; events that outlast the scan by more than one block (20 s); behavior run different from the staged run.
+- `clock_offset_s` (trigger minus scan start) is worked out from the logs as assigned now, on every `revalidate_plan`. It is null unless at least two runs agree on it and no other offset has as much support; ambiguous matches do not outvote others. An aborted run counts when its log and its scan agree with the others.
+- Two dates are one visit when scans or logs of the same subject on both are at most 3 h apart: a session past midnight needs no answer about dates.
 - `behavior_*` and `scan_date` are `""` when unknown, and comma-separated if the logs disagree. `input_identity` has counts and dates only (0 = the input does not say). Names and IDs from the scans are never stored, logged or shown.
 - `session_id` left blank on inspection comes from the matched logs. If nothing names a session, it becomes `01` with a warning. A pre-BIDS folder with several sessions is refused until one is chosen.
 - `_ingest_warnings` (optional) holds the messages from inspection. Pass it back unchanged, or `revalidate_plan` drops them.
@@ -233,6 +235,8 @@ Other fields:
 }
 ```
 
+Staged JSON files lose the keys that name an experimenter or operator, also in `events.json` and `sourcedata`; image sidecars lose everything that identifies the person or visit as well. `TriggerWallClock` stays: the clocks are matched by it. Other behavior files (`.tsv`, `.mat`, ...) are copied as they are.
+
 ### `SubjectStatus` (returned in `list_subjects` & `job_status`)
 ```json
 {
@@ -262,7 +266,7 @@ Other fields:
 Allowed `state` values: `"NOT_STARTED"`, `"RUNNING"`, `"DONE"`, `"DONE_REVIEW"`, `"INCOMPLETE_QC"`, `"FAILED"`, `"UNKNOWN"`.
 - `RUNNING` means the subject's `flock` is held. The PID file never decides it, and `pid` is null in any other state.
 - `DONE_REVIEW` is a finished run with complete, consistent outputs in which a scientific control failed: all outputs are kept, at step 7/7.
-- `unprocessed_sessions` lists sessions the last run has not seen: absent from its plan, or stored or replaced after it started. `state` still describes the last run.
+- `unprocessed_sessions` lists sessions the last run has not seen: absent from its plan, or stored or replaced after it started, whenever it was staged. `state` still describes the last run.
 - Progress restarts at each `=== <time> START sub-<label>` header (`1/7` in older logs), so an early failure reports step 0.
 
 ---
@@ -288,17 +292,18 @@ Allowed `state` values: `"NOT_STARTED"`, `"RUNNING"`, `"DONE"`, `"DONE_REVIEW"`,
 | `job_status` | `{"profile_id": "...", "subject_id": "..."}` | `SubjectStatus` |
 | `tail_log` | `{"profile_id": "...", "subject_id": "...", "lines": 200}` | `{"subject_id": "...", "lines": [str], "total_bytes": int}` |
 | `upload_reviewed_lesion` | `{"profile_id": "...", "subject_id": "...", "mask_path": "..."}` | `{"subject_id": "...", "sha256": str, "remote_path": str, "relay_path": str, "metrics_updated": bool, "warnings": [str], "backups": [str]}` |
-| `sync_results` | `{"profile_id": "...", "subject_id": str\|"", "allow_running": false}` | `{"synced_to_relay": bool, "synced_to_local": bool, "local_derivatives_dir": str, "local_report_path": str, "local_viewer_path": str, "warnings": [str], "backup_dir": str, "replaced": int, "kept_newer": int}` |
+| `sync_results` | `{"profile_id": "...", "subject_id": str\|"", "allow_running": false}` | `{"synced_to_relay": bool, "synced_to_local": bool, "local_derivatives_dir": str, "local_report_path": str, "local_viewer_path": str, "warnings": [str], "machines": [{"machine": "Mac mini"\|"This Mac", "replaced": int, "kept_newer": int, "backup_dir": str}]}` |
 
 **`push_staged`** compares the staged files with the relay and the PC (by content) before writing to either.
 - Always refused while the subject is running (`SUBJECT_RUNNING`) or when `bundle.preflight.ok` is false.
 - An upload that was cut off resumes without a question: everything stored is identical and only the rest is sent.
-- Existing files are never changed, merged or deleted. With `overwrite_existing`, the stored session, its `sourcedata`, and copies of `participants.tsv` and `*_sessions.tsv` first go to `<root>/rawdata_replaced/<timestamp>/` on each machine that differs, and the table rows are rewritten rather than filled in.
+- Existing files are never changed, merged or deleted. With `overwrite_existing`, the stored session and its `sourcedata` first go to `<root>/rawdata_replaced/<timestamp>/` on each machine that differs. On both machines, copies of `participants.tsv` and `*_sessions.tsv` go there too and the rows of what is replaced are removed, before anything is uploaded: an upload that is cut off cannot mix two people's rows.
+- When the subject has no other session, `derivatives/lesion/sub-<label>/` moves along, since its masks belong to the old scans. The refusal and the log say so. The copy on this Mac stays, and each sync warns about it.
 - Afterwards the files on the PC (`UPLOAD_MISMATCH`) and `preprocess.py plan` for the session (`PLAN_MISMATCH`) must equal what was staged. Do not call `start_job` after either error.
 
 **`upload_reviewed_lesion`** (and a mask in a staged bundle) requires a complete `.nii.gz`, 3D, only 0 and 1, not empty, on the grid of the subject's raw T1w on the PC (`INVALID_MASK`), and an idle subject. A mask it replaces is copied to `<root>/lesion_replaced/<timestamp>/` on this Mac, the relay and the PC. When `metrics_updated` is false, `warnings` says that the volume and QC image still describe the previous mask: show it as a warning, not as success.
 
-**`sync_results`** runs `code/sync_from_pc.sh` on every hop, without `--delete`: files newer on the receiving machine are kept, replaced files go to `<parent of local_derivatives_dir>/sync_backups/<timestamp>/` (`backup_dir`), and `warnings` lists trees that now mix versions or no longer exist on the source.
+**`sync_results`** runs `code/sync_from_pc.sh` on every hop, without `--delete`: files newer on the receiving machine are kept, and replaced files go to `sync_backups/<timestamp>/` beside its derivatives folder (`backup_dir`). `machines` has these counts for each hop. `warnings`, each starting with the machine's name, lists trees that now mix versions or no longer exist on the source, reviewed masks that differ from the source's, and files the Mac mini kept, because this Mac then does not get the PC's version.
 
 Remote paths in a profile must be absolute: `~` is not expanded (`CONFIG_ERROR`).
 

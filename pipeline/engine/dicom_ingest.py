@@ -44,6 +44,7 @@ VALID_PE_DIRECTIONS = frozenset({"i", "i-", "j", "j-", "k", "k-"})
 CLOCK_OFFSET_WARN_S = 600.0  # stim PC and scanner clocks further apart than this are worth a warning
 CLOCK_EXACT_TOL_S = 3.0  # real residuals are within ~0.5 s; beyond this the event onsets themselves are off
 CLOCK_MATCH_TOL_S = 30.0  # runs start minutes apart, so a log this close to a scan is still that scan's log
+VISIT_GAP_S = 3 * 3600.0  # a visit past midnight has runs this close on two dates; separate visits do not
 EVENT_OVERRUN_TOL_S = 20.0  # one task block
 SHORT_BOLD_EXCLUDE_VOLS = 40
 SHORT_BOLD_WARN_VOLS = 50
@@ -104,9 +105,11 @@ _BOLD_TASK_RE = re.compile(
 _ALM_TASKS = frozenset({"almsemanticvisual", "almrhymevisual", "almsentencecompletion", "almwordgeneration"})
 _EVLAB_TASKS = frozenset({"readinglocalizer", "auditorylocalizer"})
 
-# Sidecar keys that identify a person, visit or device operator (recursively stripped on staging)
+# Sidecar keys that name the people running the session, and those that identify a person or visit at all
+# (recursively stripped on staging)
+_STAFF_KEY_RE = re.compile(r"experimenter|operator", re.IGNORECASE)
 _IDENTIFYING_KEY_RE = re.compile(
-    r"^(?:issuerof|other|additional)?patient(?!position|orientation)|physician|operators?name|accession|"
+    rf"{_STAFF_KEY_RE.pattern}|^(?:issuerof|other|additional)?patient(?!position|orientation)|physician|accession|"
     r"^(?:study|series|sop|media|frameofreference|concatenation|synchronization).*uid$|^studyid$|"
     r"birth|address|telephone|admission|medicalrecord|insurance|person|^requestedprocedureid$|"
     r"(?:image|study)comments|(?:date|datetime)$",
@@ -486,12 +489,12 @@ def _load_json(path: Path | str | None) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _strip_identifiers(value: Any) -> Any:
+def _strip_identifiers(value: Any, keys: re.Pattern[str] = _IDENTIFYING_KEY_RE) -> Any:
     """Copy of a sidecar without the keys that identify a person, visit or operator."""
     if isinstance(value, dict):
-        return {k: _strip_identifiers(v) for k, v in value.items() if not _IDENTIFYING_KEY_RE.search(str(k))}
+        return {k: _strip_identifiers(v, keys) for k, v in value.items() if not keys.search(str(k))}
     if isinstance(value, list):
-        return [_strip_identifiers(v) for v in value]
+        return [_strip_identifiers(v, keys) for v in value]
     return value
 
 
@@ -1213,6 +1216,11 @@ def _events_identity(tsv: Path, meta: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _log_name(plan: dict[str, Any], b: dict[str, Any]) -> str:
+    """How messages name a log: its path in the behavior folder, as two of them can share a file name."""
+    return os.path.relpath(b["events_tsv"], plan.get("behavior_input") or os.path.dirname(b["events_tsv"]))
+
+
 def _is_aborted(b: dict[str, Any]) -> bool:
     return (b.get("status") or "").lower() in ("aborted", "cancelled", "canceled", "failed")
 
@@ -1497,11 +1505,62 @@ def parse_behavior_folder(behavior_path: str | Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _agreed_offset(diffs: list[float]) -> float | None:
-    """Stim-minus-scan clock offset that at least two runs agree on (median of the largest group), else None."""
-    groups = [[d for d in diffs if abs(_wrap_day_diff(d - c)) <= CLOCK_EXACT_TOL_S] for c in diffs]
-    best = max(groups, key=len, default=[])
-    return round(median(best), 3) if len(best) >= 2 else None
+def _clock_groups(
+    runs: list[tuple[dict[str, Any], float]], aborted: list[list[float]]
+) -> list[tuple[int, float, list[dict[str, Any]]]]:
+    """Runs that agree on the stim-minus-scan clock offset, as (votes, offset, scans), most votes first.
+
+    `runs` holds (scan, trigger minus scan start). `aborted` holds the same differences between the aborted logs and
+    each scan without events: an aborted run stages nothing, but is one more vote for the offset it agrees with.
+    """
+
+    def near(diff: float, offset: float) -> bool:
+        return abs(_wrap_day_diff(diff - offset)) <= CLOCK_EXACT_TOL_S
+
+    groups = []
+    while runs:
+        group = max(([(s, d) for s, d in runs if near(d, c)] for _, c in runs), key=len)
+        offset = round(median(d for _, d in group), 3)
+        votes = len(group) + sum(any(near(d, offset) for d in diffs) for diffs in aborted)
+        groups.append((votes, offset, [s for s, _ in group]))
+        runs = [(s, d) for s, d in runs if all(s is not g for g, _ in group)]
+    return sorted(groups, key=lambda g: -g[0])
+
+
+def _visit_days(stamps: Iterable[tuple[str, float | None]]) -> dict[str, str]:
+    """First day of the visit each date belongs to: a visit that runs past midnight has two.
+
+    `stamps` holds (date, seconds since midnight) of scans and logs; a date without times is left out.
+    """
+    times: dict[str, list[float]] = defaultdict(list)
+    for day, seconds in stamps:
+        try:
+            midnight = datetime.fromisoformat(day).toordinal() * 86400.0
+        except ValueError:
+            continue
+        if seconds is not None:
+            times[day].append(midnight + seconds)
+    first: dict[str, str] = {}
+    before = ""
+    for day in sorted(times):
+        same = before and min(times[day]) - max(times[before]) <= VISIT_GAP_S
+        first[day] = first[before] if same else day
+        before = day
+    return first
+
+
+def _scan_stamps(series_list: list[dict[str, Any]]) -> list[tuple[str, float | None]]:
+    return [(s.get("acquisition_date") or "", _scan_seconds(s)) for s in series_list]
+
+
+def _log_stamps(runs: list[dict[str, Any]]) -> list[tuple[str, float | None]]:
+    return [_parse_iso_time_of_day(b.get("trigger_wallclock") or "")[::-1] for b in runs]
+
+
+def _single_scan_date(scan_dates: list[str], series_list: list[dict[str, Any]]) -> str:
+    """Date on which the scans started, '' when they are of several visits or have no date."""
+    days = _visit_days(_scan_stamps(series_list))
+    return scan_dates[0] if len({days.get(d, d) for d in scan_dates}) == 1 else ""
 
 
 def _task_fits(hints: set[str], task: str) -> bool:
@@ -1509,16 +1568,28 @@ def _task_fits(hints: set[str], task: str) -> bool:
 
 
 def _behavior_visits(
-    runs: list[dict[str, Any]], claims: list[dict[str, Any]], scan_date: str, subject: str, session: str
+    runs: list[dict[str, Any]],
+    claims: list[dict[str, Any]],
+    series_list: list[dict[str, Any]],
+    scan_date: str,
+    subject: str,
+    session: str,
 ) -> list[list[int]]:
     """Group logs by subject and day: one clock offset can only hold within a visit.
 
     Keeps the groups that fit the typed subject, the scan date and the typed session, in that order, as
     long as any group does. Whatever still disagrees is reported by revalidate_plan.
     """
+    days = {
+        sub: _visit_days(
+            _scan_stamps(series_list) + _log_stamps([b for b, who in zip(runs, claims) if who["subject"] in ("", sub)])
+        )
+        for sub in {who["subject"] for who in claims}
+    }
     groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     for j, who in enumerate(claims):
         day = who["date"] or _parse_iso_time_of_day(runs[j].get("trigger_wallclock") or "")[1]
+        day = days[who["subject"]].get(day, day)
         groups[(who["subject"], day, "" if day else who["session"])].append(j)
     # Logs that do not say who or when join the one visit that says more and does not contradict them
     for key in sorted(groups, key=lambda k: (bool(k[1]), bool(k[0]))):
@@ -1535,7 +1606,7 @@ def _behavior_visits(
     kept = list(groups.items())
     for fits in (
         lambda key, js: subject and key[0] in ("", subject),
-        lambda key, js: scan_date and key[1] == scan_date,
+        lambda key, js: scan_date and key[1] == days[key[0]].get(scan_date, scan_date),
         lambda key, js: session and any(_same_session(claims[j]["session"], session) for j in js),
     ):
         kept = [(key, js) for key, js in kept if fits(key, js)] or kept
@@ -1641,7 +1712,7 @@ def _match_by_order(
         if len(group) != len(logs):
             continue
         if len(logs) == 1 or all(_log_seconds(runs[j]) is not None for j in logs):
-            ranked = sorted(logs, key=lambda j: _log_seconds(runs[j]) or 0.0)
+            ranked = sorted(logs, key=lambda j: _log_stamps([runs[j]]))
         elif all(row(j) is not None for j in logs):
             ranked = sorted(logs, key=lambda j: row(j) or 0)
         elif len({runs[j].get("task") for j in logs}) == 1 and len({runs[j].get("run") for j in logs}) == len(logs):
@@ -1677,7 +1748,7 @@ def _match_bold_to_behavior(
     claims = [
         _events_identity(Path(b.get("events_tsv") or ""), _load_json(b.get("events_json"))) for b in behavior_runs
     ]
-    visits = _behavior_visits(behavior_runs, claims, scan_date, subject, session)
+    visits = _behavior_visits(behavior_runs, claims, series_list, scan_date, subject, session)
 
     def misfit(a: dict[str, Any]) -> float:
         """How badly the logs' length differs from the scans' (only ranks equally good alignments)."""
@@ -1960,7 +2031,7 @@ def _inspect_raw(
     _sort_generic_fieldmaps(series_list)
     scan_dates = identity["scan_dates"] or sorted({s["acquisition_date"] for s in series_list if s["acquisition_date"]})
     identity["scan_dates"] = scan_dates
-    scan_date = scan_dates[0] if len(scan_dates) == 1 else ""
+    scan_date = _single_scan_date(scan_dates, series_list)
 
     # 3. Behavior folder parsing & session-wide matching
     beh_info: dict[str, Any] = {}
@@ -1970,7 +2041,7 @@ def _inspect_raw(
         beh_info = parse_behavior_folder(behavior_path)
         ingest_warnings.extend(beh_info["warnings"])
     behavior_runs: list[dict[str, Any]] = beh_info.get("behavior_runs", [])
-    clock_offset_s = _match_bold_to_behavior(
+    _match_bold_to_behavior(
         series_list,
         behavior_runs,
         scan_date=scan_date,
@@ -1978,10 +2049,6 @@ def _inspect_raw(
         session=_session_label(session_id),
         log_order=beh_info.get("log_order"),
     )
-    if clock_offset_s is not None and abs(clock_offset_s) > CLOCK_OFFSET_WARN_S:
-        ingest_warnings.append(
-            f"The Stim-PC clock differs from the scanner clock by {clock_offset_s / 60:+.1f} min. Check its time setting."
-        )
 
     # 4. Fill in what the user left blank, from the matched logs before the folder as a whole
     matched = [
@@ -2017,7 +2084,6 @@ def _inspect_raw(
         response_hand=(response_hand or "n/a").strip().lower(),
         dicom_inputs=[str(p) for p in raw_inputs],
         behavior_input=str(behavior_path) if behavior_path else "",
-        clock_offset_s=clock_offset_s,
         series=series_list,
         behavior_runs=behavior_runs,
         sourcedata_files=beh_info.get("sourcedata_files", []),
@@ -2323,7 +2389,7 @@ def inspect_bids(
     if ses_dir is None and not session_id:
         ingest_warnings.append(_DEFAULT_SESSION_NOTE)
     identity = survey.summary()
-    scan_date = identity["scan_dates"][0] if len(identity["scan_dates"]) == 1 else ""
+    scan_date = _single_scan_date(identity["scan_dates"], series_list)
 
     if not acq_date:
         for s in series_list:
@@ -2354,7 +2420,6 @@ def inspect_bids(
             f"sourcedata has no behavior files for ses-{raw_ses_label}; {len(foreign)} file(s) of other sessions were left out."
         )
 
-    starts = {b["events_tsv"]: _log_seconds(b) for b in behavior_runs}
     plan = _new_plan(
         mode="pre_bids",
         subject_id=norm_sub,
@@ -2364,13 +2429,6 @@ def inspect_bids(
         response_hand=resolved_hand,
         notes=notes,
         bids_input=str(root_input),
-        clock_offset_s=_agreed_offset(
-            [
-                _wrap_day_diff(starts[s["matched_events_tsv"]] - _scan_seconds(s))
-                for s in series_list
-                if starts.get(s["matched_events_tsv"]) is not None and _scan_seconds(s) is not None
-            ]
-        ),
         series=series_list,
         behavior_runs=behavior_runs,
         sourcedata_files=sourcedata_files,
@@ -2473,28 +2531,23 @@ def _check_events(
     s: dict[str, Any],
     who: dict[str, Any],
     meta: dict[str, Any],
-    offset: float | None,
-    trigger: str,
+    signed: float | None,
     issues: _IssueList,
 ) -> None:
-    """Check one included task BOLD against its assigned events file."""
+    """Check one included task BOLD against its assigned events file, triggered `signed` s after the scan started."""
     label = _series_label(s)
     tsv = Path(s["matched_events_tsv"])
     n_events, _ = _read_events_stats(tsv)
     if n_events == 0:
         issues.error("events-empty", f"{label}: {tsv.name} has no events with a usable onset.", s)
 
-    # How far off the trigger is, once the session's clock offset (and any correction already made) is removed
-    shifted = _safe_float(meta.get("AlignmentCorrection_s"))
-    t_scan, t_log = _scan_seconds(s), _parse_iso_time_of_day(trigger)[0]
-    signed = None
-    if offset is not None and t_scan is not None and t_log is not None:
-        signed = round(_wrap_day_diff(t_log - t_scan - offset) - shifted, 3)
     s["clock_residual_signed_s"] = signed
     s["clock_residual_s"] = None if signed is None else abs(signed)
     s["behavior_run"] = who["run"]
     source = os.path.realpath(tsv)
 
+    if s.get("match_confidence") in ("exact", "clock") and signed is not None:
+        s["match_confidence"] = "exact" if abs(signed) <= CLOCK_EXACT_TOL_S else "clock"
     confidence = s.get("match_confidence")
     if confidence in ("order", "ambiguous"):
         note = next((w.removeprefix(_MATCH_NOTE) for w in s["warnings"] if w.startswith(_MATCH_NOTE)), "")
@@ -2515,7 +2568,7 @@ def _check_events(
             f"{label}: {tsv.name} was started {abs(signed):.0f} s {'before' if signed < 0 else 'after'} this scan by the "
             "session's clock offset. It looks like another run's log.",
             source,
-            signed,
+            round(signed),
             s=s,
         )
     elif signed is not None and abs(signed) > CLOCK_EXACT_TOL_S and not s.get("apply_onset_correction"):
@@ -2524,7 +2577,7 @@ def _check_events(
             f"{label}: the task was triggered {abs(signed):.1f} s {'before' if signed < 0 else 'after'} the scan started, "
             f"unlike the other runs. Apply the correction to shift its onsets by {signed:+.1f} s, or confirm them as they are.",
             source,
-            signed,
+            round(signed),
             s=s,
         )
     elif signed is None and s.get("apply_onset_correction"):
@@ -2592,7 +2645,7 @@ def revalidate_plan(plan: dict[str, Any]) -> dict[str, Any]:
             f"The input holds scans of {identity['patients']} different patients. Choose one person's scans and inspect "
             "again. If one person was registered under two IDs, correct that in the export first.",
         )
-    if len(identity["scan_dates"]) > 1:
+    if len(identity["scan_dates"]) > 1 and not _single_scan_date(identity["scan_dates"], series_list):
         issues.confirm(
             "several-dates",
             f"The input holds scans from several days ({', '.join(identity['scan_dates'])}). A session is one visit.",
@@ -2716,24 +2769,50 @@ def revalidate_plan(plan: dict[str, Any]) -> dict[str, Any]:
 
     _check_visit(out, with_events, claims, behavior_runs, sub_valid, ses_valid, issues)
 
-    offset = out.get("clock_offset_s")
-    if offset is None:
-        diffs = [
-            _wrap_day_diff(t_log - t_scan)
-            for s in with_events
-            if (t_log := _parse_iso_time_of_day(triggers[id(s)])[0]) is not None
-            and (t_scan := _scan_seconds(s)) is not None
-        ]
-        offset = _agreed_offset(diffs)
-        if offset is None and len(diffs) > 1:
-            issues.warn(
-                "clock-disagrees",
-                "No two runs agree on the offset between scanner and Stim-PC clocks, so trigger times cannot be checked.",
-            )
+    # The clock offset follows from the logs as assigned now, less any onset correction already made
+    started = {
+        id(s): _wrap_day_diff(t_log - t_scan) - _safe_float(metas[id(s)].get("AlignmentCorrection_s"))
+        for s in with_events
+        if (t_log := _parse_iso_time_of_day(triggers[id(s)])[0]) is not None and (t_scan := _scan_seconds(s)) is not None
+    }
+    aborted = [b for b in behavior_runs if _is_aborted(b) and _log_seconds(b) is not None]
+    no_events = [
+        [_wrap_day_diff(_log_seconds(b) - t_scan) for b in aborted]
+        for s in series_list
+        if s.get("modality") == "bold_task" and id(s) not in metas and (t_scan := _scan_seconds(s)) is not None
+    ]
+    groups = _clock_groups([(s, started[id(s)]) for s in with_events if id(s) in started], no_events)
+    # Runs with an ambiguous match cannot outvote one that has none, such as a log assigned by hand
+    doubtful = [all(s["match_confidence"] == "ambiguous" for s in scans) for _, _, scans in groups]
+    tied = [g for g, d in zip(groups, doubtful) if g[0] == groups[0][0] or doubtful[0] and not d]
+    offset = tied[0][1] if len(tied) == 1 and tied[0][0] >= 2 else None
+    out["clock_offset_s"] = offset
+    if offset is not None and abs(offset) > CLOCK_OFFSET_WARN_S:
+        issues.warn(
+            "clock-offset",
+            f"The Stim-PC clock differs from the scanner clock by {offset / 60:+.1f} min. Check its time setting.",
+        )
+    if len(tied) > 1:
+        offsets = [g[1] for g in tied]
+        issues.confirm(
+            "clock-tie",
+            f"{'Two groups of runs' if len(tied) == 2 else f'{len(tied)} groups of runs'} disagree by "
+            f"{max(offsets) - min(offsets):.1f} s on the time from scan start to trigger, and it is unknown which is off: "
+            + " against ".join(" and ".join(map(_series_label, scans)) for _, _, scans in tied)
+            + ". Check that each scan has its own log, then confirm to use the onsets as they are.",
+            *sorted(
+                (os.path.realpath(s["matched_events_tsv"]), round(started[id(s)], 1)) for _, _, scans in tied for s in scans
+            ),
+        )
+        for s in (s for _, _, scans in tied for s in scans if s["match_confidence"] == "exact"):
+            s["match_confidence"] = "clock"
     by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for s in with_events:
         by_source[os.path.realpath(s["matched_events_tsv"])].append(s)
-        _check_events(s, claims[id(s)], metas[id(s)], offset, triggers[id(s)], issues)
+        known = offset is not None and id(s) in started
+        _check_events(
+            s, claims[id(s)], metas[id(s)], round(_wrap_day_diff(started[id(s)] - offset), 3) if known else None, issues
+        )
     for users in by_source.values():
         for s in users if len(users) > 1 else []:
             others = ", ".join(_series_label(o) for o in users if o is not s)
@@ -2820,16 +2899,15 @@ def revalidate_plan(plan: dict[str, Any]) -> dict[str, Any]:
                 issues.error("task-missing", f"{_series_label(s)}: Included task BOLD is missing a task name.", s)
             if id(s) not in claims:
                 t_scan = _scan_seconds(s)
-                hint = ""
-                if offset is not None and t_scan is not None:
+                message = "Included task BOLD is missing an events.tsv file; assign events or exclude this scan."
+                # Another match would put the trigger elsewhere, so an ambiguous one gives no hint
+                if offset is not None and t_scan is not None and not any(r["match_confidence"] == "ambiguous" for r in with_events):
                     at = int(round(t_scan + offset)) % 86400
-                    hint = f" Its log would have a trigger time near {at // 3600:02d}:{at % 3600 // 60:02d}:{at % 60:02d}."
-                issues.error(
-                    "events-missing",
-                    f"{_series_label(s)}: Included task BOLD is missing an events.tsv file; assign events or exclude this "
-                    f"scan.{hint}",
-                    s,
-                )
+                    message += f" Its log would have a trigger time near {at // 3600:02d}:{at % 3600 // 60:02d}:{at % 60:02d}."
+                    own = [b for b in aborted if abs(_wrap_day_diff(_log_seconds(b) - t_scan - offset)) <= CLOCK_MATCH_TOL_S]
+                    if own:
+                        message = f"The task was aborted during this scan ({_log_name(out, own[0])}). Exclude this scan."
+                issues.error("events-missing", f"{_series_label(s)}: {message}", s)
         if s.get("bids_relpath"):
             seen_relpaths[s["bids_relpath"]].append(s)
     for rel, dup_items in seen_relpaths.items():
@@ -2894,11 +2972,19 @@ def _check_visit(
         if values:
             out[key] = ", ".join(sorted(values))
 
+    days = _visit_days(_scan_stamps(out["series"] or []) + _log_stamps(behavior_runs))
+
+    def visit(day: str) -> str:
+        return days.get(day, day)
+
+    def recording(b: dict[str, Any]) -> tuple[Any, ...]:
+        return b.get("task"), b.get("run"), _log_stamps([b])[0]
+
     source = "The source files are" if out.get("mode") == "pre_bids" else "The behavior files are"
     scan_date = out.get("scan_date") or ""
     if not scan_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(out.get("acq_date") or "")):
         scan_date = out["acq_date"]
-    elif scan_date and out.get("acq_date") and out["acq_date"][:10] != scan_date:
+    elif scan_date and out.get("acq_date") and visit(out["acq_date"][:10]) != visit(scan_date):
         issues.warn("acq-date", f"The entered scan date {out['acq_date']} differs from the date in the images ({scan_date}).")
     for value in out["behavior_subject_id"].split(", "):
         if value and subject and value != subject.upper():
@@ -2911,18 +2997,37 @@ def _check_visit(
                 "behavior-session", f"{source} labelled session {value}, but this is session {session}.", value, session
             )
     for value in out["behavior_date"].split(", "):
-        if value and scan_date and value != scan_date:
+        if value and scan_date and visit(value) != visit(scan_date):
             issues.confirm("behavior-date", f"The tasks were run on {value}, but the scan is from {scan_date}.", value, scan_date)
 
     # Sync behavior_runs matched_series_id against current included bold_task assignments
     ev_to_series = {str(s["matched_events_tsv"]): str(s.get("id") or "") for s in with_events}
+    used_days = {visit(day) for day in out["behavior_date"].split(", ")}
+    used: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for b in behavior_runs:
+        b["matched_series_id"] = ev_to_series.get(str(b.get("events_tsv") or ""), "")
+        if b["matched_series_id"]:
+            used[recording(b)] = b
     elsewhere = 0
     for b, who in zip(behavior_runs, run_claims):
-        b["matched_series_id"] = ev_to_series.get(str(b.get("events_tsv") or ""), "")
         if b["matched_series_id"] or _is_aborted(b):
             continue
+        same = used.get(recording(b)) if _log_seconds(b) is not None else None
+        if same and Path(b["events_tsv"]).is_file():
+            # A second copy of this run's log. Only one that says something else matters.
+            files = [Path(x["events_tsv"]) for x in (same, b)]
+            if _events_rows(files[0]) != _events_rows(files[1]):
+                s = next(s for s in with_events if s["id"] == same["matched_series_id"])
+                issues.confirm(
+                    "log-versions",
+                    f"{_series_label(s)}: this run has two logs with different events. {_log_name(out, same)} is used, "
+                    f"{_log_name(out, b)} is not. Assign the right one, then confirm.",
+                    *(x for f in files for x in (os.path.realpath(f), _digest_file(f))),
+                    s=s,
+                )
+            continue
         if with_events and (
-            (who["date"] and out["behavior_date"] and who["date"] not in out["behavior_date"])
+            (who["date"] and out["behavior_date"] and visit(who["date"]) not in used_days)
             or _other_visit(Path(b.get("events_tsv") or ""), out["behavior_subject_id"], out["behavior_session_id"])
         ):
             elsewhere += 1
@@ -3374,7 +3479,12 @@ def _stage_bids(
     for src, rel in sourcedata:
         dest = sourcedata_base / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
+        data = _load_json(src) if src.suffix.lower() == ".json" else {}
+        clean = _strip_identifiers(data, _STAFF_KEY_RE)
+        if clean != data:
+            dest.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
+        else:
+            shutil.copy2(src, dest)
 
     # Stage optional reviewed lesion mask
     lesion_mask_staged = ""

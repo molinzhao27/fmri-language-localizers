@@ -1242,6 +1242,22 @@ public struct LogTailResult: Codable, Sendable, Equatable {
     }
 }
 
+/// What a sync did to files that were already on one of the machines it passed through.
+public struct SyncedMachine: Codable, Sendable, Equatable {
+    public var machine: String
+    public var replaced: Int
+    public var keptNewer: Int
+    /// Holds the earlier versions of replaced files; empty if there were none.
+    public var backupDir: String
+
+    enum CodingKeys: String, CodingKey {
+        case machine
+        case replaced
+        case keptNewer = "kept_newer"
+        case backupDir = "backup_dir"
+    }
+}
+
 public struct SyncResult: Codable, Sendable, Equatable {
     public var syncedToRelay: Bool
     public var syncedToLocal: Bool
@@ -1249,10 +1265,7 @@ public struct SyncResult: Codable, Sendable, Equatable {
     public var localReportPath: String
     public var localViewerPath: String
     public var warnings: [String]
-    /// Holds the earlier versions of replaced files; empty if there were none.
-    public var backupDir: String
-    public var replaced: Int
-    public var keptNewer: Int
+    public var machines: [SyncedMachine]
 
     public init(
         syncedToRelay: Bool,
@@ -1261,9 +1274,7 @@ public struct SyncResult: Codable, Sendable, Equatable {
         localReportPath: String,
         localViewerPath: String,
         warnings: [String] = [],
-        backupDir: String = "",
-        replaced: Int = 0,
-        keptNewer: Int = 0
+        machines: [SyncedMachine] = []
     ) {
         self.syncedToRelay = syncedToRelay
         self.syncedToLocal = syncedToLocal
@@ -1271,9 +1282,7 @@ public struct SyncResult: Codable, Sendable, Equatable {
         self.localReportPath = localReportPath
         self.localViewerPath = localViewerPath
         self.warnings = warnings
-        self.backupDir = backupDir
-        self.replaced = replaced
-        self.keptNewer = keptNewer
+        self.machines = machines
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1283,9 +1292,7 @@ public struct SyncResult: Codable, Sendable, Equatable {
         case localReportPath = "local_report_path"
         case localViewerPath = "local_viewer_path"
         case warnings
-        case backupDir = "backup_dir"
-        case replaced
-        case keptNewer = "kept_newer"
+        case machines
     }
 
     public init(from decoder: Decoder) throws {
@@ -1296,9 +1303,7 @@ public struct SyncResult: Codable, Sendable, Equatable {
         localReportPath = try c.decodeIfPresent(String.self, forKey: .localReportPath) ?? ""
         localViewerPath = try c.decodeIfPresent(String.self, forKey: .localViewerPath) ?? ""
         warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
-        backupDir = try c.decodeIfPresent(String.self, forKey: .backupDir) ?? ""
-        replaced = try c.decodeIfPresent(Int.self, forKey: .replaced) ?? 0
-        keptNewer = try c.decodeIfPresent(Int.self, forKey: .keptNewer) ?? 0
+        machines = try c.decodeIfPresent([SyncedMachine].self, forKey: .machines) ?? []
     }
 }
 

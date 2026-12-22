@@ -1403,8 +1403,30 @@ class WholeVisitMatchingTests(unittest.TestCase):
                         {i: "" if i == no_log else log_name(i) for i in range(9) if i != no_scan},
                     )
 
-    def test_equal_spacing_is_ambiguous_instead_of_shifted_by_one(self):
-        """Four ALM runs exactly 420 s apart with the first log lost: two offsets explain the rest."""
+    def test_as_many_early_as_other_runs_is_a_question_without_a_correction(self):
+        """Nothing says which half of the runs is off, so neither is called exact or offered a shift."""
+        for runs, early in (((1, 3), (3,)), ((0, 3), (0,)), ((1, 3, 4, 6), (3, 6))):
+            with self.subTest(runs=runs, early=early):
+                name = "tie_" + "_".join(map(str, runs + early))
+                for i in early:
+                    write_visit_logs(self.root / name, [i], early=i)
+                write_visit_scans(self.root / f"{name}_scans", runs)
+                plan = self._inspect(name, set(runs) - set(early), scans=self.root / f"{name}_scans")
+                self.assertEqual(assigned(plan), {i: log_name(i) for i in runs})
+                tie = next(i for i in plan["issues"] if i["id"].startswith("clock-tie:"))
+                self.assertEqual((tie["severity"], tie["overridable"], tie["series_id"]), ("error", True, ""))
+                self.assertIn("Two groups of runs disagree by ", tie["message"])
+                for i in runs:
+                    self.assertIn(f"Series {10 + i} ", tie["message"])
+                    s = by_number(plan)[10 + i]
+                    self.assertNotEqual(s["match_confidence"], "exact")
+                    self.assertIsNone(s["clock_residual_signed_s"])
+                self.assertFalse({"clock-residual", "clock-mismatch"} & set(issue_kinds(plan)))
+                self.assertFalse(plan["can_stage"])
+                self.assertTrue(confirm(plan, "clock-tie", "match-ambiguous")["can_stage"])
+
+    def _equally_spaced(self) -> dict:
+        """Four ALM runs exactly 420 s apart with the first log lost."""
         tasks = ["almsemanticvisual", "almrhymevisual", "almsentencecompletion", "almwordgeneration"]
         for i, task in enumerate(tasks):
             start = FIRST_SCAN_S + 420.0 * i
@@ -1415,13 +1437,35 @@ class WholeVisitMatchingTests(unittest.TestCase):
             if i:
                 write_events_pair(self.root / "logs", f"sub-P050_ses-01_task-{task}_run-01", [(0.0, 20.0, "a")], {
                     "TaskName": task, "Run": 1,
-                    "TriggerWallClock": f"2026-12-20T{clock(start + 5.0, padded=True)}",
+                    "TriggerWallClock": f"2026-12-20T{clock(start - 650.0, padded=True)}",
                 })
-        plan = dicom_ingest.inspect_raw(self.root / "scans", self.root / "logs", subject_id="P050", session_id="01")
+        return dicom_ingest.inspect_raw(self.root / "scans", self.root / "logs", subject_id="P050", session_id="01")
+
+    def test_the_clock_offset_follows_logs_assigned_by_hand(self):
+        """The offset is -650 s, but the matcher prefers the smaller -230 s and gives each log to the scan before its own."""
+        plan = self._equally_spaced()
+        logs = {b["task"]: b for b in plan["behavior_runs"]}
+        self.assertAlmostEqual(plan["clock_offset_s"], -230.0, delta=0.1)
+        plan["allow_no_t1w"] = True
+        by_number(plan)[10]["include"] = False
+        for number, task in ((11, "almrhymevisual"), (12, "almsentencecompletion"), (13, "almwordgeneration")):
+            s, b = by_number(plan)[number], logs[task]
+            s.update(matched_events_tsv=b["events_tsv"], matched_events_json=b["events_json"], task=task, run=1)
+            s["match_confidence"] = "manual"
+            plan = dicom_ingest.revalidate_plan(plan)
+        self.assertAlmostEqual(plan["clock_offset_s"], -650.0, delta=0.1)
+        self.assertTrue(plan["can_stage"], plan["errors"])
+        self.assertIn("clock-offset", issue_kinds(plan, severity="warning"))
+
+    def test_equal_spacing_is_ambiguous_instead_of_shifted_by_one(self):
+        """Two offsets explain the three logs that are left."""
+        plan = self._equally_spaced()
         given = [s for s in plan["series"] if s["matched_events_tsv"]]
         self.assertEqual({s["match_confidence"] for s in given}, {"ambiguous"})
         self.assertEqual(issue_kinds(plan).count("match-ambiguous"), len(given))
         self.assertTrue(all(i["overridable"] for i in plan["issues"] if i["id"].startswith("match-ambiguous")))
+        self.assertIn("events-missing", issue_kinds(plan))
+        self.assertNotIn("trigger time near", " ".join(plan["errors"]), "the wrong offset would point to the wrong log")
 
     def test_one_pair_is_no_exact_evidence(self):
         plan = self._inspect("one", [3])
@@ -1443,6 +1487,34 @@ class WholeVisitMatchingTests(unittest.TestCase):
         self.assertEqual(by_number(plan)[13]["match_confidence"], "exact")
         self.assertEqual(by_number(plan)[9]["matched_events_tsv"], "")
         self.assertTrue(plan["can_stage"], plan["errors"])
+
+        # A scan that was long enough to be kept is not asked for a log that will never come
+        by_number(plan)[9]["include"] = True
+        plan = dicom_ingest.revalidate_plan(plan)
+        message = next(i["message"] for i in plan["issues"] if i["id"].startswith("events-missing:"))
+        self.assertIn(f"aborted during this scan (aborted/{log_name(3)}_attempt-1_events.tsv). Exclude this scan.", message)
+        self.assertNotIn("assign events", message)
+
+    def test_a_visit_past_midnight_is_one_visit(self):
+        """The first three runs start before midnight and the rest after it; the scanner may keep the first date."""
+        shift = 86400 - SCAN_STARTS[3] + 100.0
+        for name, scan_day in (("scanner_changes_date", 21), ("scanner_keeps_date", 20)):
+            with self.subTest(name):
+                scans, logs = self.root / f"{name}_scans", self.root / name
+                write_visit_scans(scans, AcquisitionDate="2026-12-20")
+                write_visit_logs(logs, early=-1)
+                for i in range(9):
+                    scan, log = next(scans.glob(f"{10 + i}_*.json")), logs / f"{log_name(i)}_events.json"
+                    at = SCAN_STARTS[i] + shift
+                    meta = {"AcquisitionTime": clock(at % 86400), "AcquisitionDate": f"2026-12-{20 if at < 86400 else scan_day}"}
+                    scan.write_text(json.dumps({**json.loads(scan.read_text()), **meta}))
+                    trigger = at + PC_AHEAD_S
+                    stamp = f"2026-12-{20 if trigger < 86400 else 21}T{clock(trigger % 86400, padded=True)}"
+                    log.write_text(json.dumps({**json.loads(log.read_text()), "TriggerWallClock": stamp}))
+                plan = dicom_ingest.inspect_raw(scans, logs, subject_id="P050", session_id="01")
+                self.assertEqual(assigned(plan), {i: log_name(i) for i in range(9)})
+                self.assertEqual((plan["errors"], plan["can_stage"]), ([], True))
+                self.assertFalse([w for w in plan["warnings"] if "2026-12-2" in w or "visit" in w], plan["warnings"])
 
     def test_order_fallback_uses_trigger_order_within_a_task_family_and_must_be_confirmed(self):
         """Scans without times. By file name 'almrhyme' and 'auditory' would come before 'almsemantic'."""
@@ -1566,6 +1638,28 @@ class EventChecksTests(unittest.TestCase):
         second["matched_events_tsv"], second["match_confidence"] = first["matched_events_tsv"], "manual"
         self._assert_final(dicom_ingest.revalidate_plan(plan), "events-duplicate")
 
+    def test_two_logs_of_one_run_need_a_choice_when_they_differ(self):
+        write_visit_logs(self.root / "logs" / "backup", [2])
+        plan = self._inspect()
+        self.assertTrue(plan["can_stage"], plan["errors"])
+        self.assertFalse(any("not matched" in w for w in plan["warnings"]), "a plain copy needs no word")
+
+        copy = self.root / "logs" / "backup" / f"{log_name(2)}_events.tsv"
+        copy.write_text(copy.read_text().replace("20.0\t", "21.0\t"))
+        plan = self._inspect()
+        for name in (f"{log_name(2)}_events.tsv", f"backup/{log_name(2)}_events.tsv"):
+            self.assertIn(f" {name} ", plan["errors"][0])
+        self._assert_overridable(plan, "log-versions")
+
+        # The answer holds for these two files as they are, and for the one that is used
+        accepted = confirm(plan, "log-versions")
+        used = by_number(accepted)[12]
+        other = next(b for b in accepted["behavior_runs"] if b["task"] == used["task"] and not b["matched_series_id"])
+        used.update(
+            matched_events_tsv=other["events_tsv"], matched_events_json=other["events_json"], match_confidence="manual"
+        )
+        self.assertFalse(dicom_ingest.revalidate_plan(accepted)["can_stage"])
+
     def test_events_of_another_task(self):
         plan = self._inspect()
         reading, production = by_number(plan)[11], by_number(plan)[13]
@@ -1574,7 +1668,8 @@ class EventChecksTests(unittest.TestCase):
         reading.update(zip(keys, theirs))
         production.update(zip(keys, mine))
         swapped = dicom_ingest.revalidate_plan(plan)
-        self.assertEqual(issue_kinds(swapped), ["clock-mismatch", "clock-mismatch", "task-mismatch", "task-mismatch"])
+        self.assertEqual(issue_kinds(swapped), ["clock-tie", "task-mismatch", "task-mismatch"])
+        self.assertIsNone(swapped["clock_offset_s"], "no two of the three runs agree any more")
         self.assertFalse(swapped["can_stage"])
 
     def test_empty_events_file(self):
@@ -2007,6 +2102,22 @@ class StagingHygieneTests(unittest.TestCase):
             meta = json.loads(text)
             self.assertEqual((meta["EchoTime"], meta["PatientPosition"], meta["Nested"]), (0.03, "HFS", {"Kept": 1}))
             self.assertIn("RepetitionTime", meta)
+
+    def test_staged_behavior_files_do_not_name_the_staff(self):
+        staff = {"Experimenter": "Jane Roe", "Setup": {"operator_name": "Jane Roe", "Screen": "BOLD"}}
+        write_visit_logs(self.root / "logs", [1, 2, 3], **staff)
+        registry = {"experimenter": "Jane Roe", "created": "2026-12-20", "sessions": [{"Operator": "Jane Roe", "id": 1}]}
+        (self.root / "logs" / "P050_registry.json").write_text(json.dumps(registry))
+        bundle, behavior = self._stage()
+        staged = list(Path(bundle["staging_dir"]).rglob("*.json"))
+        self.assertFalse([p.name for p in staged if "Jane Roe" in p.read_text()])
+        events = [json.loads(p.read_text()) for p in staged if p.name.endswith("_events.json")]
+        self.assertEqual(len(events), 3)
+        for meta in events:
+            self.assertTrue(meta["TriggerWallClock"].startswith("2026-12-20T"), "matches the clocks")
+            self.assertEqual(meta["Setup"], {"Screen": "BOLD"})
+        kept = json.loads(next(behavior.rglob("P050_registry.json")).read_text())
+        self.assertEqual(kept, {"created": "2026-12-20", "sessions": [{"id": 1}]})
 
     def test_a_failed_stage_leaves_nothing_behind(self):
         plan = self._plan()

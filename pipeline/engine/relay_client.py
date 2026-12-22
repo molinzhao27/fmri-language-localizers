@@ -57,6 +57,8 @@ SSH_BASE_OPTS: tuple[str, ...] = (
     "ServerAliveInterval=15",
 )
 RSYNC_SSH_CMD = "ssh " + " ".join(shlex.quote(opt) for opt in SSH_BASE_OPTS)
+# Folder dates are left out: on the PC they must say when scans arrived there, for the "needs processing" mark.
+UPLOAD_RSYNC = ("rsync", "-a", "--omit-dir-times", "-e", RSYNC_SSH_CMD)
 
 FMRIPREP_SIF_NAME = "fmriprep-25.2.8.sif"
 MRIQC_SIF_NAME = "mriqc-24.0.2.sif"
@@ -630,26 +632,50 @@ print(json.dumps({"sessions": sessions, "results": results, "identical": identic
 """.strip()
 
 # Keep earlier files in a timestamped folder below the project root: "move" and "copy" list paths below it.
+# "drop_rows" lists [table, key column, key] of rows to take out. Moving comes last: until then a retry still
+# sees the old files, and does the rest too.
 REMOTE_SET_ASIDE_SCRIPT = r"""
-import json, os, shutil, sys
+import csv, json, os, shutil, sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
 job = json.loads(sys.stdin.read())
 aside = root / job["into"]
 done = []
-for rel in job.get("move", []) + job.get("copy", []):
+
+def drop_row(table, key, value):
+    if not table.is_file():
+        return
+    # surrogateescape writes back bytes that are not UTF-8 exactly as they were.
+    text = {"encoding": "utf-8", "errors": "surrogateescape", "newline": ""}
+    with table.open(**text) as f:
+        rows = list(csv.reader(f, delimiter="\t"))
+    if not rows or key not in rows[0]:
+        return
+    col = rows[0].index(key)
+    kept = rows[:1] + [r for r in rows[1:] if r[col:col + 1] != [value]]
+    if len(kept) < len(rows):
+        temp = table.with_name(f".{table.name}.tmp-{os.getpid()}")
+        with temp.open("w", **text) as f:
+            csv.writer(f, delimiter="\t", lineterminator="\n").writerows(kept)
+        os.replace(temp, table)
+
+def keep(rel, how):
     src, dst = root / rel, aside / rel
     if not src.exists():
-        continue
+        return
     if dst.exists():
         sys.exit(f"{dst} already exists")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if rel in job.get("move", []):
-        os.rename(src, dst)
-    else:
-        shutil.copy2(src, dst)
+    how(src, dst)
     done.append(rel)
+
+for rel in job.get("copy", []):
+    keep(rel, shutil.copy2)
+for rel, key, value in job.get("drop_rows", []):
+    drop_row(root / rel, key, value)
+for rel in job.get("move", []):
+    keep(rel, os.rename)
 for rel in job.get("remove_partial", []):
     (root / rel).unlink()
 print(json.dumps({"folder": str(aside) if done else "", "files": done}))
@@ -710,7 +736,7 @@ for r in in_rows:
     k = r.get(key_col)
     if not k:
         continue
-    if k in row_map and not payload.get("replace_rows"):
+    if k in row_map:
         merged = dict(row_map[k])
         for c in cols:
             if c == key_col:
@@ -1301,8 +1327,7 @@ class RelayClient:
         timeout: float = TRANSFER_TIMEOUT_S,
         line_cb: LogCb | None = None,
     ) -> CommandResult:
-        argv = ["rsync", "-a", "-e", RSYNC_SSH_CMD, *rsync_args]
-        res = self._runner(argv, timeout=timeout, line_cb=line_cb)
+        res = self._runner([*UPLOAD_RSYNC, *rsync_args], timeout=timeout, line_cb=line_cb)
         if res.returncode != 0:
             raise RelayError(
                 "RSYNC_ERROR",
@@ -1318,8 +1343,7 @@ class RelayClient:
         timeout: float = TRANSFER_TIMEOUT_S,
         line_cb: LogCb | None = None,
     ) -> CommandResult:
-        argv = ["rsync", "-a", "-e", RSYNC_SSH_CMD, *rsync_args]
-        remote_cmd = shlex.join(argv)
+        remote_cmd = shlex.join([*UPLOAD_RSYNC, *rsync_args])
         res = self.run_on_relay(remote_cmd, timeout=timeout, line_cb=line_cb, check=False)
         if res.returncode != 0:
             raise RelayError(
@@ -1751,12 +1775,14 @@ class RelayClient:
             kind = "replace"
             n_changed = max(len(f["changed"]) for f in conflicts.values())
             n_extra = max(len(f["extra"]) for f in conflicts.values())
+            has_lesion = not others and any("lesion" in f["results"] for f in found.values())
+            goes = f"the stored session and all lesion masks of {sub}" if has_lesion else "the stored session"
             if not overwrite_existing:
                 raise RelayError(
                     "EXISTING_DATA",
                     f"{sub} already has {ses}, and it is not the same data: of the stored files, {_count(n_changed)} would "
                     f"change and {_count(n_extra)} would be left behind by the {len(staged)} staged ones. Check that this is "
-                    "the same participant and session. Replacing moves the stored session to rawdata_replaced/ first.",
+                    f"the same participant and session. Replacing moves {goes} to rawdata_replaced/ first.",
                     "\n".join(
                         f"{name}: {label}\n{_preview(f[key])}"
                         for name, f in conflicts.items()
@@ -1780,14 +1806,20 @@ class RelayClient:
 
         replaced_dirs: list[str] = []
         stamp = time.strftime("%Y%m%d-%H%M%S")
+        tables = ["rawdata/participants.tsv", f"rawdata/{sub}/{sub}_sessions.tsv"]
         for name, on_pc, root in self._machines():
             job: dict[str, Any] = {"into": f"rawdata_replaced/{stamp}", "remove_partial": found[name]["partial"]}
-            if name in conflicts:
-                # The old session goes as a whole, so files of two people can never end up side by side.
-                job["move"] = [f"rawdata/{sub}/{ses}", f"rawdata/sourcedata/{sub}/{ses}"]
-                job["copy"] = ["rawdata/participants.tsv", f"rawdata/{sub}/{sub}_sessions.tsv"]
-                if mask_rel in found[name]["changed"]:
-                    job["move"].append(mask_rel)
+            if kind == "replace":
+                # The old session goes as a whole, so files of two people can never end up side by side. Its rows go
+                # on every machine now, or they would fill gaps in the new ones if this upload is cut off and resumed.
+                job["copy"] = tables
+                job["drop_rows"] = [[tables[1], "session_id", ses]]
+                job["move"] = [mask_rel] if mask_rel in found[name]["changed"] else []
+                if not others:
+                    job["drop_rows"].append([tables[0], "participant_id", sub])
+                    job["move"] = [f"derivatives/lesion/{sub}"]
+                if name in conflicts:
+                    job["move"] += [f"rawdata/{sub}/{ses}", f"rawdata/sourcedata/{sub}/{ses}"]
             elif not found[name]["partial"]:
                 continue
             aside = self._run_python(on_pc, REMOTE_SET_ASIDE_SCRIPT, [root], job, timeout=120.0)
@@ -1795,14 +1827,10 @@ class RelayClient:
                 self._emit_log(log_cb, f"{name}: removed {rel}, left by an interrupted upload")
             if aside["folder"]:
                 replaced_dirs.append(f"{name}: {aside['folder']}")
-                self._emit_log(log_cb, f"{name}: the stored session was moved to {aside['folder']}")
+                self._emit_log(log_cb, f"{name}: what was stored is kept in {aside['folder']}: {', '.join(aside['files'])}")
 
         part_payload = self._build_participants_payload(local_rawdata, bundle, sub_id)
         ses_payload = self._build_sessions_payload(local_rawdata, bundle, sub_id)
-        # After a replacement the stored rows may describe someone else, so they must not fill gaps in the new ones.
-        part_payload["replace_rows"] = kind == "replace" and not others
-        if ses_payload is not None:
-            ses_payload["replace_rows"] = kind == "replace"
         has_root_meta = any(local_rawdata.glob("*.json")) or (local_rawdata / ".bidsignore").is_file()
         for hop, (name, on_pc, root) in enumerate(self._machines()):
             stage = "push_pc" if on_pc else "push_relay"
@@ -1822,15 +1850,13 @@ class RelayClient:
                      f"{source}/rawdata/", _remote_rsync_spec(dest, f"{root}/rawdata/")],
                     line_cb=log_cb,
                 )
-            # Sending nothing new would still change folder dates, and with them the "needs processing" mark.
-            needed = name in conflicts or found[name]["missing"]
-            for i, tree in enumerate(trees if needed else []):
+            for i, tree in enumerate(trees):
                 self._emit_progress(progress_cb, stage, base + span * (0.1 + 0.4 * i), f"Uploading {tree} to {name}...")
                 copy(
                     ["--ignore-existing", "--exclude=.DS_Store", f"{source}/{tree}/", _remote_rsync_spec(dest, f"{root}/{tree}/")],
                     line_cb=log_cb,
                 )
-            if has_mask and needed:
+            if has_mask:
                 run = self.run_on_pc if on_pc else self.run_on_relay
                 run(f"mkdir -p {shlex.quote(os.path.dirname(f'{root}/{mask_rel}'))}", timeout=30.0)
                 copy(["--ignore-existing", f"{source}/{mask_rel}", _remote_rsync_spec(dest, f"{root}/{mask_rel}")], line_cb=log_cb)
@@ -2244,7 +2270,7 @@ class RelayClient:
     # 10. sync_results
     # ------------------------------------------------------------------
     def _sync_report(self, res: CommandResult, where: str, report: dict[str, Any]) -> None:
-        """Fail on a failed sync_from_pc.sh, or add what it kept, replaced and warned about to the report."""
+        """Fail on a failed sync_from_pc.sh, or report what it kept, replaced and warned about on this machine."""
         if res.returncode != 0:
             errors = [line for line in (res.stderr + "\n" + res.stdout).splitlines() if line.startswith("ERROR")]
             why = errors[0] if errors else f"sync_from_pc.sh failed (exit {res.returncode})"
@@ -2252,10 +2278,12 @@ class RelayClient:
         for line in dict.fromkeys(res.stdout.splitlines()):
             if line.startswith("WARNING: "):
                 report["warnings"].append(f"{where}: {line[9:]}")
-            elif line.startswith("Backup folder: "):
-                report["backup_dir"] = line[len("Backup folder: "):]
         totals = re.search(r"^Totals: \d+ new, (\d+) replaced, (\d+) kept", res.stdout, re.M)
-        report["replaced"], report["kept_newer"] = (int(totals[1]), int(totals[2])) if totals else (0, 0)
+        replaced, kept = (int(totals[1]), int(totals[2])) if totals else (0, 0)
+        backup = re.search(r"^Backup folder: (.+)$", res.stdout, re.M)
+        report["machines"].append(
+            {"machine": where, "replaced": replaced, "kept_newer": kept, "backup_dir": backup[1] if backup else ""}
+        )
 
     def sync_results(
         self,
@@ -2275,7 +2303,7 @@ class RelayClient:
                 "Syncing now can copy tables and maps from two different runs.",
             )
         local_deriv.mkdir(parents=True, exist_ok=True)
-        report: dict[str, Any] = {"warnings": [], "backup_dir": "", "replaced": 0, "kept_newer": 0}
+        report: dict[str, Any] = {"warnings": [], "machines": []}
         script_args = ["--no-delete", *([sub_id] if sub_id else [])]
         env = {
             "PC_HOST": self.profile.get("pc_direct_host") or self.profile.get("pc_host", ""),
@@ -2301,6 +2329,11 @@ class RelayClient:
                 check=False,
             )
             self._sync_report(res, "Mac mini", report)
+            if kept := report["machines"][0]["kept_newer"]:
+                report["warnings"].append(
+                    f"Mac mini: kept what is newer there than on the PC ({_count(kept)}). This Mac syncs from the Mac mini, "
+                    "so it does not get the PC's version."
+                )
             # Step 2 pulls from the Mac mini, which now holds the PC's derivatives.
             env = {
                 "PC_HOST": self.relay_target(),

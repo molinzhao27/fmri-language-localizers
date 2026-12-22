@@ -436,9 +436,9 @@ public final class AppState {
     // MARK: - Ingest Wizard
 
     public func applyProfileDefaultsToWizard(_ profile: DatasetProfile) {
-        populationInput = profile.defaultPopulation
-        populationUserEdited = false
-        lesionMode = profile.defaultLesion ? .auto : .none
+        // The profile says where data go, not who was scanned: a population that was chosen or inspected stays.
+        if !populationUserEdited && ingestPlan == nil { populationInput = profile.defaultPopulation }
+        lesionMode = defaultLesionMode()
         customThreads = profile.totalThreads
         customMemMb = profile.totalMemMb
     }
@@ -621,10 +621,14 @@ public final class AppState {
                     showBanner("The inputs changed during the inspection. Inspect them again.", style: .warning)
                     return
                 }
+                // Metadata typed while the engine was busy had no plan to go into yet.
+                let checked = plan
+                applyMetadata(to: &plan)
                 ingestPlan = plan
                 inspectedInputs = inputs
                 lesionMode = defaultLesionMode()
                 ingestStep = 2
+                if plan != checked { scheduleRevalidate() }
             } catch {
                 showBanner("Inspection failed: \(error.localizedDescription)", isError: true)
             }
@@ -1162,8 +1166,10 @@ public final class AppState {
                 return
             }
             var parts = ["Synced derivatives locally to \(res.localDerivativesDir)."]
-            if res.replaced > 0 { parts.append("\(res.replaced) replaced, earlier versions in \(res.backupDir).") }
-            if res.keptNewer > 0 { parts.append("\(res.keptNewer) newer on this Mac kept.") }
+            for m in res.machines {
+                if m.replaced > 0 { parts.append("\(m.machine): \(m.replaced) replaced, earlier versions in \(m.backupDir).") }
+                if m.keptNewer > 0 { parts.append("\(m.machine): \(m.keptNewer) newer kept.") }
+            }
             parts += res.warnings
             showBanner(parts.joined(separator: " "), style: res.warnings.isEmpty ? .success : .warning)
             await refreshSubjects(silent: true)

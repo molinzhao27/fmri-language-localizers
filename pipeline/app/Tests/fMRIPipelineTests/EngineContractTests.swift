@@ -90,7 +90,9 @@ final class EngineContractTests: XCTestCase {
         XCTAssertFalse(mask.backups.isEmpty)
 
         let sync = try decode(SyncResult.self, replies["sync_results"])
-        XCTAssertEqual(sync.keptNewer, 1)
+        XCTAssertEqual(sync.machines.map(\.machine), ["Mac mini", "This Mac"])
+        XCTAssertEqual(sync.machines.map(\.keptNewer), [0, 1])
+        XCTAssertEqual(lostKeys(try XCTUnwrap(replies["sync_results"]), try reencoded(sync)), [])
         XCTAssertFalse(sync.warnings.isEmpty)
 
         XCTAssertEqual(try decode(JobStartResult.self, replies["start_job"]).pid, 42)

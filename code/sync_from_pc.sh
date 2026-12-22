@@ -40,7 +40,8 @@ What a sync may change here:
   - Stroke lesion outputs (derivatives/lesion/sub-*/) are never deleted. When a local
     desc-reviewed_mask.nii.gz exists, its SHA-256 is compared against the remote copy
     over SSH: if they match, PC-computed review metrics, QC PNG, and surface
-    projections sync cleanly; otherwise all local review files are preserved.
+    projections sync cleanly; otherwise all local review files are preserved, and a
+    WARNING says that the masks differ.
 
 Arguments:
   SUBJECT      Optional participant label(s) such as SUB01 or sub-SUB01. A label the
@@ -779,8 +780,10 @@ REMOTE_EOF
         )
         if [[ -z "$remote_sha" ]]; then
           echo "  [preserve] remote lacks reviewed lesion mask; keeping local reviewed mask and review derivatives: ${local_reviewed}"
+          warn "no reviewed lesion mask of ${sub} was found on ${SOURCE_NAME}, so its results do not use the one here (kept)."
         else
           echo "  [preserve] local reviewed lesion mask differs from remote (local ${local_sha:0:12} != remote ${remote_sha:0:12}); keeping local mask and review derivatives: ${local_reviewed}"
+          warn "the reviewed lesion mask of ${sub} here is not the one on ${SOURCE_NAME}. It was kept, with its volume and QC figure."
         fi
       fi
     fi

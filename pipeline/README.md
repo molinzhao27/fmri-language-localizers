@@ -39,7 +39,7 @@ Native macOS (Swift 6 / SwiftUI, macOS 14+) companion app for ingesting raw MRI 
 
 2. **New Participant (`Cmd+N`)**
    - **Step 1 (Input & Metadata):** Drop DICOM folders/ZIPs + Stim-PC behavioral folder (or a pre-BIDSified folder), optional reviewed lesion mask `.nii.gz`, and enter participant metadata.
-   - **Step 2 (Review Series & Matching):** Review auto-classified modalities, tasks, runs, clock-matched behavioral events, and PEPOLAR/SyN fieldmap pairing. Edits automatically revalidate BIDS paths and preflight checks. Each doubtful match or identity conflict blocks staging until it is corrected or confirmed on its own.
+   - **Step 2 (Review Series & Matching):** Review auto-classified modalities, tasks, runs, clock-matched behavioral events, and PEPOLAR/SyN fieldmap pairing. Edits automatically revalidate BIDS paths and preflight checks. Each doubtful match or identity conflict blocks staging until it is corrected or confirmed on its own. An onset correction is offered only for a run that starts earlier or later than most of the others. If the runs are split evenly, the app says so and leaves the onsets alone.
    - **Step 3 (Stage, Relay & Launch):** Choose stroke lesion mode (`Auto nnU-Net`, `Reuse Reviewed`, or `Off`) and Full vs. Fast processing, then stage locally, relay to `molinpc`, verify `preprocess.py plan`, and launch `process_subject.sh`.
    - Changing the scans, behavior folder, subject or session after an inspection discards it: steps 2 and 3 stay closed until you inspect again.
 
@@ -51,9 +51,9 @@ Native macOS (Swift 6 / SwiftUI, macOS 14+) companion app for ingesting raw MRI 
 
 ## What is never overwritten silently
 
-- **Scans:** an upload only adds files. It asks before adding a session to an existing ID, and before replacing a stored session, naming the ID, the session and how many files differ. A replaced session is moved to `rawdata_replaced/<timestamp>/` below the project root on the Mac mini and the PC. An upload that was cut off simply continues. Nothing is uploaded while the subject is being processed.
+- **Scans:** an upload only adds files. It asks before adding a session to an existing ID, and before replacing a stored session, naming the ID, the session and how many files differ. A replaced session is moved to `rawdata_replaced/<timestamp>/` below the project root on the Mac mini and the PC. If it was the subject's only one, their lesion masks move along, so that another person's mask is never used for the new scans. An upload that was cut off simply continues. Nothing is uploaded while the subject is being processed.
 - **Reviewed lesion masks:** checked against the subject's T1w first (complete `.nii.gz`, 3D, 0/1, not empty, same grid). The earlier mask is kept in `lesion_replaced/<timestamp>/` on all three machines.
-- **Results on this Mac:** local files newer than the synced ones are kept, and replaced ones are saved in `sync_backups/<timestamp>/` next to the derivatives folder. The app lists what was kept and warns when a folder now mixes two versions.
+- **Results on the Mac mini and this Mac:** files newer than the synced ones are kept, and replaced ones are saved in `sync_backups/<timestamp>/` next to the derivatives folder. The app counts both for each machine. It warns when a folder now mixes two versions, when the reviewed lesion masks differ, and when this Mac got a file the Mac mini had kept instead of the PC's.
 
 These folders are never cleaned up automatically. Delete them yourself once you no longer need them.
 

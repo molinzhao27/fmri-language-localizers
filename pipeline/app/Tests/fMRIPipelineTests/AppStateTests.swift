@@ -90,6 +90,49 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(state.bannerStyle, .warning)
     }
 
+    func testMetadataEnteredWhileTheInspectionFinishesReachesThePlan() async throws {
+        try stub.reply("inspect_raw", result: plan("P001"))
+        // The first check answers late, with a plan that lacks what was entered since.
+        try stub.reply("revalidate_plan", ["result": plan("P001", date: "2031-09-09"), "sleep": 0.5])
+        state.dicomPaths = ["/scans/ana"]
+        state.acqDateInput = "2031-09-09"
+        state.inspectInputs()
+        await eventually("first check") { !stub.requests("revalidate_plan").isEmpty }
+        state.lesionMaskPath = "/masks/ana.nii.gz"
+        state.responseHandInput = "left"
+        await eventually("inspection") { !state.isInspecting }
+        XCTAssertEqual(state.ingestPlan?.lesionMaskPath, "/masks/ana.nii.gz")
+        XCTAssertEqual(state.ingestPlan?.responseHand, "left")
+        XCTAssertEqual(state.lesionMode, .reuse)
+        XCTAssertFalse(state.canStagePlan, "not checked with the mask yet")
+        await eventually("second check") { !state.planNeedsRevalidation }
+        let sent = try XCTUnwrap(stub.requests("revalidate_plan").last?["plan"] as? [String: Any])
+        XCTAssertEqual(sent["lesion_mask_path"] as? String, "/masks/ana.nii.gz")
+        XCTAssertEqual(sent["response_hand"] as? String, "left")
+    }
+
+    func testSwitchingTheProfileKeepsThePopulationOfTheParticipant() async throws {
+        state.profiles.append(DatasetProfile(id: "controls", name: "Controls", defaultPopulation: "nnc"))
+        state.selectProfile("controls")
+        XCTAssertEqual(state.populationInput, "nnc", "nothing was chosen yet")
+
+        state.populationInput = "als"
+        state.populationUserEdited = true
+        state.selectProfile("test")
+        XCTAssertEqual(state.populationInput, "als")
+
+        // Found by the inspection rather than chosen.
+        state.resetWizard()
+        try await inspect("/scans/ana", finding: plan("P001"))
+        state.selectProfile("controls")
+        XCTAssertEqual(state.populationInput, "stroke")
+        XCTAssertEqual(state.ingestPlan?.population, "stroke")
+        XCTAssertTrue(state.canStagePlan, "the plan is as it was checked")
+
+        state.resetWizard()
+        XCTAssertEqual(state.populationInput, "nnc")
+    }
+
     func testCorrectingTheSubjectInStep2KeepsThePlanAndShowsTheConflict() async throws {
         try await inspect("/scans/ana", finding: plan("P001"))
         let conflict: [String: Any] = [
@@ -332,8 +375,12 @@ final class AppStateTests: XCTestCase {
 
     private static let synced: [String: Any] = [
         "synced_to_relay": true, "synced_to_local": true, "local_derivatives_dir": "/mac/derivatives",
-        "local_report_path": "", "local_viewer_path": "", "replaced": 1, "kept_newer": 1,
-        "backup_dir": "/mac/sync_backups/x", "warnings": ["This Mac: rest/sub-P001 mixes different versions"],
+        "local_report_path": "", "local_viewer_path": "",
+        "machines": [
+            ["machine": "Mac mini", "replaced": 2, "kept_newer": 3, "backup_dir": "/mini/sync_backups/x"],
+            ["machine": "This Mac", "replaced": 1, "kept_newer": 1, "backup_dir": "/mac/sync_backups/x"],
+        ],
+        "warnings": ["This Mac: rest/sub-P001 mixes different versions"],
     ]
 
     func testSyncingARunningSubjectIsConfirmed() async throws {
@@ -347,7 +394,8 @@ final class AppStateTests: XCTestCase {
             XCTAssertEqual(stub.requests("sync_results").last?["allow_running"] as? Bool, answer)
             XCTAssertEqual(state.bannerStyle, .warning)
         }
-        for fact in ["different versions", "/mac/sync_backups/x", "1 newer"] {
+        for fact in ["different versions", "Mac mini: 2 replaced, earlier versions in /mini/sync_backups/x", "Mac mini: 3 newer",
+                     "This Mac: 1 replaced, earlier versions in /mac/sync_backups/x", "This Mac: 1 newer"] {
             XCTAssertTrue(state.bannerMessage?.contains(fact) == true, state.bannerMessage ?? "")
         }
     }

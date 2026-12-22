@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fcntl
 import gzip
+import itertools
 import json
 import os
 import shutil
@@ -215,6 +216,63 @@ class UploadSafetyTest(LocalMachines):
                              "participant_id\tnote\tage\nsub-P001\tben\tn/a\n")
         self.assertEqual(len(res["replaced_dirs"]), 2)
 
+    def test_a_replacement_that_was_cut_off_keeps_no_rows_of_the_person_before(self):
+        stamps = map(str, itertools.count())
+        for cut in range(1, 9):  # the old files put aside on two machines, then three transfers to each
+            sub = f"P00{cut}"
+            participants, sessions = "rawdata/participants.tsv", f"rawdata/sub-{sub}/sub-{sub}_sessions.tsv"
+            steps = []
+
+            def lose_connection(argv, **kwargs):
+                if "--ignore-existing" in " ".join(argv) or "rawdata_replaced/" in str(kwargs.get("input_text")):
+                    steps.append(argv)
+                    if len(steps) == cut:
+                        return subprocess.CompletedProcess(argv, 255, "", "Broken pipe")
+                return default_runner(argv, **kwargs)
+
+            with self.subTest(cut=cut), mock.patch("relay_client.time.strftime", side_effect=stamps):
+                self.client = RelayClient(self.profile)
+                self.push(self.stage("ana", sub=sub))
+                for m in (self.relay, self.pc):
+                    put(m / participants, f"participant_id\tnote\tage\nsub-X\tcai\t50\nsub-{sub}\tana\t64\n")
+                    put(m / sessions, "session_id\tacq_date\thand\nses-01\t2031-02-03\tleft\n")
+                ben = self.stage("ben", sub=sub)
+                self.client = RelayClient(self.profile, runner=lose_connection)
+                with self.assertRaises(RelayError):
+                    self.push(ben, overwrite_existing=True)
+                self.client = RelayClient(self.profile)
+                self.push(ben, overwrite_existing=True)
+                for m in (self.relay, self.pc):
+                    self.assertEqual((m / participants).read_text(),
+                                     f"participant_id\tnote\tage\nsub-X\tcai\t50\nsub-{sub}\tben\tn/a\n")
+                    self.assertEqual((m / sessions).read_text(), "session_id\tacq_date\thand\nses-01\t2031-02-03\tn/a\n")
+                    kept = [p.read_text() for p in (m / "rawdata_replaced").glob("*/" + participants)]
+                    self.assertTrue(any(f"sub-{sub}\tana\t64" in text for text in kept), "ana's row can be looked up")
+
+    def test_replacing_a_whole_subject_takes_the_lesion_masks_along(self):
+        """Another person's reviewed mask would be used for the new scans without a word."""
+        self.push(self.stage("ana", mask=nifti(values=[1])))
+        folder = "derivatives/lesion/sub-P001"
+        for m in (self.relay, self.pc):
+            put(m / folder / "anat/sub-P001_space-T1w_desc-nnunet_mask.nii.gz", b"ana's, automatic")
+        old = files(self.pc / folder)
+        ben = self.stage("ben")
+        self.assertIn("all lesion masks of sub-P001", self.refused("EXISTING_DATA", self.push, ben))
+        log = []
+        self.push(ben, overwrite_existing=True, log_cb=log.append)
+        for m, name in ((self.relay, "Mac mini"), (self.pc, "PC")):
+            self.assertFalse((m / folder).exists())
+            self.assertEqual(files(next((m / "rawdata_replaced").iterdir()) / folder), old)
+            self.assertTrue(any(line.startswith(f"{name}: ") and folder in line for line in log), log)
+        # With another session the masks are still this person's.
+        put(self.pc / folder / "anat/sub-P001_space-T1w_desc-nnunet_mask.nii.gz", b"ben's")
+        self.push(self.stage("ben", ses="02"), confirm_new_session=True)
+        other = self.stage("cai", ses="02")
+        self.assertNotIn("lesion", self.refused("EXISTING_DATA", self.push, other))
+        with mock.patch("relay_client.time.strftime", return_value="later"):
+            self.push(other, overwrite_existing=True)
+        self.assertTrue((self.pc / folder).is_dir())
+
     def test_new_session_needs_confirmation_and_leaves_the_others_alone(self):
         self.push(self.stage("ana"))
         first = self.scans(self.pc)
@@ -415,6 +473,21 @@ class JobStateTest(LocalMachines):
         self.assertEqual(self.status()["unprocessed_sessions"], ["01", "02"])
         self.assertEqual(self.status()["state"], "DONE")
 
+    def test_a_session_staged_before_the_last_run_and_uploaded_after_it_needs_processing(self):
+        ana, ben = self.stage("ana"), self.stage("ben")
+        for bundle in (ana, ben):
+            for p in Path(bundle["staging_dir"]).rglob("*"):
+                os.utime(p, (OLD, OLD))
+        self.push(ana)
+        for p in (self.pc / "rawdata/sub-P001").rglob("*"):
+            os.utime(p, (OLD, OLD))
+        self.log("P001", "DONE", f"{self.at(NEW)} START sub-P001 ", f"{self.at(NEW + 60)} DONE: report.html")
+        put(self.pc / "logs/sub-P001_plan.json", json.dumps({"passes": [{"session": "01"}]}))
+        self.push(ana)
+        self.assertEqual(self.status()["unprocessed_sessions"], [], "uploading the same scans again is no change")
+        self.push(ben, overwrite_existing=True)
+        self.assertEqual(self.status()["unprocessed_sessions"], ["01"])
+
     def test_the_lock_decides_what_is_running_not_a_reused_pid(self):
         self.session("01", OLD)
         self.log("P001", "RUNNING", f"{self.at(OLD)} 1/7 scan quality", f"{self.at(OLD + 9)} 3/7 events")
@@ -508,9 +581,28 @@ class SyncResultsTest(LocalMachines):
         self.assertEqual((self.local / self.table).read_text(), "24 seeds")
         self.assertEqual((self.local / "reports/sub-P001.html").read_text(), "rerun")
         self.assertEqual((self.local / "fmriprep/sub-P001/figures/sub-P001_dseg.svg").read_text(), "<svg/>")
-        self.assertEqual(files(res["backup_dir"]), {"reports/sub-P001.html": b"earlier"})
-        self.assertNotIn(self.local, Path(res["backup_dir"]).parents)
-        self.assertEqual((res["kept_newer"], res["replaced"]), (1, 1))
+        relay, mac = res["machines"]
+        self.assertEqual(relay, {"machine": "Mac mini", "replaced": 0, "kept_newer": 0, "backup_dir": ""})
+        self.assertEqual((mac["machine"], mac["kept_newer"], mac["replaced"]), ("This Mac", 1, 1))
+        self.assertEqual(files(mac["backup_dir"]), {"reports/sub-P001.html": b"earlier"})
+        self.assertNotIn(self.local, Path(mac["backup_dir"]).parents)
+
+    def test_what_happened_on_the_mac_mini_is_reported_too(self):
+        put(self.pc / "derivatives" / self.table, "14 seeds, rerun", OLD)
+        put(self.relay / "derivatives" / self.table, "24 seeds", NEW)
+        put(self.pc / "derivatives/reports/sub-P001.html", "rerun", NEW)
+        put(self.relay / "derivatives/reports/sub-P001.html", "earlier", OLD)
+        mask = "lesion/sub-P001/anat/sub-P001_space-T1w_desc-reviewed_mask.nii.gz"
+        put(self.pc / "derivatives" / mask, b"new review", NEW)
+        put(self.relay / "derivatives" / mask, b"older review", OLD)
+        res = self.client.sync_results("P001")
+        self.assertEqual((self.local / self.table).read_text(), "24 seeds")
+        relay, mac = res["machines"]
+        self.assertEqual((relay["machine"], relay["kept_newer"], relay["replaced"]), ("Mac mini", 1, 1))
+        self.assertEqual(files(relay["backup_dir"]), {"reports/sub-P001.html": b"earlier"})
+        self.assertEqual((mac["kept_newer"], mac["replaced"], mac["backup_dir"]), (0, 0, ""))
+        for fact in ("does not get the PC's version", "reviewed lesion mask of sub-P001"):
+            self.assertTrue(any(w.startswith("Mac mini: ") and fact in w for w in res["warnings"]), res["warnings"])
 
     def test_large_files_stay_and_reviewed_masks_are_not_replaced(self):
         mask = "lesion/sub-P001/anat/sub-P001_space-T1w_desc-reviewed_mask.nii.gz"

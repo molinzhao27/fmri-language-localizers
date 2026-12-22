@@ -113,9 +113,10 @@ def phantom(folder, native=True, *, embedded=False):
         "images": {p.name: sha(p) for p in sorted(folder.glob("*.nii"))},
     }
     (folder / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
-    opening = """Copy the entire folder. Run Relink.command on the destination Mac
-if Swift is installed, then open LOCAL-DRAFT.bsproj in Brainsight 2.5. Otherwise
-open a copy of DRAFT.bsproj with Brainsight 2.5 and locate images manually.
+    opening = """Copy the entire folder. Run Relink.command on the destination Mac. It checks
+the linked images against plan.json. If Swift is installed, open LOCAL-DRAFT.bsproj
+in Brainsight 2.5. Otherwise open a copy of DRAFT.bsproj with Brainsight 2.5 and
+locate images manually.
 Relink the exact files by name if prompted.""" if native else """Image-only test.
 Import test_anatomy.nii and the matching TestAtlas, TestZ and LeftSphere NIfTIs.
 Use plan.json for the reference target, landmark and grid positions."""

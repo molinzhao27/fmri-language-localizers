@@ -1261,8 +1261,9 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
         embedded = ", ".join(mesh.name for mesh in meshes) or "none"
         readme = (
             f"{sub} | Brainsight 2.5\n\n"
-            f"1. Run Relink.command, then open LOCAL-DRAFT.bsproj in Brainsight 2.5.\n"
-            f"   (Without Swift, open a copy of DRAFT.bsproj and locate the .nii files manually.)\n"
+            f"1. Run Relink.command. It checks the linked .nii files against plan.json and refuses to link\n"
+            f"   a changed or missing one. Then open LOCAL-DRAFT.bsproj in Brainsight 2.5.\n"
+            f"   (Without Swift it only checks the files. Then open a copy of DRAFT.bsproj and locate them manually.)\n"
             f"2. Surfaces: {embedded}. Enable Blend in overlays on FreeSurfer Midthickness (or Pial) for 3D maps.\n\n"
             f"{summary_line}\n"
             f"Details in plan.json and grid.tsv.{warning_block}\n"

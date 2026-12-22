@@ -1,6 +1,8 @@
 """Regression checks for offline display measurements and the Mac transfer workflow."""
 
 from contextlib import closing
+import json
+import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -180,6 +182,69 @@ class TransferTests(unittest.TestCase):
             self.assertEqual(local.read_bytes(), b"existing project")
             self.assertEqual(sha(folder / "DRAFT.bsproj"), master_hash)
 
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swift"), "requires macOS and Swift")
+    def test_relink_checks_every_linked_image_against_the_plan(self):
+        # Relink reads only the file references, so a one-table draft needs no vendor template.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "moved copy"
+            phantom(folder, native=False)
+            plan = json.loads((folder / "plan.json").read_text())
+            linked = [plan["anatomy"], *(o["file"] for o in plan["overlays"] if o["kind"] != "roi")]
+            self.assertGreaterEqual(len(linked), 2)
+            with closing(sqlite3.connect(folder / "DRAFT.bsproj")) as db, db:
+                db.execute("CREATE TABLE ZFILEREFERENCE(Z_PK INTEGER PRIMARY KEY, ZLASTKNOWNDISPLAYNAME, ZBOOKMARK)")
+                db.executemany("INSERT INTO ZFILEREFERENCE VALUES(?,?,X'00')", enumerate(linked, 1))
+            shutil.copy(Path(audit.__file__).with_name("Relink.command"), folder)
+
+            def relink(**env):
+                result = subprocess.run(["/bin/bash", str(folder / "Relink.command")], capture_output=True,
+                                        text=True, timeout=120, check=False, env={**os.environ, **env})
+                self.assertEqual(list(folder.glob(".relink.*")), [])
+                return result.returncode, result.stdout + result.stderr
+
+            anatomy, overlay = folder / linked[0], folder / linked[1]
+            originals = {f: f.read_bytes() for f in (anatomy, overlay, folder / "plan.json")}
+
+            def restore():
+                for f, data in originals.items():
+                    f.write_bytes(data)
+
+            def swap():
+                overlay.write_bytes(originals[anatomy])
+
+            def flip_last_byte():
+                anatomy.write_bytes(originals[anatomy][:-1] + bytes([originals[anatomy][-1] ^ 1]))
+
+            def unlist():
+                raw = json.loads(originals[folder / "plan.json"])
+                del raw["images"][overlay.name]
+                (folder / "plan.json").write_text(json.dumps(raw))
+
+            for change, named, other in ((swap, overlay, anatomy), (flip_last_byte, anatomy, overlay),
+                                         (overlay.unlink, overlay, anatomy), (unlist, overlay, anatomy)):
+                with self.subTest(change=change.__name__):
+                    change()
+                    code, text = relink()
+                    self.assertNotEqual(code, 0, text)
+                    self.assertIn(named.name, text)
+                    self.assertNotIn(other.name, text)
+                    self.assertFalse((folder / "LOCAL-DRAFT.bsproj").exists())
+                    # A Mac without Swift gets the same check before images are located by hand.
+                    self.assertIn(named.name, relink(DEVELOPER_DIR="/nonexistent")[1])
+                    restore()
+            (folder / "plan.json").unlink()
+            code, text = relink()
+            self.assertNotEqual(code, 0)
+            self.assertIn("plan.json", text)
+            restore()
+            code, text = relink(DEVELOPER_DIR="/nonexistent")
+            self.assertNotEqual(code, 0)
+            self.assertIn("match plan.json", text)
+            self.assertIn("No Swift tools", text)
+            code, text = relink()
+            self.assertEqual(code, 0, text)
+            self.assertTrue((folder / "LOCAL-DRAFT.bsproj").is_file())
+
     def test_check_transfer_rejects_extra_unmanifested_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve() / "extra_test"
@@ -199,7 +264,6 @@ class TransferTests(unittest.TestCase):
                 audit.check_transfer(folder)
 
     def test_check_transfer_rejects_non_binary_lesion_mask(self):
-        import json
         from brainsight_plan import finalize_bundle, package, save_nii
 
         with tempfile.TemporaryDirectory() as tmp:

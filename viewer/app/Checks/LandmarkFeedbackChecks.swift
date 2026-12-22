@@ -90,7 +90,7 @@ func checkLandmarkFeedback() throws {
     state.loaded = try JSONDecoder().decode(LoadResponse.self, from: Data("""
     {"subject":"DEMO","t1_sha256":"\(String(repeating: "b", count: 64))","t1_shape":[192,244,232],
      "affine":[[1,0,0,-96],[0,1,0,-114],[0,0,1,-112],[0,0,0,1]],"center_ras":[0,0,0],"meshes":{},
-     "has_v21_template":false,"tasks":[]}
+     "has_v20_template":false,"tasks":[]}
     """.utf8))
     state.setTMSMode(true)
     try expect(state.tmsMode && state.viewMode == .slices, "Planning without surfaces opens the slices")

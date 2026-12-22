@@ -21,12 +21,12 @@ import brainsight_plan as bp
 from brainsight_skin import Skin
 import brainsight_surface as bridge
 import brainsight_trajectory as geom
-import brainsight_v21 as bs
+import brainsight_v20 as bs
 
 if __package__:
-    from .test_brainsight_v21 import check_fixture, write_fixture
+    from .test_brainsight_v20 import check_fixture, write_fixture
 else:
-    from test_brainsight_v21 import check_fixture, write_fixture
+    from test_brainsight_v20 import check_fixture, write_fixture
 
 
 def sphere(root):
@@ -533,8 +533,8 @@ class CurvedTrajectories(unittest.TestCase):
             anatomical, = db.execute("SELECT p.* FROM ZDATASET d JOIN ZACTORPROPERTY p "
                                      "ON d.ZDEFAULTPROPERTY=p.Z_PK WHERE d.ZTYPE=0")
             self.assertEqual((anatomical["ZTRANSPARENTBELOWMIN"], anatomical["ZTRANSPARENTABOVEMAX"]), (1, 1))
-            worlds = db.execute("SELECT ZSOURCE,ZTYPE FROM ZWORLDTRANSFORM")
-            self.assertEqual([tuple(row) for row in worlds], [(1, 1)] * 3)
+            worlds = db.execute("SELECT ZTYPE FROM ZWORLDTRANSFORM")
+            self.assertEqual([row[0] for row in worlds], [1] * 3)
             point, parent = db.execute("SELECT * FROM ZTARGETNODE WHERE ZTYPE IN (1,2) ORDER BY ZTYPE")
             for row in (point, parent):
                 self.assertEqual((row["ZANNOTATIONTYPE"], row["ZTRAJECTORYSHAPE"]), (1, 2))
@@ -596,7 +596,7 @@ class CurvedTrajectories(unittest.TestCase):
                     np.testing.assert_array_equal(bs._read_transform(row["ZTRANSFORM"]), np.eye(4))
 
     @unittest.skipUnless(sys.platform == "darwin" and bs.TEMPLATE.is_file() and shutil.which("swift"),
-                         "requires the local Brainsight v21 template and Swift")
+                         "requires the local Brainsight v20 template and Swift")
     def test_live_template(self):
         path = bs.build(self.folder)
         self.assertEqual(bs.validate(self.folder)["grid_nodes"], 25)

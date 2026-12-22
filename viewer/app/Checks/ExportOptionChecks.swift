@@ -14,7 +14,7 @@ private func study(_ subject: String, groups: String) throws -> LoadResponse {
     try JSONDecoder().decode(LoadResponse.self, from: Data("""
     {"subject":"\(subject)","t1_sha256":"\(String(repeating: "a", count: 64))","t1_shape":[192,244,232],
      "affine":[[1,0,0,-96],[0,1,0,-114],[0,0,1,-112],[0,0,0,1]],"center_ras":[0,0,0],"meshes":{},
-     "has_v21_template":false,"tasks":[\(groups)]}
+     "has_v20_template":false,"tasks":[\(groups)]}
     """.utf8))
 }
 

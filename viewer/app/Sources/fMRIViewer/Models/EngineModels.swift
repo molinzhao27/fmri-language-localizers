@@ -153,13 +153,13 @@ struct LoadResponse: Decodable, Sendable {
     let viewer: ViewerMetadata?
     let parcelNames: [String: String]?
     let defaultMap: String?
-    let hasV21Template: Bool
+    let hasV20Template: Bool
     let canBuildNative: Bool?
     // True from an engine that accepts angle_mode "gyrus" on pick and export. Older engines omit it.
     let supportsGyrusAlignment: Bool?
     let warnings: [String]?
 
-    var nativeExport: Bool { hasV21Template && canBuildNative == true }
+    var nativeExport: Bool { hasV20Template && canBuildNative == true }
 
     enum CodingKeys: String, CodingKey {
         case subject, affine, meshes, skin, tasks, warnings, viewer, lesion
@@ -171,7 +171,7 @@ struct LoadResponse: Decodable, Sendable {
         case centerRAS = "center_ras"
         case landmarkNames = "landmark_names"
         case defaultMap = "default_map"
-        case hasV21Template = "has_v21_template"
+        case hasV20Template = "has_v20_template"
         case canBuildNative = "can_build_native"
         case supportsGyrusAlignment = "supports_gyrus_alignment"
     }

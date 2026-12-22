@@ -843,7 +843,7 @@ private struct LandmarkGuide: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if embedsSkin {
-                Text("A Brainsight 2.6b draft embeds this Skin, and Brainsight uses it automatically for registration and validation. You do not need to build Rogue Research’s default Skin.")
+                Text("A Brainsight 2.5 draft embeds this Skin, and Brainsight uses it automatically for registration and validation. You do not need to build Rogue Research’s default Skin.")
                     .fixedSize(horizontal: false, vertical: true)
             }
             Text("Before you verify a point, check it on the 2D T1 slices, especially the notch just above each tragus (not the tragus itself) and faint nose tips.")

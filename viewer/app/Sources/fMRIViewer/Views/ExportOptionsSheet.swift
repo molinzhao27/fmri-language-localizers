@@ -109,7 +109,7 @@ private struct FormatSection: View {
             Heading(title: "Format")
             if native {
                 Picker("Format", selection: $state.pendingExportImagesOnly) {
-                    Text("Brainsight 2.6b draft and images").tag(false)
+                    Text("Brainsight 2.5 draft and images").tag(false)
                     Text("Images only").tag(true)
                 }
                 .pickerStyle(.radioGroup)

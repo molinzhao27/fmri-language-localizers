@@ -24,7 +24,7 @@ import brainsight_pack as pack
 import brainsight_plan as plan
 import brainsight_sources as sources
 import brainsight_surface as bridge
-import brainsight_v21 as v21
+import brainsight_v20 as v20
 
 ROOT = Path(__file__).resolve().parents[2]
 # Worktrees may use a separate analysis environment for the two Nilearn checks.
@@ -161,12 +161,12 @@ class ViewerTests(unittest.TestCase):
             average = (pial.verts[start:start + 8] + white) / 2
             expected = gii.darrays[0].data if side == "L" else average
             np.testing.assert_array_equal(mid.verts[start:start + 8], expected)
-        metadata = v21.reconstruction_metadata(meshes, study.ref)
+        metadata = v20.reconstruction_metadata(meshes, study.ref)
         manifest = {"subject": "X", "sources": mid.sources, "t1_sha256": study.refhash, "reconstructions": metadata}
-        self.assertEqual(v21._reconstructions(manifest), metadata)
+        self.assertEqual(v20._reconstructions(manifest), metadata)
         metadata[0]["hemispheres"]["R"]["method"] = "midthickness"
         with self.assertRaisesRegex(ValueError, "inconsistent R measurement method"):
-            v21._reconstructions(manifest)
+            v20._reconstructions(manifest)
 
     def test_catalog_and_defaults(self):
         for h in "LR":

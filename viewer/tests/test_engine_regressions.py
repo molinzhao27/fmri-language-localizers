@@ -26,7 +26,7 @@ import brainsight_plan as plan
 import brainsight_sources as sources
 import brainsight_surface as bridge
 import brainsight_trajectory as trajectory
-import brainsight_v21 as v21
+import brainsight_v20 as v20
 
 FC = "rest/55b_L"
 TASK = plan.DEFAULT_MAP
@@ -425,7 +425,7 @@ class EngineRegressions(unittest.TestCase):
         folder = Path(result["folder"])
         return folder, json.loads((folder / "plan.json").read_text()), result
 
-    def test_fc_peak_clicked_vertex_grid_projection_and_v21(self):
+    def test_fc_peak_clicked_vertex_grid_projection_and_v20(self):
         peak = self.pick(FC, peak_in_region="L-precentral", size=5, spacing=6., angle=37.)
         self.assertEqual(peak["unit"], "r")
         self.assertEqual(peak["map_kind"], "rest")
@@ -481,7 +481,7 @@ class EngineRegressions(unittest.TestCase):
         roi = next(o for o in raw["overlays"] if o["kind"] == "roi")
         np.testing.assert_array_equal(np.asarray(nib.load(folder / roi["file"]).dataobj),
                                       (self.study.labels == 1024) & (data >= .3))
-        proj = v21._load_plan(folder)
+        proj = v20._load_plan(folder)
         grid = proj.grids[0]
         np.testing.assert_allclose(grid.axes, peak["axes"])
         self.assertEqual(grid.size, 5)
@@ -552,7 +552,7 @@ class EngineRegressions(unittest.TestCase):
             target(peak, threshold=narrow, allow_below_threshold=True),
             target(peak, threshold=1., allow_below_threshold=True),
         ])
-        checked = v21._load_plan(folder)
+        checked = v20._load_plan(folder)
         live, = [o for o in checked.overlays if o.kind == "r"]
         self.assertEqual((live.low, live.high), (narrow, volume.maximum))
         self.assertEqual([m["threshold"] for m in raw["maps"]], [narrow, 1.])
@@ -660,12 +660,12 @@ class EngineRegressions(unittest.TestCase):
         raw = json.loads((folder / "plan.json").read_text())
         self.assertEqual(raw["sources"][key], original)
         self.assertEqual(raw["selection"][0]["display_hash"][key], original)
-        checked = v21._load_plan(folder)
+        checked = v20._load_plan(folder)
         cortical = [m for m in checked.reconstructions if m["kind"].startswith("cortex_")]
         self.assertEqual([m["sources"][key] for m in cortical], [original, original])
         raw["reconstructions"][0]["sources"].pop(key)
         with self.assertRaisesRegex(ValueError, "missing or ambiguous L cortex mask"):
-            v21._reconstructions(raw)
+            v20._reconstructions(raw)
 
         gii.darrays[0].data[0] = 0
         nib.save(gii, mask)
@@ -693,7 +693,7 @@ class EngineRegressions(unittest.TestCase):
         gii.darrays[0].data[0, 0] += .125
         nib.save(gii, path)
         folder = self.tmp / "stale cortex"
-        with patch.object(v21, "build") as writer, self.assertRaisesRegex(ValueError, "Source files changed"):
+        with patch.object(v20, "build") as writer, self.assertRaisesRegex(ValueError, "Source files changed"):
             plan.export(study, [item], [], folder, native=True)
         writer.assert_not_called()
         self.assertFalse(folder.exists())
@@ -748,10 +748,10 @@ class EngineRegressions(unittest.TestCase):
         raw = json.loads((out / "plan.json").read_text())
         self.assertEqual({m["key"] for m in raw["maps"]}, set(study.maps))
         self.assertTrue(any(FC in w and "missing native R midthickness" in w for w in raw["warnings"]))
-        self.assertEqual([o.kind for o in v21._load_plan(out).overlays], ["atlas", "z", "roi", "z"])
+        self.assertEqual([o.kind for o in v20._load_plan(out).overlays], ["atlas", "z", "roi", "z"])
 
-    @unittest.skipUnless(sys.platform == "darwin" and v21.TEMPLATE.is_file() and shutil.which("swift"),
-                         "requires the Mac v21 template and Swift")
+    @unittest.skipUnless(sys.platform == "darwin" and v20.TEMPLATE.is_file() and shutil.which("swift"),
+                         "requires the Mac v20 template and Swift")
     def test_partial_native_exports_report_omissions_and_keep_skin(self):
         root = self.copy_data()
         request = {"targets": [{"key": TASK, "region": "L-precentral", "size": 1}]}
@@ -769,7 +769,7 @@ class EngineRegressions(unittest.TestCase):
                 self.assertEqual(report["warnings"], raw["warnings"])
                 self.assertIn(warning, " ".join(report["warnings"]))
                 self.assertIn(warning, (folder / "READ-ME.txt").read_text())
-                counts = v21.validate(folder)
+                counts = v20.validate(folder)
                 self.assertEqual((counts["reconstructions"], counts["overlays"], counts["rois"]),
                                  (len(expected), 2, 1))
 
@@ -1093,7 +1093,7 @@ class EngineRegressions(unittest.TestCase):
         folder = self.tmp / "asymmetric"
         result = phantom.phantom(folder, native=False)
         self.assertEqual(result["grid_nodes"], 18)
-        proj = v21._load_plan(folder)
+        proj = v20._load_plan(folder)
         stats = next(o for o in proj.overlays if o.kind == "z")
         self.assertEqual((stats.low, stats.high), (3., 7.))
         self.assertEqual(np.max(nib.load(stats.path).dataobj), 8.)

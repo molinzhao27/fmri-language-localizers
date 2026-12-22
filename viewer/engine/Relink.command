@@ -1,5 +1,5 @@
 #!/bin/bash
-# Optional offline helper for a transferred, unmodified Brainsight 2.6b bundle.
+# Optional offline helper for a transferred, unmodified Brainsight 2.5 bundle.
 # Only anatomy and user overlays have file bookmarks. Embedded surfaces and
 # paint segmentations stay byte-for-byte intact in the new copy.
 set -euo pipefail
@@ -13,7 +13,7 @@ fi
 # Verify every transferred file against SHA256SUMS before touching the database.
 shasum -a 256 -c SHA256SUMS
 if ! xcode-select -p >/dev/null 2>&1 || ! swift --version >/dev/null 2>&1; then
-    echo "No Swift tools here. Use Brainsight 2.6b and locate the matching .nii files manually."
+    echo "No Swift tools here. Use Brainsight 2.5 and locate the matching .nii files manually."
     exit 1
 fi
 # Stage a temporary SQLite copy and rewrite only ZFILEREFERENCE.ZBOOKMARK via Foundation.
@@ -78,4 +78,4 @@ if link(source, destination) != 0 && renamex_np(source, destination, UInt32(RENA
     echo "Could not publish LOCAL-DRAFT.bsproj without overwriting an existing file." >&2
     exit 1
 fi
-echo "Created LOCAL-DRAFT.bsproj. Open it in Brainsight 2.6b. Verify image geometry before use."
+echo "Created LOCAL-DRAFT.bsproj. Open it in Brainsight 2.5. Verify image geometry before use."

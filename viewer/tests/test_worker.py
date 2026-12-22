@@ -24,12 +24,12 @@ import brainsight_audit as audit
 import brainsight_plan as plan
 import brainsight_surface as bridge
 import brainsight_sources as sources
-import brainsight_v21 as v21
+import brainsight_v20 as v20
 
 if __package__:
-    from .test_brainsight_v21 import decode_rrmesh
+    from .test_brainsight_v20 import decode_rrmesh
 else:
-    from test_brainsight_v21 import decode_rrmesh
+    from test_brainsight_v20 import decode_rrmesh
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "app/Sources/fMRIViewer/Models"
@@ -218,9 +218,9 @@ class WorkerTests(unittest.TestCase):
 
     def test_worker_discovery_and_load_agree_on_native_export(self):
         discovery = self.worker.run("discover", {"root": str(self.root)})
-        template = v21.TEMPLATE.is_file()
+        template = v20.TEMPLATE.is_file()
         for reply in (discovery, self.load):
-            self.assertIs(reply["has_v21_template"], template)
+            self.assertIs(reply["has_v20_template"], template)
             self.assertIs(reply["can_build_native"], template and sys.platform == "darwin" and bool(shutil.which("swift")))
 
     def test_gyrus_cold_warm_manual_flip_and_native_readback(self):
@@ -267,17 +267,17 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(raw["warnings"]), len(set(raw["warnings"])))
         self.check_gyrus_tsv(folder, raw, (auto, manual))
         if native:
-            self.assertEqual(v21.validate(folder)["grid_nodes"], 18)
-            project = v21._load_plan(folder)
-            with closing(v21._open_readonly(folder / v21.DRAFT)) as db:
+            self.assertEqual(v20.validate(folder)["grid_nodes"], 18)
+            project = v20._load_plan(folder)
+            with closing(v20._open_readonly(folder / v20.DRAFT)) as db:
                 parents = db.execute("SELECT * FROM ZTARGETNODE WHERE ZTYPE=2 ORDER BY Z_PK")
                 for parent, preview in zip(parents, (auto, manual), strict=True):
                     self.assertEqual((parent["ZNODETWIST"], parent["ZCURVATURE"]), (0., 0.))
-                    center = project.world @ v21._read_transform(parent["ZPOSITION"])
+                    center = project.world @ v20._read_transform(parent["ZPOSITION"])
                     rows = db.execute("SELECT * FROM ZTARGETNODE WHERE ZPARENT=? ORDER BY ZINDEXY,ZINDEXX",
                                       (parent["Z_PK"],))
                     for row, node in zip(rows, preview["grid_points"], strict=True):
-                        m = center @ v21._read_transform(row["ZTRANSFORM"]) @ v21._read_transform(row["ZPOSITION"])
+                        m = center @ v20._read_transform(row["ZTRANSFORM"]) @ v20._read_transform(row["ZPOSITION"])
                         np.testing.assert_allclose(m[:3, 3], node["ras"], atol=1e-10, rtol=0)
                         np.testing.assert_allclose(m[:3, :3], np.asarray(node["axes"]).T, atol=1e-10, rtol=0)
 
@@ -340,8 +340,8 @@ class WorkerTests(unittest.TestCase):
         raw = json.loads((folder / "plan.json").read_text())
         self.assertEqual([m["key"] for m in raw["maps"]], [plan.DEFAULT_MAP, FC])
 
-    @unittest.skipUnless(sys.platform == "darwin" and v21.TEMPLATE.is_file() and shutil.which("swift"),
-                         "requires the Mac v21 template and Swift")
+    @unittest.skipUnless(sys.platform == "darwin" and v20.TEMPLATE.is_file() and shutil.which("swift"),
+                         "requires the Mac v20 template and Swift")
     def test_native_worker_export_matches_gifti_skin_and_functional_overlays(self):
         request = {"t1_sha256": self.load["t1_sha256"], "include_all_overlays": True, "targets": [
             {"name": "Task", "key": plan.DEFAULT_MAP, "region": "L-precentral", "size": 3, "spacing": 6.,
@@ -363,17 +363,17 @@ class WorkerTests(unittest.TestCase):
                          [plan.DEFAULT_MAP, FC, "almsemanticvisual/language_gt_control"])
         self.assertEqual([m.get("extra", False) for m in raw["maps"]], [False, False, True])
         self.assertEqual((report["summary"]["functional_overlays"], report["summary"]["overlays"]), (3, 6))
-        self.assertEqual(v21.validate(folder)["overlays"], 4)  # three functional maps plus aparc
+        self.assertEqual(v20.validate(folder)["overlays"], 4)  # three functional maps plus aparc
         instructions = (folder / "READ-ME.txt").read_text()
         for phrase in ("Extra overlays start unchecked", "Overlays Inspector", "2D MRI slices",
                        "FreeSurfer Midthickness", "FreeSurfer Pial"):
             self.assertIn(phrase, instructions)
         app = Path("/Applications/Brainsight.app")
-        if (app / "Contents/Resources/BSProjectDocument.momd/BSProjectDocument21.mom").is_file():
+        if (app / "Contents/Resources/BSProjectDocument.momd/BSProjectDocument20.mom").is_file():
             check = subprocess.run(["swift", ROOT / "tests/check_brainsight_model.swift", app, folder],
                                    capture_output=True, text=True, timeout=60, check=False)
             self.assertEqual(check.returncode, 0, check.stderr)
-            self.assertIn("v21 schema, 74 entity hashes and all entity counts match", check.stdout)
+            self.assertIn("v20 schema, 73 entity hashes and all entity counts match", check.stdout)
         self.assertEqual({p.suffix for p in folder.iterdir()} & {".gii", ".bin", ".vtk", ".stl"}, set())
         images = self.worker.run("export", dict(self.args, request=request, out=str(self.tmp / "same images"),
                                                 images_only=True))
@@ -381,12 +381,14 @@ class WorkerTests(unittest.TestCase):
         image_plan = json.loads((Path(images["folder"]) / "plan.json").read_text())
         for key in ("images", "overlays", "targets", "grids", "selection"):
             self.assertEqual(raw[key], image_plan[key], key)
-        project = v21._load_plan(folder)
-        with closing(v21._open_readonly(folder / v21.DRAFT)) as db:
+        project = v20._load_plan(folder)
+        with closing(v20._open_readonly(folder / v20.DRAFT)) as db:
             rows = db.execute("SELECT * FROM ZRECONSTRUCTION ORDER BY Z_PK")
             for row, meta in zip(rows, project.reconstructions, strict=True):
-                self.assertEqual((row["ZNAME"], row["Z_ENT"], row["ZTYPE"]), (meta["name"], 48, 2))
-                self.assertEqual(row["ZSHOULDBLEND"], int(meta["kind"] != "skin"))
+                self.assertEqual((row["ZNAME"], row["Z_ENT"], row["ZTYPE"]), (meta["name"], 47, 2))
+                self.assertIsNotNone(row["ZBOX1"])
+                self.assertEqual((row["ZTHRESHOLDMIN1"], row["ZTHRESHOLDMAX1"]), (0.0, 0.0))
+                self.assertIsNotNone(row["ZMESH"])
                 self.assertTrue(meta["sources"].items() <= raw["sources"].items())
                 self.assertIn(self.load["t1_sha256"], meta["sources"].values())
                 verts, faces, normals = decode_rrmesh(self, row["ZMESH"], meta, project.world)
@@ -424,12 +426,13 @@ class WorkerTests(unittest.TestCase):
                 lut = plistlib.loads(row["ZLOOKUPTABLE"])["$objects"]
                 expected = "atlas" if overlay["kind"] == "atlas" else "hot"
                 self.assertEqual(lut[lut[1]["com.rogue-research.uuid"].data], f"com.rogue-research.{expected}Lut")
-                np.testing.assert_array_equal(v21._read_transform(row["ZCACHEDWORLDTRANSFORM"]), project.world)
-                np.testing.assert_array_equal(v21._read_transform(row["ZREGISTRATIONTRANSFORM"]), np.eye(4))
+                np.testing.assert_array_equal(v20._read_transform(row["ZCACHEDWORLDTRANSFORM"]), project.world)
+                np.testing.assert_array_equal(v20._read_transform(row["ZREGISTRATIONTRANSFORM"]), np.eye(4))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM ZSCENE").fetchone()[0], 38)
+            table_count = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
         transfer = audit.check_transfer(folder)
         self.assertEqual((transfer["tables_checked"], transfer["resolved_files"], transfer["reconstructions"]),
-                         (64, 5, 3))
+                         (table_count, 5, 3))
         self.assertEqual((transfer["overlays"], transfer["rois"], transfer["grid_nodes"]), (4, 2, 9))
         self.assertEqual(transfer["archive_sha256"], plan.sha(Path(report["zip"])))
         self.assertFalse((folder / "LOCAL-DRAFT.bsproj").exists())

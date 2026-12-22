@@ -113,7 +113,7 @@ def run(study, args, marks):
     from PIL import ImageTk
 
     root = tk.Tk()
-    root.title(f"Speech mapping   /   sub-{study.subject}   /   Brainsight 2.6b research draft")
+    root.title(f"Speech mapping   /   sub-{study.subject}   /   Brainsight 2.5 research draft")
     root.minsize(1000, 680)
     root.geometry(
         f"{min(1370, root.winfo_screenwidth() - 40)}x{min(885, root.winfo_screenheight() - 80)}"

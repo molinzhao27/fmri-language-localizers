@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import brainsight_cortex as cortex
 import brainsight_plan as bp
-import brainsight_v21 as v21
+import brainsight_v20 as v20
 import nibabel as nib
 import numpy as np
 from brainsight_demo import _save_gifti_surface
@@ -209,7 +209,7 @@ class PlanningTests(unittest.TestCase):
                           (second, 7., True), (first, 3.1, True)])
         self.assertEqual(len(raw["targets"]), 2)
         self.assertEqual([o["kind"] for o in raw["overlays"]], ["atlas", "z", "roi", "z", "roi", "z", "z"])
-        checked = v21._load_plan(out)
+        checked = v20._load_plan(out)
         extra, other = checked.overlays[-2:]
         self.assertTrue(extra.name.startswith("extra_01_"))
         self.assertTrue(other.name.startswith("extra_02_"))
@@ -229,7 +229,7 @@ class PlanningTests(unittest.TestCase):
         raw = json.loads((out / "plan.json").read_text())
         self.assertEqual([m["key"] for m in raw["maps"]], [bp.DEFAULT_MAP, strong, weak])
         self.assertEqual([m["threshold"] for m in raw["maps"]], [8., 5., 3.1])
-        self.assertEqual([o.kind for o in v21._load_plan(out).overlays], ["atlas", "roi", "z"])
+        self.assertEqual([o.kind for o in v20._load_plan(out).overlays], ["atlas", "roi", "z"])
         review = raw["maps"][-1]
         self.assertIs(review["extra"], True)
         file = review["review_file"]
@@ -237,16 +237,16 @@ class PlanningTests(unittest.TestCase):
         np.testing.assert_array_equal(nib.load(out / file).dataobj, s.volume(weak).data)
         self.assertTrue(any(weak in w and file in w and "without a live overlay" in w for w in raw["warnings"]))
 
-    @unittest.skipUnless(sys.platform == "darwin" and v21.TEMPLATE.is_file() and shutil.which("swift"),
-                         "requires the Mac v21 template and Swift")
+    @unittest.skipUnless(sys.platform == "darwin" and v20.TEMPLATE.is_file() and shutil.which("swift"),
+                         "requires the Mac v20 template and Swift")
     def test_review_only_targets_identify_the_first_live_extra_in_native_draft(self):
         first, second = self.add_contrast("first"), self.add_contrast("second")
         s = self.study()
         item = s.draft("L-precentral", 8., size=1, allow_below_threshold=True)
         out = bp.export(s, [item], [], self.root / "native-review", extra_overlays=[first, second])
-        self.assertEqual(v21.validate(out)["overlays"], 3)
+        self.assertEqual(v20.validate(out)["overlays"], 3)
         raw = json.loads((out / "plan.json").read_text())
-        with closing(v21._open_readonly(out / v21.DRAFT)) as db:
+        with closing(v20._open_readonly(out / v20.DRAFT)) as db:
             visible = [name for name, in db.execute(
                 "SELECT d.ZNAME FROM ZDATASET d JOIN ZACTORPROPERTY p ON p.Z_PK=d.ZDEFAULTPROPERTY "
                 "WHERE d.ZTYPE=1 AND p.ZVISIBILITY=1")]
@@ -423,7 +423,7 @@ class PlanningTests(unittest.TestCase):
     def test_all_publication_failures_clean_the_private_draft(self):
         s = self.study()
         item = s.draft("L-precentral", 3.1, size=1)
-        for name in ("brainsight_plan._write", "brainsight_v21.build", "brainsight_plan.write_checksums",
+        for name in ("brainsight_plan._write", "brainsight_v20.build", "brainsight_plan.write_checksums",
                      "brainsight_plan.package"):
             out = self.root / name
             with self.subTest(step=name), patch(name, side_effect=RuntimeError("interrupted")):
@@ -500,7 +500,7 @@ class PlanningTests(unittest.TestCase):
                 item = s.draft("L-precentral", threshold, size=1, allow_below_threshold=threshold > s.maximum)
                 out = bp.export(s, [item], [], self.root / label, native=False)
                 raw = json.loads((out / "plan.json").read_text())
-                checked = v21._load_plan(out)
+                checked = v20._load_plan(out)
                 self.assertEqual(raw["maps"][0]["threshold"], threshold)
                 stats = [o for o in checked.overlays if o.kind == "z"]
                 if threshold > s.maximum:
@@ -513,7 +513,7 @@ class PlanningTests(unittest.TestCase):
                     raw["maps"][0]["threshold"] = s.maximum
                     (out / "plan.json").write_text(json.dumps(raw))
                     with self.assertRaisesRegex(ValueError, "Invalid below-threshold review map"):
-                        v21._load_plan(out)
+                        v20._load_plan(out)
                 else:
                     stat, = stats
                     self.assertEqual(stat.high, s.maximum)
@@ -568,7 +568,7 @@ class PlanningTests(unittest.TestCase):
         item = s.draft("L-precentral", 3.1, size=1)
         self.assertLess(np.linalg.norm(reference - item["ras"]), 1.)
         out = bp.export(s, [item], [], self.root / "oblique", False)
-        proj = v21._load_plan(out)
+        proj = v20._load_plan(out)
         np.testing.assert_allclose(proj.targets["DRAFT_01_L-precentral"], item["ras"])
         raw = json.loads((out / "plan.json").read_text())
         self.assertTrue(raw["resampled"])
@@ -577,14 +577,14 @@ class PlanningTests(unittest.TestCase):
         native = self.root / "oblique_native"
         native.mkdir()
         meshes = bp._write(s, [item], [], native, native=True)
-        draft = v21._load_plan(native.resolve())
+        draft = v20._load_plan(native.resolve())
         self.assertEqual([r["name"] for r in draft.reconstructions], ["FreeSurfer Midthickness", "FreeSurfer Pial"])
         np.testing.assert_array_equal(draft.world, proj.world)
         for mesh, meta, kind in zip(meshes, draft.reconstructions, expected, strict=True):
-            archive = v21._mesh_archive(mesh, draft)
-            v21._check_embedded_mesh(archive, meta, draft)
+            archive = v20._mesh_archive(mesh, draft)
+            v20._check_embedded_mesh(archive, meta, draft)
             objects = plistlib.loads(archive)["$objects"]
-            points = np.frombuffer(objects[objects[1]["points"].data], "<f8").reshape(-1, 3)
+            points = np.frombuffer(objects[objects[1]["points"].data]["NS.data"], "<f8").reshape(-1, 3)
             # Explicitly undo the internal right/anterior origin, independent of the writer.
             ijk = points.copy()
             ijk[:, :2] = np.array(s.ref.shape[:2]) - 1 - points[:, :2]

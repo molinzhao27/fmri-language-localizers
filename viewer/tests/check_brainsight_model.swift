@@ -1,4 +1,4 @@
-// Independent, read-only check against the installed Brainsight 2.6b Core Data model.
+// Independent, read-only check against the installed Brainsight 2.5 Core Data model.
 import CoreData
 
 // The app's custom transformer is unavailable outside its process. Fail if
@@ -13,12 +13,12 @@ ValueTransformer.setValueTransformer(CountOnlyTransformer(),
     forName: NSValueTransformerName("RRSecureUnarchiveFromDataTransformer"))
 
 guard CommandLine.arguments.count == 3 else {
-    fatalError("Pass the Brainsight 2.6b .app path and draft folder")
+    fatalError("Pass the Brainsight 2.5 .app path and draft folder")
 }
 let modelPath = URL(fileURLWithPath: CommandLine.arguments[1])
-    .appendingPathComponent("Contents/Resources/BSProjectDocument.momd/BSProjectDocument21.mom")
-guard let model = NSManagedObjectModel(contentsOf: modelPath), model.entities.count == 74 else {
-    fatalError("Expected the 74-entity Brainsight v21 model")
+    .appendingPathComponent("Contents/Resources/BSProjectDocument.momd/BSProjectDocument20.mom")
+guard let model = NSManagedObjectModel(contentsOf: modelPath), model.entities.count == 73 else {
+    fatalError("Expected the 73-entity Brainsight v20 model")
 }
 let folder = URL(fileURLWithPath: CommandLine.arguments[2])
 let url = folder.appendingPathComponent("DRAFT.bsproj")
@@ -28,14 +28,16 @@ let metadata = try NSPersistentStoreCoordinator.metadataForPersistentStore(
     ofType: NSSQLiteStoreType, at: url, options: options)
 let coord = NSPersistentStoreCoordinator(managedObjectModel: model)
 guard model.isConfiguration(withName: nil, compatibleWithStoreMetadata: metadata),
-      metadata["com.rogue-research.xcdatamodel-version"] as? Int == 21,
-      metadata[NSStoreModelVersionIdentifiersKey] as? [String] == ["BSProjectDocument21"],
+      metadata["com.rogue-research.xcdatamodel-version"] as? Int == 20,
+      metadata[NSStoreModelVersionIdentifiersKey] as? [String] == ["BSProjectDocument20"],
       metadata[NSStoreModelVersionHashesKey] as? [String: Data] == model.entityVersionHashesByName else {
-    fatalError("Incompatible Brainsight v21 metadata or entity hashes")
+    fatalError("Incompatible Brainsight v20 metadata or entity hashes")
 }
 if #available(macOS 14, *) {
-    guard metadata["NSStoreModelVersionChecksumKey"] as? String == model.versionChecksum else {
-        fatalError("Incompatible Brainsight v21 version checksum")
+    if let rawChecksum = metadata["NSStoreModelVersionChecksumKey"] {
+        guard let checksum = rawChecksum as? String, checksum == model.versionChecksum else {
+            fatalError("Incompatible Brainsight v20 version checksum")
+        }
     }
 }
 
@@ -106,18 +108,22 @@ for name in expected.keys.sorted() {
 try checkCount("Overlay", users, NSPredicate(format: "type == 1 AND registrationType == 1"))
 try checkCount("Overlay", rois, NSPredicate(format: "type == 4 AND registrationType == 0 AND segmentation != nil"))
 try checkCount("PaintSegmentation", rois, NSPredicate(format: "type == 3 AND maskOverlay != nil"))
+try checkCount("DataSetProperty", 1 + users + 2 * rois, NSPredicate(
+    format: "showVectors == 0 AND vectorKernelStride == 8 AND vectorScaleFactor == 1.0 AND vectorShape == 2"))
 try checkCount("TransientSurface", 0)
 try checkCount("SurfaceProperty", surfaces.count, NSPredicate(format: "defaultSurface != nil AND stageGroup == nil"))
 let families = 7 + surfaces.count
+try checkCount("Scene", 21 + 3 * surfaces.count + 4 * rois, NSPredicate(
+    format: "rectanglesOperation == 0 AND rectanglesUseAutoRange == YES AND rectanglesLookupTable != nil"))
 try checkCount("Scene", 3 * families, NSPredicate(
-    format: "hasAnatomical == YES AND hasAllUserOverlays == YES AND hasAllPaintSegmentations == YES " +
+    format: "hasAnatomical == YES AND hasAllUserOverlays == YES AND hasSomeMaskOverlays == NO " +
             "AND dataSetsWeak.@count == %d AND dataSetsStrong.@count == 0",
     1 + users + rois))
 try checkCount("Scene", 3 * surfaces.count, NSPredicate(
-    format: "interfaceGroup == %@ AND dimension == 3 AND hasAllMotorMaps == YES AND reconstructionsStrong.@count == 1",
+    format: "interfaceGroup == %@ AND dimension == 3 AND reconstructionsStrong.@count == 1",
     "scene.interfacegroup.Reconstructions"))
 try checkCount("Scene", 4 * rois, NSPredicate(
-    format: "hasSomeMaskOverlays == YES AND hasAllUserOverlays == NO AND hasAllPaintSegmentations == NO " +
+    format: "hasSomeMaskOverlays == YES AND hasAllUserOverlays == NO " +
             "AND dataSetsWeak.@count == 1 AND dataSetsStrong.@count == 2"))
 try checkCount("Scene", families, NSPredicate(
     format: "hasAllTargets == YES AND targetsWeak.@count == %d", actors))
@@ -125,8 +131,9 @@ try checkCount("Scene", families, NSPredicate(
     format: "hasAllSubjectLandmarks == YES AND landmarksWeak.@count == %d", plan.landmarks.count))
 for surface in surfaces {
     try checkCount("Isosurface", 1, NSPredicate(
-        format: "name == %@ AND type == 2 AND shouldBlend == %@ AND dataSet == nil AND defaultProperty != nil",
-        surface.name, NSNumber(value: surface.should_blend)))
+        format: "name == %@ AND type == 2 AND dataSet == nil AND defaultProperty != nil " +
+                "AND box != nil AND thresholdMin == 0 AND thresholdMax == 0",
+        surface.name))
 }
 print("User overlays", users, "companion masks", rois)
-print("v21 schema, 74 entity hashes and all entity counts match")
+print("v20 schema, 73 entity hashes and all entity counts match")

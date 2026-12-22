@@ -86,7 +86,7 @@ private func checkNativeExport(_ project: ExportResponse, matching imagesOnly: E
     let draft = folder.appendingPathComponent("DRAFT.bsproj")
     let file = try draft.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
     try expect(project.hasBsproj && file.isRegularFile == true && (file.fileSize ?? 0) > 0,
-               "Missing or empty Brainsight 2.6b draft")
+               "Missing or empty Brainsight 2.5 draft")
     let data = try Data(contentsOf: folder.appendingPathComponent("plan.json"))
     let plan = try JSONDecoder().decode(ExportedPlan.self, from: data)
     try expect(plan.targets == imagesOnly.targets && plan.grids == imagesOnly.grids &&
@@ -403,9 +403,9 @@ func checkIntegration(_ root: URL) async throws {
         let project = try await bridge.exportProject(study, payload: payload, out: root.appendingPathComponent("native"), imagesOnly: false)
         try checkNativeExport(project, matching: plan, landmarks: payload.landmarks)
         native = project
-        print("Brainsight 2.6b draft and three embedded demo reconstructions passed")
+        print("Brainsight 2.5 draft and three embedded demo reconstructions passed")
     } else {
-        print("Brainsight 2.6b native export unavailable (v21) · verified images-only fallback")
+        print("Brainsight 2.5 native export unavailable (v20) · verified images-only fallback")
     }
     // Export while this study's cache still holds the request file. Checked with the other extra map assertions below.
     let all = try await bridge.exportProject(study, payload: everything, out: root.appendingPathComponent("all-overlays"), imagesOnly: true)
@@ -602,7 +602,7 @@ private func checkLiveGyrusAlignment(_ state: AppState, bridge: EngineBridge, st
         let file = try folder.appendingPathComponent("DRAFT.bsproj").resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         try expect(result.hasBsproj && file.isRegularFile == true && (file.fileSize ?? 0) > 0, "Missing or empty gyrus point draft")
     }
-    print("Gyrus point export ·", native ? "Brainsight 2.6b draft" : "images only",
+    print("Gyrus point export ·", native ? "Brainsight 2.5 draft" : "images only",
           "· plan.json keeps gyrus mode, the reviewed angle and \(sentences.count) prefixed alignment or contact warnings")
 
     // The engine fits the handle again at export and refuses an angle or a vertex that nobody reviewed.

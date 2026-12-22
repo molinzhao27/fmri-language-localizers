@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare research drafts from native-space fMRIPrep and firstlevel outputs.
 
-The Brainsight 2.6b writer takes native scanner RAS+ coordinates and a
+The Brainsight 2.5 writer takes native scanner RAS+ coordinates and a
 1 mm working grid. Image-only bundles need no vendor installation.
 """
 
@@ -29,7 +29,7 @@ from scipy import ndimage as ndi
 
 import brainsight_sources as src
 from brainsight_catalog import THRESHOLD as DEFAULT_THRESHOLD
-from brainsight_v21 import GRID_ATOL
+from brainsight_v20 import GRID_ATOL
 from brainsight_trajectory import (
     DISK_WARNING, CorticalEnvelope, _compute_depth_mm, _wrap_degrees,
     axes_from_normal as trajectory_axes, brain_normal, curved_grid_nodes,
@@ -949,7 +949,7 @@ def export(study, items, landmarks, out, *, native=True, extra_overlays=(), incl
     try:
         meshes = _write(study, items, landmarks, out, native, extras=extras)
         if native:
-            from brainsight_v21 import build
+            from brainsight_v20 import build
             build(out, meshes=meshes)
             require((out / "DRAFT.bsproj").is_file(), "Native writer did not produce DRAFT.bsproj")
         write_checksums(out)
@@ -973,7 +973,7 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
     if extended:
         review = ("Auto-oriented scalp-normal trajectories and curved grids are research drafts.\n"
                   "A brain_normal fallback has no measured scalp contact. Verify each coil pose,\n"
-                  "twist and accessibility in Brainsight 2.6b before stimulation.\n"
+                  "twist and accessibility in Brainsight 2.5 before stimulation.\n"
                   "No stimulation parameters are supplied.")
     else:
         review = "No coil position, orientation, stimulation parameters, or causal conclusion is supplied."
@@ -1223,8 +1223,8 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
     meshes = []
     if native:
         from brainsight_cortex import export_reconstructions
-        from brainsight_v21 import reconstruction_metadata
-        # v21 enables the first live functional map, even when every target is review-only.
+        from brainsight_v20 import reconstruction_metadata
+        # v20 enables the first live functional map, even when every target is review-only.
         primary = next((o["name"] for o in plan["overlays"] if o["kind"] in ("z", "r")), "")
         extra_note = "Extra overlays start unchecked"
         if primary.startswith("extra_"):
@@ -1268,23 +1268,25 @@ def _write(study, items, landmarks, out, native=False, *, extras=()):
 unavailable, open a copy of DRAFT.bsproj and locate the images manually.
 Relink images by exact filename if prompted. Check plan.json image hashes.
 Embedded reconstructions in this bundle — {embedded}.
-In Targets or Session Perform, enable Blend in overlays. FreeSurfer Midthickness
-is recommended for live functional overlays, especially projected resting-state
-r maps. Sampling at the CSF boundary on FreeSurfer Pial can give values near
-zero. Use FreeSurfer Pial for anatomical detail when available.
+Brainsight 2.5 (v20) embeds the surfaces without persisting shouldBlend in SQLite,
+so check surface/overlay display and enable Blend in overlays on the Brainsight 2.5
+navigator in Targets or Session Perform. FreeSurfer Midthickness is recommended for
+live functional overlays, especially projected resting-state r maps. Sampling at the
+CSF boundary on FreeSurfer Pial can give values near zero. Use FreeSurfer Pial for
+anatomical detail when available.
 The first available functional overlay starts enabled. Paint ROIs start hidden.
 {extra_note} in Brainsight's Overlays Inspector. Toggling
 them updates both 2D MRI slices and the 3D FreeSurfer Midthickness and
 FreeSurfer Pial surfaces when included and blending is enabled.
 The separate reconstruction viewer can start with overlays hidden.
 Brainsight samples volume overlays. Values can differ from the viewer's vertex data.
-When included, Skin is a separate scalp surface with blending off. Verify alignment before use."""
+When included, Skin is a separate scalp surface; check blending and verify alignment before use."""
     if study.lesion:
         instructions += """
 Lesion mask: lesion_mask.nii.gz is aligned to the exported T1w grid (and embedded
 as a Paint ROI when a native draft is included). Verify lesion boundaries in all
 three planes and check target/grid warnings in plan.json and distances in grid.tsv."""
-    (out / "READ-ME.txt").write_text(f"""RESEARCH DRAFT  |  {sub}  |  Brainsight 2.6b
+    (out / "READ-ME.txt").write_text(f"""RESEARCH DRAFT  |  {sub}  |  Brainsight 2.5
 Keep this folder together. T1 includes the face. Transfer only on approved systems.
 {instructions}
 Compare left/right and anatomical features at multiple slices with the source MRI.

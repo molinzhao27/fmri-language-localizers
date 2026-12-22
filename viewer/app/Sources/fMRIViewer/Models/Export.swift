@@ -11,8 +11,8 @@ extension AppState {
     }
 
     var exportMode: String {
-        guard let loaded, loaded.hasV21Template else { return "Images only · No Brainsight 2.6b template" }
-        if loaded.nativeExport { return "Brainsight 2.6b draft and images" }
+        guard let loaded, loaded.hasV20Template else { return "Images only · No Brainsight 2.5 template" }
+        if loaded.nativeExport { return "Brainsight 2.5 draft and images" }
         return loaded.canBuildNative == false ? "Images only · Swift unavailable" : "Images only · Native export unavailable"
     }
 
@@ -192,7 +192,7 @@ extension AppState {
         if result.hasBsproj == expectsDraft { return nil }
         let mismatch = imagesOnly
             ? "Images only was requested, but the engine also reported a Brainsight draft (DRAFT.bsproj)."
-            : "A Brainsight 2.6b draft was requested, but the engine reported no DRAFT.bsproj."
+            : "A Brainsight 2.5 draft was requested, but the engine reported no DRAFT.bsproj."
         return mismatch + " The targets still count as unexported. Check or delete the folder before using it: \(result.folder)"
     }
 

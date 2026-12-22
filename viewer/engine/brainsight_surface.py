@@ -43,7 +43,7 @@ from brainsight_sources import (
     find_surface_file as _find_surface_file, find_rest_seeds as _find_rest_seeds,
     find_surface_task_maps as _find_surface_task_maps,
 )
-from brainsight_v21 import TEMPLATE as V21_TEMPLATE
+from brainsight_v20 import TEMPLATE as V20_TEMPLATE
 from brainsight_trajectory import _compute_depth_mm as _compute_depth_mm
 
 CONTRAST_TOKEN_LABELS = {
@@ -73,8 +73,8 @@ RADIOLOGICAL_VIEWS = (
 )
 
 
-def _has_v21_template() -> bool:
-    return bool(V21_TEMPLATE.is_file())
+def _has_v20_template() -> bool:
+    return bool(V20_TEMPLATE.is_file())
 
 
 def _human_task_label(task_id: str) -> str:
@@ -101,8 +101,8 @@ def _pretty_phrase(text: str) -> str:
 
 
 def _capabilities():
-    template = _has_v21_template()
-    return {"has_v21_template": template, "can_build_native": bool(
+    template = _has_v20_template()
+    return {"has_v20_template": template, "can_build_native": bool(
         template and sys.platform == "darwin" and shutil.which("swift"))}
 
 

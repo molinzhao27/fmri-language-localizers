@@ -546,7 +546,7 @@ private struct ExportResultSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(result.hasBsproj ? "Exported Brainsight 2.6b draft (.bsproj)" : "Exported images only")
+            Text(result.hasBsproj ? "Exported Brainsight 2.5 draft (.bsproj)" : "Exported images only")
                 .font(.headline)
             let summary = result.summary
             Text(AppState.resultSummaryText(summary))

@@ -109,7 +109,7 @@ private func checkSkinPinAndZoom() throws {
     state.loaded = try JSONDecoder().decode(LoadResponse.self, from: Data("""
     {"subject":"SKIN","t1_sha256":"hash","t1_shape":[192,244,232],
      "affine":[[1,0,0,-96],[0,1,0,-114],[0,0,1,-112],[0,0,0,1]],"center_ras":[0,0,0],"meshes":{},
-     "tasks":[],"has_v21_template":false}
+     "tasks":[],"has_v20_template":false}
     """.utf8))
     state.meshes = meshes
     state.setTMSMode(true)

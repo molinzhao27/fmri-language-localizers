@@ -1,4 +1,4 @@
-"""Write a native, offline Brainsight 2.6b research draft from plan.json.
+"""Write a native, offline Brainsight 2.5 research draft from plan.json.
 
 Only the schema and model metadata come from the local MNI template. All
 coordinates, actors, scenes and relationships belong to the supplied plan.
@@ -31,7 +31,7 @@ from scipy.sparse.csgraph import connected_components
 
 
 TEMPLATE = Path('/Library/Application Support/Rogue Research/Brainsight/'
-                'ProjectTemplates/MNIICBM152-v21.bsproj')
+                'ProjectTemplates/MNIICBM152-v20.bsproj')
 DRAFT = 'DRAFT.bsproj'
 GRID_ATOL = 1e-6
 ATOL = 1e-4  # mm for image alignment and coordinate comparisons
@@ -116,8 +116,16 @@ def _archive(*objects):
 
 
 def _transform_record(class_index, data_index):
-    return {'$class': plistlib.UID(class_index), 'com.rogue-research.version': 3,
-            'transformData': plistlib.UID(data_index), 'hasExplicitAngles': False}
+    return {
+        '$class': plistlib.UID(class_index),
+        'com.rogue-research.version': 2,
+        'com.rogue-research.byteOrderIsLittleEndian': True,
+        'needsEstimation': True,
+        'angleX': 0.0,
+        'angleY': 0.0,
+        'angleZ': 0.0,
+        'transformData': plistlib.UID(data_index),
+    }
 
 
 def _matrix_bytes(matrix):
@@ -147,8 +155,10 @@ def _objects(value, name, count):
 
 def _read_transform(value):
     objects = _objects(value, 'RRTransform', 4)
-    _require(objects[1] == _transform_record(3, 2) and objects[1]['hasExplicitAngles'] is False
-             and isinstance(objects[2], bytes) and len(objects[2]) == 128, 'Invalid RRTransform v3')
+    _require(objects[1] == _transform_record(3, 2)
+             and objects[1]['com.rogue-research.byteOrderIsLittleEndian'] is True
+             and objects[1]['needsEstimation'] is True
+             and isinstance(objects[2], bytes) and len(objects[2]) == 128, 'Invalid RRTransform v2')
     matrix = np.frombuffer(objects[2], dtype='<f8').reshape(4, 4)
     _matrix_bytes(matrix)
     return matrix
@@ -186,7 +196,7 @@ def _builtin_lut(name):
 
 
 def _single_colour_lut(rgb, name, identifier=None):
-    # Matches the v21 single-colour LUT used by the template's overlays/paint.
+    # Matches the v20 single-colour LUT used by the template's overlays/paint.
     return _archive(
         {'$class': plistlib.UID(11), 'com.rogue-research.version': 3,
          'com.rogue-research.interpolationType': 0, 'com.rogue-research.numberOfPointsInLUT': 256,
@@ -208,8 +218,18 @@ def _box(shape):
                     _transform_record(4, 3), _matrix_bytes(np.eye(4)), _class('RRTransform'), _class('RRBox'))
 
 
+def _surface_box(shape):
+    # Matches MNIICBM152-v20.bsproj's Isosurface.ZBOX1 bounds [0.0, n - 1.0].
+    bounds = {f'min{axis}': 0.0 for axis in 'XYZ'}
+    bounds.update({f'max{axis}': float(n) - 1.0 for axis, n in zip('XYZ', shape)})
+    return _archive({'$class': plistlib.UID(5), 'com.rogue-research.version': 1,
+                     **bounds, 'transform': plistlib.UID(2)},
+                    _transform_record(4, 3), _matrix_bytes(np.eye(4)), _class('RRTransform'), _class('RRBox'))
+
+
 def _grid_record(shape):
-    return {'$class': plistlib.UID(7), 'com.rogue-research.version': 5, 'revisionCount': 1,
+    return {'$class': plistlib.UID(7), 'com.rogue-research.version': 4,
+            'com.rogue-research.byteOrderIsLittleEndian': True, 'revisionCount': 1,
             **{f'size{axis}': n for axis, n in zip('XYZ', shape)}, 'sizeT': 1,
             'spacingX': 1.0, 'spacingY': 1.0, 'spacingZ': 1.0, 'spacingT': 1.0, 'originT': 0.0,
             'scalarType': 3, 'scalarsPerVoxel': 1, 'worldTransform': plistlib.UID(2),
@@ -349,12 +369,17 @@ def _buffer_digest(buffers):
 
 
 def _mesh_record(wide):
-    return {'$class': plistlib.UID(6), 'com.rogue-research.version': 6,
-            'points': plistlib.UID(2), 'connectivity': plistlib.UID(3),
-            'offsets': plistlib.UID(4), 'normals': plistlib.UID(5),
+    return {'$class': plistlib.UID(7), 'com.rogue-research.version': 5,
+            'com.rogue-research.byteOrderIsLittleEndian': True,
+            'points': plistlib.UID(2), 'connectivity': plistlib.UID(4),
+            'offsets': plistlib.UID(5), 'normals': plistlib.UID(6),
             'parametricUVs': plistlib.UID(0), 'cartesianUVs': plistlib.UID(0),
             'vertexValues': plistlib.UID(0), 'scalarType': 3, 'scalarsPerPoint': 3,
-            'is64Bit': wide, 'isCopyProtected': False}
+            'is64Bit': wide}
+
+
+def _mutable_data(raw_bytes, class_index):
+    return {'$class': plistlib.UID(class_index), 'NS.data': raw_bytes}
 
 
 def _mesh_buffers(mesh, world):
@@ -373,7 +398,16 @@ def _mesh_buffers(mesh, world):
 def _mesh_archive(mesh, plan):
     buffers = _mesh_buffers(mesh, plan.world)
     _check_bounds(buffers[0], plan.shape, mesh.name)
-    return _archive(_mesh_record(buffers[1].itemsize == 8), *(b.tobytes() for b in buffers), _class('RRMesh'))
+    points, connectivity, offsets, normals = (b.tobytes() for b in buffers)
+    return _archive(
+        _mesh_record(buffers[1].itemsize == 8),
+        _mutable_data(points, 3),
+        _class('NSMutableData', 'NSData'),
+        _mutable_data(connectivity, 3),
+        _mutable_data(offsets, 3),
+        _mutable_data(normals, 3),
+        _class('RRMesh'),
+    )
 
 
 def _check_bounds(points, shape, name):
@@ -385,20 +419,32 @@ def _check_bounds(points, shape, name):
 
 def _check_embedded_mesh(value, meta, plan):
     name = meta['name']
-    objects = _objects(value, 'RRMesh', 7)
+    objects = _objects(value, 'RRMesh', 8)
     n, f = meta['vertex_count'], meta['face_count']
     wide = 3 * f > INT32_MAX
     header = objects[1]
-    _require(header == _mesh_record(wide) and header['is64Bit'] is wide and header['isCopyProtected'] is False,
-             f'{name}: invalid RRMesh v6 fields or nonempty vertex values')
+    _require(header == _mesh_record(wide)
+             and header['com.rogue-research.byteOrderIsLittleEndian'] is True
+             and header['is64Bit'] is wide,
+             f'{name}: invalid RRMesh v5 fields or nonempty vertex values')
+    _require(objects[3] == _class('NSMutableData', 'NSData'),
+             f'{name}: invalid RRMesh NSMutableData class')
+    wrappers = [objects[2], objects[4], objects[5], objects[6]]
     index_type = np.dtype('<i8' if wide else '<i4')
     lengths = [24 * n, index_type.itemsize * 3 * f, index_type.itemsize * (f + 1), 24 * n]
-    _require(all(isinstance(data, bytes) and len(data) == size for data, size in zip(objects[2:6], lengths)),
-             f'{name}: incorrect RRMesh vertex or face count')
-    points = np.frombuffer(objects[2], '<f8').reshape(n, 3)
-    faces = np.frombuffer(objects[3], index_type).reshape(f, 3)
-    offsets = np.frombuffer(objects[4], index_type)
-    normals = np.frombuffer(objects[5], '<f8').reshape(n, 3)
+    raw = []
+    for wrapper, size in zip(wrappers, lengths):
+        _require(isinstance(wrapper, dict)
+                 and set(wrapper.keys()) == {'$class', 'NS.data'}
+                 and wrapper['$class'] == plistlib.UID(3)
+                 and isinstance(wrapper['NS.data'], bytes)
+                 and len(wrapper['NS.data']) == size,
+                 f'{name}: incorrect RRMesh vertex or face count')
+        raw.append(wrapper['NS.data'])
+    points = np.frombuffer(raw[0], '<f8').reshape(n, 3)
+    faces = np.frombuffer(raw[1], index_type).reshape(f, 3)
+    offsets = np.frombuffer(raw[2], index_type)
+    normals = np.frombuffer(raw[3], '<f8').reshape(n, 3)
     _require(offsets[0] == 0 and offsets[-1] == 3 * f and np.all(np.diff(offsets) == 3),
              f'{name}: bad RRMesh triangle strip offsets')
     _check_bounds(points, plan.shape, name)
@@ -408,7 +454,7 @@ def _check_embedded_mesh(value, meta, plan):
     _require(np.allclose(bounds, meta['bounds_ras_mm'], rtol=0., atol=GRID_ATOL), f'{name}: mesh bounds mismatch')
     _require(geometry_sha256(verts, faces, normals @ plan.world[:3, :3].T) == meta['geometry_sha256'],
              f'{name}: geometry_sha256 mismatch')
-    _require(_buffer_digest(objects[2:6]) == meta['rrmesh_sha256'], f'{name}: RRMesh buffer hash mismatch')
+    _require(_buffer_digest(raw) == meta['rrmesh_sha256'], f'{name}: RRMesh buffer hash mismatch')
 
 
 # Create or verify macOS file bookmarks via Swift Foundation.
@@ -831,14 +877,13 @@ def _load_plan(folder):
                 target_axes, _scalar_type(data), _reconstructions(raw), frozenset(scanner_sforms))
 
 
-# Fingerprints of the installed BSProjectDocument21 model and schema. Validation
+# Fingerprints of the installed BSProjectDocument20 model and schema. Validation
 # works on a transferred bundle even if no vendor template is installed there.
-MODEL_CHECKSUM = 'lTRFJxeIhYIzoxWhRk3pRxibMxBdnWnapcC/H65wxr8='
-MODEL_DIGEST = 'jp6PWZXuYDDTVaLlyPs4LcC26JnEVEK6FPWvS4QOQN2LVssQJ7WsvaiUHbDIDS06Kd7kcJKMLxF3TZRV4fXgEg=='
-ENTITY_HASHES = '667b876eb9f0246df694e9d788c0df25ed5fcc5a0de0ca3d45abd928003d5ffb'
-ENTITY_LAYOUT = '4cebe2f0f8da3c1120bd73dcbef309a7af503120e7967db9c9c6694b2181d8cf'
-SCHEMA_HASH = '23bf97795a617110327b57a81dc6dc8d0fa766079a34c95875609b1189a574b3'
-CACHE_HASH = '5a3e46c6f729d4f5eb555cb1f91de18235393c1efbad7e0b715793fce17c98d1'
+MODEL_CHECKSUM = 'FBoAOhdo3TX64q1TyrNcCx9WObbI0wvZ1XfCWpGWRR8='
+ENTITY_HASHES = '00648a0f1fbd101f1e295de0f9e48589167bde3710d5bb6f7f0ea4be358308cf'
+ENTITY_LAYOUT = '8e8b9a81eeb8b3694d97dde506e850a3c7500aa579d6c753bc8b5a804d158b7f'
+SCHEMA_HASH = '3d584a29ae46e0d9d2ab967392c38d53992c462dfba42254fe37486def28c2c9'
+CACHE_HASH = '0b97f85e0ef0202dd4861b87e11950ebd7d7696e5f5e08a83bd1eee12e010ffb'
 VERSION_KEY = 'com.rogue-research.xcdatamodel-version'
 BUILD_KEY = 'com.rogue-research.CFBundleVersion'
 
@@ -851,29 +896,28 @@ def _metadata(db):
     records = db.execute('SELECT * FROM Z_METADATA').fetchall()
     _require(len(records) == 1 and records[0]['Z_VERSION'] == 1, 'Invalid Core Data store metadata')
     info = plistlib.loads(records[0]['Z_PLIST'])
-    _require(type(info.get(VERSION_KEY)) is int and info[VERSION_KEY] == 21 and
-             info.get('NSStoreModelVersionIdentifiers') == ['BSProjectDocument21'],
-             'Expected a Brainsight 2.6b v21 project')
+    _require(type(info.get(VERSION_KEY)) is int and info[VERSION_KEY] == 20 and
+             info.get('NSStoreModelVersionIdentifiers') == ['BSProjectDocument20'],
+             'Expected a Brainsight 2.5 v20 project')
     return records[0], info
 
 
 def _verify_model(db):
     schema = [tuple(r) for r in db.execute('SELECT type,name,sql FROM sqlite_master ORDER BY type,name')]
-    _require(_digest(schema) == SCHEMA_HASH, 'Unexpected Brainsight v21 SQLite schema')
+    _require(_digest(schema) == SCHEMA_HASH, 'Unexpected Brainsight v20 SQLite schema')
     layout = [tuple(r) for r in db.execute('SELECT Z_ENT,Z_NAME,Z_SUPER FROM Z_PRIMARYKEY ORDER BY Z_ENT')]
-    _require(len(layout) == 74 and _digest(layout) == ENTITY_LAYOUT, 'Invalid v21 entity definitions')
+    _require(len(layout) == 73 and _digest(layout) == ENTITY_LAYOUT, 'Invalid v20 entity definitions')
     cache = db.execute('SELECT Z_CONTENT FROM Z_MODELCACHE').fetchall()
     _require(len(cache) == 1 and hashlib.sha256(cache[0][0]).hexdigest() == CACHE_HASH,
-             'Unexpected Brainsight v21 model cache')
+             'Unexpected Brainsight v20 model cache')
     row, info = _metadata(db)
     hashes = info.get('NSStoreModelVersionHashes')
     _require(info.get('NSStoreType') == 'SQLite' and isinstance(info.get(BUILD_KEY), str)
-             and info.get('NSStoreModelVersionChecksumKey') == MODEL_CHECKSUM
-             and info.get('NSStoreModelVersionHashesDigest') == MODEL_DIGEST
+             and info.get('NSStoreModelVersionChecksumKey') in (None, MODEL_CHECKSUM)
              and info.get('NSStoreModelVersionHashesVersion') == 3
-             and isinstance(hashes, dict) and len(hashes) == 74
+             and isinstance(hashes, dict) and len(hashes) == 73
              and _digest(sorted((k, v.hex()) for k, v in hashes.items())) == ENTITY_HASHES,
-             'Incompatible Brainsight v21 model checksum or entity hashes')
+             'Incompatible Brainsight v20 model checksum or entity hashes')
     return row, info
 
 
@@ -939,8 +983,8 @@ class _Store:
                     LASTKNOWNDISPLAYNAME=path.name, BOOKMARK=bookmarks[path])
 
     def world_transform(self, entity, dataset, archive, *, scanner_sform):
-        # Brainsight 2.6b labels the (1, 1) pair NIfTI:S:Scanner.
-        return self.insert('WorldTransform', SOURCE=int(scanner_sform), TYPE=int(scanner_sform), DATASET=dataset,
+        # Brainsight 2.5 uses TYPE=1 for NIfTI:Scanner and TYPE=0 for World.
+        return self.insert('WorldTransform', TYPE=int(scanner_sform), DATASET=dataset,
                            **{'22_DATASET': self.entity(entity)}, TRANSFORM=archive,
                            REGISTRATIONOVERLAY=dataset if entity == 'Overlay' else None)
 
@@ -960,11 +1004,12 @@ def _scene_fields(view, variant='', *, isolation=False):
     group, dimension, slices, zoom = view
     return dict(DIMENSION=dimension, SLICES=slices, ZOOMGROUP=zoom, WASUSERCREATED=0,
                 INTERFACEGROUP='scene.interfacegroup.' + group,
-                HASANATOMICAL=1, HASALLUSEROVERLAYS=int(not isolation), HASALLPAINTSEGMENTATIONS=int(not isolation),
-                HASALLMOTORMAPS=int(dimension == 3 and not isolation), HASSOMEMASKOVERLAYS=int(isolation),
+                HASANATOMICAL=1, HASALLUSEROVERLAYS=int(not isolation),
+                HASSOMEMASKOVERLAYS=int(isolation),
                 HASALLSUBJECTLANDMARKS=int(variant == 'AllSubjectLandmarks'), HASALLTARGETS=int(variant == 'AllTargets'),
                 HASALLATLASSPACELANDMARKS=0, HASALLELECTRODES=0, HASALLONSETS=0, HASALLPLACEDCHAMBERS=0,
-                HASALLREFINEMENTLANDMARKS=0, HASALLSAMPLES=0, HASALLSCALINGLANDMARKS=0)
+                HASALLREFINEMENTLANDMARKS=0, HASALLSAMPLES=0, HASALLSCALINGLANDMARKS=0,
+                RECTANGLESOPERATION=0, RECTANGLESUSEAUTORANGE=1, RECTANGLESLOOKUPTABLE=_builtin_lut('jet'))
 
 
 def _write_scenes(store, anatomy, datasets, paints, reconstructions, landmarks, targets):
@@ -979,11 +1024,11 @@ def _write_scenes(store, anatomy, datasets, paints, reconstructions, landmarks, 
                                  **_scene_fields(view, variant))
             join('Z_22SCENESWEAK', datasets, scene)
             if reconstruction:
-                join('Z_45SCENESSTRONG', [reconstruction], scene)
+                join('Z_44SCENESSTRONG', [reconstruction], scene)
             if variant == 'AllSubjectLandmarks':
-                join('Z_34SCENESWEAK', landmarks, scene)
+                join('Z_33SCENESWEAK', landmarks, scene)
             if variant == 'AllTargets':
-                join('Z_63SCENESWEAK', targets, scene)
+                join('Z_62SCENESWEAK', targets, scene)
 
     for view, attrs in STOCK_VIEWS.items():
         ordinary('scene.' + view, attrs)
@@ -1007,7 +1052,8 @@ def _dataset_property(store, pk, entity, bounds, lut, *, visible=1, opacity=1., 
     store.actor('DataSetProperty', DEFAULTDATASET=pk, **{'22_DEFAULTDATASET': store.entity(entity)},
                 VISIBILITY=visible, OPACITY=opacity, USEMODIFIEDSTRUCTUREDGRID=0,
                 TRANSPARENTBELOWMIN=below, TRANSPARENTABOVEMAX=above,
-                THRESHOLDMIN=bounds[0], THRESHOLDMAX=bounds[1], LOOKUPTABLE=lut)
+                THRESHOLDMIN=bounds[0], THRESHOLDMAX=bounds[1], LOOKUPTABLE=lut,
+                SHOWVECTORS=0, VECTORKERNELSTRIDE=8, VECTORSCALEFACTOR=1.0, VECTORSHAPE=2)
 
 
 def _write_roi(store, overlay, anatomy, plan, layer, image_attrs):
@@ -1017,7 +1063,7 @@ def _write_roi(store, overlay, anatomy, plan, layer, image_attrs):
                        DATASET=anatomy, **{'22_DATASET': store.entity('Anatomical')}, MASKOVERLAY=mask_pk,
                        NAME=overlay.name, UUID=identifier, PAINTCOLOUR=_colour_archive(ROI_COLOUR),
                        THRESHOLDMIN=plan.window[0], THRESHOLDMAX=plan.window[1], BOX=_box(plan.shape),
-                       STRUCTUREDGRID1=_roi_grid(overlay.mask, plan.world))
+                       STRUCTUREDGRID=_roi_grid(overlay.mask, plan.world))
     _dataset_property(store, roi, 'PaintSegmentation', (0., 255.), _single_colour_lut(ROI_COLOUR, identifier),
                       visible=0, above=1)
     # Type 4 obtains transient image data through its inverse segmentation link.
@@ -1033,14 +1079,15 @@ def _write_roi(store, overlay, anatomy, plan, layer, image_attrs):
 def _write_surface(store, mesh, plan):
     identifier = _uuid()
     skin = mesh.kind == 'skin'
-    # Native type 2 is a persistent imported tissue. It has no source dataset,
-    # threshold, computation box, external file or editable marching-cubes path.
+    # Native type 2 is a persistent imported tissue. In v20 it requires BOX1
+    # and threshold bounds, and has no shouldBlend or closeAtBoxEdges column.
     pk = store.insert('Isosurface', NAME=mesh.name, UUID=identifier, CREATIONDATE=store.date,
-                      TYPE=2, ALGORITHMVERSION=0, SHOULDBLEND=int(not skin), CLOSEATBOXEDGES=0,
-                      KEEPONLYLARGEST=0, SMOOTHNESS1=.5, DEFAULTPROPERTY1=store.next_pk.get('ZACTORPROPERTY', 1),
+                      TYPE=2, ALGORITHMVERSION=0, KEEPONLYLARGEST=0, SMOOTHNESS1=.5,
+                      BOX1=_surface_box(plan.shape), THRESHOLDMIN1=0.0, THRESHOLDMAX1=0.0,
+                      DEFAULTPROPERTY1=store.next_pk.get('ZACTORPROPERTY', 1),
                       MESH=_mesh_archive(mesh, plan))
     store.date += 1e-3
-    store.actor('SurfaceProperty', DEFAULTSURFACE=pk, **{'47_DEFAULTSURFACE': store.entity('Isosurface')},
+    store.actor('SurfaceProperty', DEFAULTSURFACE=pk, **{'46_DEFAULTSURFACE': store.entity('Isosurface')},
                 COLOUR=_colour_archive(SKIN_COLOUR if skin else CORTEX_COLOUR))
     return pk, identifier, mesh.name
 
@@ -1107,7 +1154,7 @@ def _write_store(db, template, plan, bookmarks, meshes=()):
                 adjustment = inverse_parent @ desired @ _translation(-offset)
             store.insert('RectangularGridNode', TYPE=4, ISLEAF=1, ENABLED=1, INDEXX=x, INDEXY=y,
                          NAME=f'{grid.name} ({x + 1},{y + 1})', CREATIONDATE=store.date, PARENT=parent,
-                         **{'58_PARENT': store.entity('RectangularGrid')},
+                         **{'57_PARENT': store.entity('RectangularGrid')},
                          POSITION=_transform(_translation(offset)), TRANSFORM=_transform(adjustment))
             store.date += 1e-3
     for index, (name, ras) in enumerate(plan.landmarks.items()):
@@ -1134,13 +1181,13 @@ def _write_target(store, entity, name, matrix, *, trajectory=False, **grid_field
                       MARKERSHAPE=0, TRAJECTORYSHAPE=2 if trajectory else 0, CHAMBERSHAPE=0, SIZE2D=3., SIZE3D=3.,
                       COLOUR=_colour_archive((.1, 1., .4)), **grid_fields)
     store.date += 1e-3
-    store.actor('TargetProperty', DEFAULTTARGETACTOR=pk, **{'63_DEFAULTTARGETACTOR': store.entity(entity)})
+    store.actor('TargetProperty', DEFAULTTARGETACTOR=pk, **{'62_DEFAULTTARGETACTOR': store.entity(entity)})
     return pk
 
 
 # Only these join tables have any rows in a generated project. All other
 # partitions (including Session, Sample, AtlasSpace and their subtypes) are empty.
-SCENE_JOINS = ('Z_22SCENESWEAK', 'Z_22SCENESSTRONG', 'Z_45SCENESSTRONG', 'Z_34SCENESWEAK', 'Z_63SCENESWEAK')
+SCENE_JOINS = ('Z_22SCENESWEAK', 'Z_22SCENESSTRONG', 'Z_44SCENESSTRONG', 'Z_33SCENESWEAK', 'Z_62SCENESWEAK')
 
 
 def _check(condition, message):
@@ -1208,7 +1255,7 @@ def _partitions(db, plan, store_uuid):
     for table in partitions:
         # Keep at most one large archive resident when decoding surfaces and masks.
         columns = [r[1] for r in db.execute(f'PRAGMA table_info({table})')]
-        projection = ','.join(f'length({k}) AS {k}' if k in ('ZMESH', 'ZSTRUCTUREDGRID1') else k for k in columns)
+        projection = ','.join(f'length({k}) AS {k}' if k in ('ZMESH', 'ZSTRUCTUREDGRID') else k for k in columns)
         for obj in db.execute(f'SELECT {projection} FROM {table}'):
             row = dict(obj)
             name = names.get(row['Z_ENT'])
@@ -1236,8 +1283,12 @@ def _check_roi_grid(blob, overlay, plan):
     objects = _objects(blob, 'RRStructuredGrid', 8)
     header = objects[1]
     reason = f'bad ROI volume for {overlay.name}'
-    _check(header == _grid_record(plan.shape) and header['hasFixedValueRange'] is True, reason)
-    _check(objects[2] == _transform_record(4, 3) and objects[2]['hasExplicitAngles'] is False
+    _check(header == _grid_record(plan.shape)
+           and header['com.rogue-research.byteOrderIsLittleEndian'] is True
+           and header['hasFixedValueRange'] is True, reason)
+    _check(objects[2] == _transform_record(4, 3)
+           and objects[2]['com.rogue-research.byteOrderIsLittleEndian'] is True
+           and objects[2]['needsEstimation'] is True
            and objects[3] == _matrix_bytes(plan.world) and objects[4] == _class('RRTransform'),
            f'bad ROI affine for {overlay.name}')
     _check(objects[6] == _class('NSMutableData', 'NSData') and objects[5]['$class'] == plistlib.UID(6), reason)
@@ -1271,6 +1322,7 @@ def _check_images(db, plan, rows, ent, bookmarks):
         _fields(prop, reason, VISIBILITY=visible, OPACITY=opacity, USEMODIFIEDSTRUCTUREDGRID=0,
                 THRESHOLDMIN=bounds[0], THRESHOLDMAX=bounds[1], LOOKUPTABLE=lut,
                 TRANSPARENTBELOWMIN=below, TRANSPARENTABOVEMAX=above,
+                SHOWVECTORS=0, VECTORKERNELSTRIDE=8, VECTORSCALEFACTOR=1.0, VECTORSHAPE=2,
                 DEFAULTDATASET=row['Z_PK'], **{'22_DEFAULTDATASET': row['Z_ENT']})
 
     def linked(row, path):
@@ -1285,7 +1337,7 @@ def _check_images(db, plan, rows, ent, bookmarks):
                 BOOKMARK=bookmark, **{'26_DATASET': entity})
         stored[path] = bookmark
         scanner = int(path in plan.scanner_sforms)
-        _fields(world, f'bad world transform for {path.name}', DATASET=pk, SOURCE=scanner, TYPE=scanner,
+        _fields(world, f'bad world transform for {path.name}', DATASET=pk, TYPE=scanner,
                 REGISTRATIONOVERLAY=pk if entity == ent['Overlay'] else None, TRANSFORM=encoded_world,
                 **{'22_DATASET': entity})
         return world['Z_PK']
@@ -1318,13 +1370,13 @@ def _check_images(db, plan, rows, ent, bookmarks):
         row = paints.pop(name, None)
         _check(row is not None, f'missing paint segmentation {name}')
         mask = masks.pop(row['Z_PK'], None)
-        _check(mask is not None and row['ZSTRUCTUREDGRID1'], f'missing companion mask or grid for {name}')
+        _check(mask is not None and row['ZSTRUCTUREDGRID'], f'missing companion mask or grid for {name}')
         _fields(row, f'bad paint segmentation for {name}', NAME=name, LAYER=layer, TYPE=3,
                 DEFAULTPROPERTY=row['ZDEFAULTPROPERTY'], MASKOVERLAY=mask['Z_PK'], DATASET=anatomical_pk,
                 **{'22_DATASET': ent['Anatomical']}, BOX=_box(plan.shape), PAINTCOLOUR=_colour_archive(ROI_COLOUR),
-                THRESHOLDMIN=plan.window[0], THRESHOLDMAX=plan.window[1], STRUCTUREDGRID1=row['ZSTRUCTUREDGRID1'])
+                THRESHOLDMIN=plan.window[0], THRESHOLDMAX=plan.window[1], STRUCTUREDGRID=row['ZSTRUCTUREDGRID'])
         display(row, (0., 255.), (ROI_COLOUR, row['ZUUID']), visible=0, above=1)
-        grid = db.execute('SELECT ZSTRUCTUREDGRID1 FROM ZDATASET WHERE Z_PK=?', (row['Z_PK'],)).fetchone()[0]
+        grid = db.execute('SELECT ZSTRUCTUREDGRID FROM ZDATASET WHERE Z_PK=?', (row['Z_PK'],)).fetchone()[0]
         _check_roi_grid(grid, overlay, plan)
         del grid
         _fields(mask, f'bad companion mask for {name}', TYPE=4, LAYER=layer, DEFAULTPROPERTY=mask['ZDEFAULTPROPERTY'],
@@ -1343,13 +1395,14 @@ def _check_surfaces(db, plan, rows, ent):
         row = surfaces.pop(name, None)
         _check(row is not None and row['ZMESH'], f'missing embedded Isosurface mesh for {name}')
         _fields(row, f'bad Isosurface reconstruction for {name}', NAME=name, TYPE=2, ALGORITHMVERSION=0,
-                SHOULDBLEND=int(meta['should_blend']), CLOSEATBOXEDGES=0, KEEPONLYLARGEST=0, SMOOTHNESS1=.5,
+                KEEPONLYLARGEST=0, SMOOTHNESS1=.5, BOX1=_surface_box(plan.shape),
+                THRESHOLDMIN1=0.0, THRESHOLDMAX1=0.0,
                 DEFAULTPROPERTY1=row['ZDEFAULTPROPERTY1'], MESH=row['ZMESH'])
         prop = props.pop(row['ZDEFAULTPROPERTY1'], None)
         _check(prop is not None, f'missing SurfaceProperty for {name}')
         colour = SKIN_COLOUR if meta['kind'] == 'skin' else CORTEX_COLOUR
         _fields(prop, f'bad SurfaceProperty for {name}', VISIBILITY=1, OPACITY=1., DEFAULTSURFACE=row['Z_PK'],
-                **{'47_DEFAULTSURFACE': ent['Isosurface']}, COLOUR=_colour_archive(colour))
+                **{'46_DEFAULTSURFACE': ent['Isosurface']}, COLOUR=_colour_archive(colour))
         blob = db.execute('SELECT ZMESH FROM ZRECONSTRUCTION WHERE Z_PK=?', (row['Z_PK'],)).fetchone()[0]
         _check_embedded_mesh(blob, meta, plan)
         del blob
@@ -1364,7 +1417,7 @@ def _check_targets(plan, rows, ent):
         prop = properties.pop(row['ZDEFAULTPROPERTY'], None)
         _check(prop is not None, reason)
         _fields(prop, reason, VISIBILITY=1, OPACITY=1., DEFAULTTARGETACTOR=row['Z_PK'],
-                **{'63_DEFAULTTARGETACTOR': row['Z_ENT']})
+                **{'62_DEFAULTTARGETACTOR': row['Z_ENT']})
         _fields(row, reason, NAME=name, POSITION=row['ZPOSITION'], DEFAULTPROPERTY=prop['Z_PK'],
                 ANNOTATIONTYPE=int(trajectory), TRAJECTORYSHAPE=2 if trajectory else 0,
                 MARKERSHAPE=0, CHAMBERSHAPE=0, SIZE2D=3., SIZE3D=3., COLOUR=_colour_archive((.1, 1., .4)),
@@ -1402,7 +1455,7 @@ def _check_targets(plan, rows, ent):
             node = nodes.pop((row['Z_PK'], x, y), None)
             _check(node is not None, f'missing grid node for {grid.name}')
             _fields(node, f'bad grid node for {grid.name}', NAME=f'{grid.name} ({x + 1},{y + 1})',
-                    PARENT=row['Z_PK'], **{'58_PARENT': ent['RectangularGrid']}, TYPE=4, ISLEAF=1, ENABLED=1,
+                    PARENT=row['Z_PK'], **{'57_PARENT': ent['RectangularGrid']}, TYPE=4, ISLEAF=1, ENABLED=1,
                     INDEXX=x, INDEXY=y, POSITION=node['ZPOSITION'], TRANSFORM=node['ZTRANSFORM'])
             adjustment = _read_transform(node['ZTRANSFORM'])
             if grid.nodes is None:
@@ -1452,13 +1505,13 @@ def _check_scenes(db, rows):
             identifier = recon['ZUUID'] + ('&' + variant if variant else '')
             pk = verify(identifier, recon['ZNAME'], _scene_fields(RECONSTRUCTION_VIEW, variant))
             ordinary.append(pk)
-            expected['Z_45SCENESSTRONG'].add((recon['Z_PK'], pk))
+            expected['Z_44SCENESSTRONG'].add((recon['Z_PK'], pk))
         for pk in ordinary:
             expected['Z_22SCENESWEAK'].update((d, pk) for d in datasets)
             if variant == 'AllTargets':
-                expected['Z_63SCENESWEAK'].update((t, pk) for t in targets)
+                expected['Z_62SCENESWEAK'].update((t, pk) for t in targets)
             if variant == 'AllSubjectLandmarks':
-                expected['Z_34SCENESWEAK'].update((l, pk) for l in landmarks)
+                expected['Z_33SCENESWEAK'].update((l, pk) for l in landmarks)
     for paint in rows['PaintSegmentation']:
         for view in ISOLATION_VIEWS:
             key = f'{paint["ZUUID"]}&IsolationOverlay-{view}'
@@ -1545,7 +1598,7 @@ def build(folder: Path, *, meshes=()) -> Path:
         _require(actual['geometry_sha256'] == meta['geometry_sha256'], f'{mesh.name}: geometry_sha256 mismatch')
         _require(actual == meta, f'{mesh.name}: reconstruction metadata mismatch')
     if not TEMPLATE.is_file():
-        raise FileNotFoundError(f'Brainsight 2.6b v21 project template is missing: {TEMPLATE}')
+        raise FileNotFoundError(f'Brainsight 2.5 v20 project template is missing: {TEMPLATE}')
     files = dict.fromkeys([plan.anatomy, *(o.path for o in plan.overlays if o.kind != 'roi')])
     bookmarks = _bookmarks(list(files))
     # Build and verify the store in a hidden staging directory before publishing.

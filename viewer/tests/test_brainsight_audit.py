@@ -19,7 +19,7 @@ from brainsight_phantom import phantom
 from brainsight_plan import DEFAULT_DERIV, sha
 
 TEST_ROOT = DEFAULT_DERIV / "brainsight"
-CAPTURE = TEST_ROOT / "geometry-opening-v21.png"
+CAPTURE = TEST_ROOT / "geometry-opening-v20.png"
 
 
 class DisplayTests(unittest.TestCase):
@@ -82,7 +82,7 @@ class DisplayTests(unittest.TestCase):
             Image.fromarray(shifted).save(p3_path)
             self.check_opening(folder, p3_path)
 
-    @unittest.skipUnless(CAPTURE.is_file(), "requires a fresh Brainsight 2.6b Targets screenshot")
+    @unittest.skipUnless(CAPTURE.is_file(), "requires a fresh Brainsight 2.5 Targets screenshot")
     def test_saved_opening(self):
         self.check_opening(TEST_ROOT / "geometry-test", CAPTURE)
 
@@ -91,12 +91,12 @@ class TransferTests(unittest.TestCase):
     def check_phantom_alignment(self, folder, store):
         # Decode the transferred poles independently using the known phantom origin.
         with closing(sqlite3.connect(store)) as db:
-            (blob, blend), = db.execute("SELECT ZMESH, ZSHOULDBLEND FROM ZRECONSTRUCTION WHERE Z_ENT=48 AND ZTYPE=2")
-        self.assertEqual(blend, 1)
+            (blob, box), = db.execute("SELECT ZMESH, ZBOX1 FROM ZRECONSTRUCTION WHERE Z_ENT=47 AND ZTYPE=2")
+        self.assertIsNotNone(box)
         archive = plistlib.loads(blob)
         objects = archive["$objects"]
         header = objects[archive["$top"]["root"].data]
-        points = np.frombuffer(objects[header["points"].data], "<f8").reshape(-1, 3)
+        points = np.frombuffer(objects[header["points"].data]["NS.data"], "<f8").reshape(-1, 3)
         ras = [72., 73., -59.] + points * [-1., -1., 1.]
         poles = np.array([[-31., 17., 13.], [24., -23., -16.]])
         for pole in poles:
@@ -125,7 +125,7 @@ class TransferTests(unittest.TestCase):
     def test_same_length_mesh_and_paint_edits_beyond_first_chunk_are_detected(self):
         with tempfile.TemporaryDirectory() as tmp:
             original, local = Path(tmp) / "original", Path(tmp) / "local"
-            fields = (("ZRECONSTRUCTION", "ZMESH"), ("ZDATASET", "ZSTRUCTUREDGRID1"))
+            fields = (("ZRECONSTRUCTION", "ZMESH"), ("ZDATASET", "ZSTRUCTUREDGRID"))
             with closing(sqlite3.connect(original)) as db, db:
                 for table, field in fields:
                     db.execute(f"CREATE TABLE {table}(Z_PK INTEGER PRIMARY KEY, {field} BLOB)")
@@ -140,16 +140,19 @@ class TransferTests(unittest.TestCase):
                     audit.compare_stores(original, local)
 
     @unittest.skipUnless(sys.platform == "darwin" and audit.bs.TEMPLATE.is_file() and shutil.which("swift"),
-                         "requires the Mac v21 template and Swift")
+                         "requires the Mac v20 template and Swift")
     def test_transfer_and_relink_refusals(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve() / "transfer test"
             expected = phantom(folder, embedded=True)
             report = audit.check_transfer(folder)
+            with closing(sqlite3.connect(folder / "DRAFT.bsproj")) as db:
+                table_count = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+            self.assertGreaterEqual(table_count, 50)
             self.assertEqual(report["resolved_files"], 3)
             self.assertEqual(report["grid_nodes"], 18)
             self.assertEqual(report["reconstructions"], 1)
-            self.assertEqual(report["tables_checked"], 64)
+            self.assertEqual(report["tables_checked"], table_count)
             local = folder / "LOCAL-DRAFT.bsproj"
             self.assertFalse(local.exists())
             master_hash = sha(folder / "DRAFT.bsproj")
@@ -160,11 +163,11 @@ class TransferTests(unittest.TestCase):
             subprocess.run(["/bin/bash", str(moved / "Relink.command")], capture_output=True, check=True, timeout=120)
             relinked = moved / local.name
             self.assertEqual(audit.bs.validate(moved, relinked.name), expected)
-            self.assertEqual(audit.compare_stores(moved / "DRAFT.bsproj", relinked), 64)
+            self.assertEqual(audit.compare_stores(moved / "DRAFT.bsproj", relinked), table_count)
             self.check_phantom_alignment(moved, relinked)
             with closing(sqlite3.connect(relinked)) as db, db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM ZFILEREFERENCE").fetchone()[0], 3)
-                db.execute("UPDATE ZRECONSTRUCTION SET ZMESH=zeroblob(length(ZMESH)) WHERE Z_ENT=48")
+                db.execute("UPDATE ZRECONSTRUCTION SET ZMESH=zeroblob(length(ZMESH)) WHERE Z_ENT=47")
             with self.assertRaisesRegex(ValueError, "changed data in ZRECONSTRUCTION"):
                 audit.compare_stores(moved / "DRAFT.bsproj", relinked)
             relinked.unlink()

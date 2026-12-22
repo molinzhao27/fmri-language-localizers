@@ -17,7 +17,7 @@ from scipy.spatial import cKDTree
 from brainsight_plan import LABELS, NAMES, Study, Volume, as_ras, cached, read_image, require
 import brainsight_skin
 import brainsight_sources as src
-from brainsight_v21 import Mesh, SURFACE_NAMES
+from brainsight_v20 import Mesh, SURFACE_NAMES
 
 # Compatibility for Python callers of the former export-only helper.
 _largest_mesh_component = brainsight_skin._largest_mesh_component

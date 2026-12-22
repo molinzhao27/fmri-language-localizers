@@ -26,7 +26,7 @@ Task and contrast definitions live in `TASKS` (`code/firstlevel.py`) and resting
 
 **Native viewer & Brainsight export (`viewer/`):**
 - **OS & toolchain:** macOS 14+ with Xcode Command Line Tools (Swift 6) and Python 3.12+ (`viewer/scripts/setup_venv.sh` installs pinned NumPy, SciPy, Nibabel, and Pillow in `viewer/.venv`).
-- Native drafts target **Brainsight 2.6b only**. The Core Data v21 writer (`viewer/engine/brainsight_v21.py`) needs Swift and the vendor template at `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v21.bsproj`. The viewer and **Images only** export (`--images-only`) work without Brainsight installed.
+- Native drafts target **Brainsight 2.5 (Core Data v20) only**. The Core Data v20 writer (`viewer/engine/brainsight_v20.py`) needs Swift and the vendor template at `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v20.bsproj`. The viewer and **Images only** export (`--images-only`) work without Brainsight installed.
 
 ## How to use the pipeline
 
@@ -104,7 +104,7 @@ PROJECT=/path/to/dataset code/process_subject.sh --foreground --reuse-preproc --
 
 Individual steps can also be run on their own (e.g. `code/run_mriqc.sh SUB01`, `code/run_fmriprep.sh SUB01`, `code/run_firstlevel.sh SUB01`, `code/run_surface_glm.sh SUB01`, `code/run_resting_state.sh SUB01`, `code/run_validate.sh SUB01`, `code/run_surface_report.sh SUB01`, `python3 code/make_report.py SUB01`).
 
-### 6. Review on macOS and export targets for Brainsight 2.6b
+### 6. Review on macOS and export targets for Brainsight 2.5
 
 1. Mirror review/viewer derivatives to your Mac (optional if working locally):
    ```bash
@@ -116,7 +116,7 @@ Individual steps can also be run on their own (e.g. `code/run_mriqc.sh SUB01`, `
    viewer/scripts/build_app.sh          # builds viewer/dist/fMRIViewer.app (--install for /Applications)
    ```
 3. Launch `fMRIViewer.app`, open `derivatives/` and select the participant and anatomical session. Review task, resting-state and myelin maps on the 3D cortex and in three slice planes. Switch to TMS mode to review landmarks, targets, flat or curved grids and trajectories.
-4. Choose **Export Project…** and a destination. Select **Brainsight 2.6b draft and images** for a native project or **Images only** for manual import. Check the reported reconstructions and warnings, then follow the [transfer and navigator checks](viewer/docs/brainsight.md) before using a draft.
+4. Choose **Export Project…** and a destination. Select **Brainsight 2.5 draft and images** for a native project or **Images only** for manual import. Check the reported reconstructions and warnings, then follow the [transfer and navigator checks](viewer/docs/brainsight.md) before using a draft.
 
 ## Pipeline steps
 
@@ -187,11 +187,11 @@ PC_HOST=processing-host PC_DERIV=/path/to/derivatives code/sync_from_pc.sh SUB01
 - **Safe deletion defaults:** In interactive terminal sessions, mirror deletion (`--delete`) is **OFF by default** so locally added files (such as locally expanded resting-state FC maps) cannot be wiped accidentally; pass `--delete` (or `--dry-run --delete` to preview) to prune stale included files in `firstlevel/`, `rest/`, `surface/`, and `validation/`. In non-interactive runs without `--delete` or `--no-delete`, a pre-flight check aborts if any tree would delete more than `SYNC_MAX_DELETE` files (default: `5`); pass `--delete` to confirm or `--no-delete` for additive-only syncing.
 - **Hash-aware `derivatives/lesion/` syncing:** Lesion outputs are always synced additively with `--update` (never `--delete`). When a local `*_desc-reviewed_mask.nii.gz` exists, its SHA-256 digest is compared against the remote copy over SSH: if the hashes match, PC-computed review metrics, QC figure, and `fsnative` projections sync cleanly without overwriting the local reviewed mask; if they differ (or the remote lacks a reviewed mask), all local review files (`*_desc-reviewed_*`, `*_desc-lesion_qc.png`, `*_desc-lesion_mask.func.gii`) are preserved.
 
-## Native macOS viewer and Brainsight 2.6b export
+## Native macOS viewer and Brainsight 2.5 export
 
 Both export modes include the participant’s 1 mm scanner RAS+ T1w, functional NIfTI overlays, binary ROI masks, `grid.tsv`, `plan.json` and QC images. Oblique, flipped and non-1 mm inputs are resampled while preserving scanner coordinates. Native exports add `DRAFT.bsproj` with the available 3D reconstructions and `Relink.command` for the linked images.
 
-In **Targets** and **Session Perform**, select **FreeSurfer Midthickness** first for live volumetric task z or resting-state r maps with **Blend in overlays**. Sampling inside the cortical ribbon reduces dilution by cerebrospinal fluid at the pial boundary. **FreeSurfer Pial** preserves the outer gyral and sulcal contours for anatomical review. **Skin** is a separate, unblended scalp surface. See the [viewer setup](viewer/README.md), [Brainsight workflow](viewer/docs/brainsight.md) and [engine contract](viewer/docs/engine_contract.md).
+In **Targets** and **Session Perform**, select **FreeSurfer Midthickness** first when reviewing live volumetric task z or resting-state r maps: sampling inside the cortical ribbon reduces dilution by cerebrospinal fluid at the pial boundary. **FreeSurfer Pial** preserves the outer gyral and sulcal contours for anatomical review, and **Skin** is a separate scalp surface. Because `Reconstruction.shouldBlend` is transient in Core Data v20, a native v20 draft cannot pre-enable **Blend in overlays** on `Isosurface` reconstructions in SQLite (`plan.json` still records `should_blend` as the intended review setting); verify whether and how Brainsight 2.5 supports overlay blending on imported `Isosurface` meshes on the target navigator, and always review 2D MPR slices and paint ROIs alongside 3D views. See the [viewer setup](viewer/README.md), [Brainsight workflow](viewer/docs/brainsight.md) and [engine contract](viewer/docs/engine_contract.md).
 
 From the repository root on macOS (macOS 14+, Swift 6, Python 3.12+):
 
@@ -202,4 +202,4 @@ viewer/scripts/build_app.sh            # builds viewer/dist/fMRIViewer.app (pass
 viewer/app/Checks/run.sh
 ```
 
-Keep all participant T1w scans, surfaces, caches and Brainsight exports private on approved systems outside version control. **Offline research drafts only.** Local checks cover the schema, installed Core Data v21 model and transfer. Before stimulation, the lab must still validate opening, orientation, overlay blending, Session Perform, save/reopen, landmarks, trajectories and physical tracker registration on the Brainsight 2.6b navigator.
+Keep all participant T1w scans, surfaces, caches and Brainsight exports private on approved systems outside version control. **Offline research drafts only.** Local checks cover the schema, installed Core Data v20 model and transfer. Before stimulation, the lab must still validate opening, orientation, overlay blending, Session Perform, save/reopen, landmarks, trajectories and physical tracker registration on the Brainsight 2.5 navigator.

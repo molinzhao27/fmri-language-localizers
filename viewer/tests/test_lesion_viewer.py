@@ -344,7 +344,7 @@ class LesionTests(unittest.TestCase):
         self.assertEqual(result["summary"]["lesion_overrides"], expected_overrides)
         self.assertEqual(result["summary"]["overrides"], [])
         self.assertEqual(plan["summary"]["lesion_overrides"], expected_overrides)
-        self.assertIn("Brainsight 2.6b", (folder / "READ-ME.txt").read_text())
+        self.assertIn("Brainsight 2.5", (folder / "READ-ME.txt").read_text())
         file = folder / "lesion_mask.nii.gz"
         image = nib.load(file)
         self.assertTrue(bp.same_grid(image, nib.load(folder / plan["anatomy"])))

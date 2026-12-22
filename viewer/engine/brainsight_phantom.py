@@ -8,7 +8,7 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 from brainsight_plan import grid_points, package, save_nii, sha, write_checksums
-from brainsight_v21 import Mesh, _load_plan, build, reconstruction_metadata, validate
+from brainsight_v20 import Mesh, _load_plan, build, reconstruction_metadata, validate
 
 
 def phantom_mesh(targets):
@@ -114,17 +114,19 @@ def phantom(folder, native=True, *, embedded=False):
     }
     (folder / "plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     opening = """Copy the entire folder. Check SHA256SUMS. Run Relink.command on the destination Mac
-if Swift is installed, then open LOCAL-DRAFT.bsproj in Brainsight 2.6b. Otherwise
-open a copy of DRAFT.bsproj with Brainsight 2.6b and locate images manually.
+if Swift is installed, then open LOCAL-DRAFT.bsproj in Brainsight 2.5. Otherwise
+open a copy of DRAFT.bsproj with Brainsight 2.5 and locate images manually.
 Relink the exact files by name if prompted.""" if native else """Image-only test. Check SHA256SUMS.
 Import test_anatomy.nii and the matching TestAtlas, TestZ and LeftSphere NIfTIs.
 Use plan.json for the reference target, landmark and grid positions."""
     surface_check = """
-In Targets, select TEST Asymmetric surface with Blend in overlays enabled.
-Its narrow end meets the left sphere (z=5), the wider end the right cube (z=8).
-The cube should remain visible at the hottest colour above the TestZ ceiling of 7.
-LeftSphere paint starts hidden. Toggle it and TestZ independently. Only the narrow
-end should show paint. Check the same surface in a new Session's Perform window.
+In Targets, select TEST Asymmetric surface and enable Blend in overlays (Brainsight 2.5
+v20 embeds surfaces without persisting shouldBlend in SQLite, so verify surface/overlay
+blending directly on the navigator). Its narrow end meets the left sphere (z=5), the
+wider end the right cube (z=8). The cube should remain visible at the hottest colour
+above the TestZ ceiling of 7. LeftSphere paint starts hidden. Toggle it and TestZ
+independently. Only the narrow end should show paint. Check the same surface in a new
+Session's Perform window.
 """ if meshes else ""
     (folder / "CHECK-FIRST.txt").write_text(
         f"""SYNTHETIC TEST ONLY   /   NO PARTICIPANT DATA   /   NO STIMULATION

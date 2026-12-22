@@ -22,7 +22,7 @@ import brainsight_head as head
 import brainsight_plan as plan
 import brainsight_skin as skin
 import brainsight_surface as bridge
-import brainsight_v21 as v21
+import brainsight_v20 as v20
 
 
 class AnatomicalTests(unittest.TestCase):
@@ -225,9 +225,9 @@ class AnatomicalTests(unittest.TestCase):
             meshes, _, _ = cortex.export_reconstructions(study)
         self.assertEqual([m.name for m in meshes], ["Skin"])
         mesh = meshes[0]
-        world = v21._image_world(study.ref)
+        world = v20._image_world(study.ref)
         mesh.metadata(world)  # Also checks positive volume, topology and winding.
-        points, faces, _, _ = v21._mesh_buffers(mesh, world)
+        points, faces, _, _ = v20._mesh_buffers(mesh, world)
         np.testing.assert_array_equal(nib.affines.apply_affine(world, points), study.head.mesh.verts)
         np.testing.assert_array_equal(faces, study.head.mesh.faces)
         np.testing.assert_array_equal(mesh.normals, study.head.mesh.normals)

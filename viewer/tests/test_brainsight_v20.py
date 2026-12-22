@@ -1,4 +1,4 @@
-"""Core Data v21 checks. Only live bookmark/model tests require Brainsight."""
+"""Core Data v20 checks. Only live bookmark/model tests require Brainsight."""
 
 import hashlib
 import json
@@ -18,24 +18,24 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import brainsight_v21 as bs
+import brainsight_v20 as bs
 import nibabel as nib
 import numpy as np
 from brainsight_plan import axes_from_normal
 
 
 def write_fixture(path, plan, meshes=()):
-    """Exercise the SQLite writer with the relevant v21 columns and inheritance trees."""
+    """Exercise the SQLite writer with the relevant v20 columns and inheritance trees."""
     entities = [
         (2, "ActorProperty", 0), (5, "DataSetProperty", 2), (7, "LandmarkProperty", 2),
         (9, "SurfaceProperty", 2), (10, "TargetProperty", 2), (22, "DataSet", 0),
         (24, "Segmentation", 22), (25, "PaintSegmentation", 24), (26, "TransientDataSet", 22),
-        (27, "Anatomical", 26), (28, "Overlay", 26), (32, "FileReference", 0),
-        (33, "Landmark", 0), (34, "LandmarkActor", 33), (44, "Project", 0),
-        (45, "Reconstruction", 0), (47, "Surface", 45), (48, "Isosurface", 47),
-        (49, "TransientSurface", 47), (51, "Scene", 0), (58, "TargetNode", 0), (59, "Target", 58),
-        (60, "GridNode", 59), (62, "RectangularGridNode", 60), (63, "TargetActor", 59),
-        (64, "Grid", 63), (66, "RectangularGrid", 64), (67, "Trajectory", 63), (74, "WorldTransform", 0),
+        (27, "Anatomical", 26), (28, "Overlay", 26), (31, "FileReference", 0),
+        (32, "Landmark", 0), (33, "LandmarkActor", 32), (43, "Project", 0),
+        (44, "Reconstruction", 0), (46, "Surface", 44), (47, "Isosurface", 46),
+        (48, "TransientSurface", 46), (50, "Scene", 0), (57, "TargetNode", 0), (58, "Target", 57),
+        (59, "GridNode", 58), (61, "RectangularGridNode", 59), (62, "TargetActor", 58),
+        (63, "Grid", 62), (65, "RectangularGrid", 63), (66, "Trajectory", 62), (73, "WorldTransform", 0),
     ]
     columns = {
         "PROJECT": "UUID HEADTYPE ANATOMICAL",
@@ -43,23 +43,25 @@ def write_fixture(path, plan, meshes=()):
             CACHEDSIZEX CACHEDSIZEY CACHEDSIZEZ CACHEDSIZET CACHEDSPACINGX CACHEDSPACINGY CACHEDSPACINGZ
             CACHEDSPACINGT CACHEDSCALARTYPE CACHEDWORLDTRANSFORM ANATOMICAL1 ANATOMICALWORLDTRANSFORM
             REGISTRATIONTYPE REGISTRATIONTRANSFORM REGISTRATIONWORLDTRANSFORM DATASET 22_DATASET MASKOVERLAY
-            PAINTCOLOUR THRESHOLDMIN THRESHOLDMAX BOX STRUCTUREDGRID1 SEGMENTATION 24_SEGMENTATION""",
+            PAINTCOLOUR THRESHOLDMIN THRESHOLDMAX BOX STRUCTUREDGRID SEGMENTATION 24_SEGMENTATION""",
         "ACTORPROPERTY": """VISIBILITY OPACITY DEFAULTDATASET 22_DEFAULTDATASET USEMODIFIEDSTRUCTUREDGRID
-            THRESHOLDMIN THRESHOLDMAX LOOKUPTABLE TRANSPARENTBELOWMIN TRANSPARENTABOVEMAX DEFAULTTARGETACTOR
-            63_DEFAULTTARGETACTOR DEFAULTSURFACE 47_DEFAULTSURFACE COLOUR DEFAULTLANDMARKACTOR STAGEGROUP""",
+            THRESHOLDMIN THRESHOLDMAX LOOKUPTABLE TRANSPARENTBELOWMIN TRANSPARENTABOVEMAX
+            SHOWVECTORS VECTORKERNELSTRIDE VECTORSCALEFACTOR VECTORSHAPE DEFAULTTARGETACTOR
+            62_DEFAULTTARGETACTOR DEFAULTSURFACE 46_DEFAULTSURFACE COLOUR DEFAULTLANDMARKACTOR STAGEGROUP""",
         "FILEREFERENCE": "DATASET 26_DATASET LASTKNOWNDISPLAYNAME BOOKMARK SURFACE",
-        "WORLDTRANSFORM": "UUID SOURCE TYPE DATASET 22_DATASET TRANSFORM REGISTRATIONOVERLAY",
+        "WORLDTRANSFORM": "UUID TYPE DATASET 22_DATASET TRANSFORM REGISTRATIONOVERLAY",
         "SCENE": """UUID NAME HASANATOMICAL HASALLSAMPLES DIMENSION SESSION CREATIONDATE HASALLTARGETS
-            SLICES ZOOMGROUP WASUSERCREATED INTERFACEGROUP HASALLUSEROVERLAYS HASALLPAINTSEGMENTATIONS
-            HASALLMOTORMAPS HASSOMEMASKOVERLAYS HASALLSUBJECTLANDMARKS HASALLATLASSPACELANDMARKS
-            HASALLELECTRODES HASALLONSETS HASALLPLACEDCHAMBERS HASALLREFINEMENTLANDMARKS HASALLSCALINGLANDMARKS""",
+            SLICES ZOOMGROUP WASUSERCREATED INTERFACEGROUP HASALLUSEROVERLAYS
+            HASSOMEMASKOVERLAYS HASALLSUBJECTLANDMARKS HASALLATLASSPACELANDMARKS
+            HASALLELECTRODES HASALLONSETS HASALLPLACEDCHAMBERS HASALLREFINEMENTLANDMARKS HASALLSCALINGLANDMARKS
+            RECTANGLESOPERATION RECTANGLESUSEAUTORANGE RECTANGLESMIN RECTANGLESMAX RECTANGLESLOOKUPTABLE""",
         "TARGETNODE": """UUID NAME TYPE ISLEAF ANNOTATIONTYPE POSITION DEFAULTPROPERTY CREATIONDATE MARKERSHAPE
             TRAJECTORYSHAPE CHAMBERSHAPE SIZE2D SIZE3D COLOUR CHAMBERHEIGHT CHAMBERLENGTH CHAMBEROFFSET
             CHAMBEROUTERDIAMETER CHAMBERWIDTH SIZEX SIZEY SPACINGX SPACINGY CURVATURE NODETWIST NAMINGSCHEME
-            ENABLED INDEXX INDEXY PARENT 58_PARENT TRANSFORM""",
+            ENABLED INDEXX INDEXY PARENT 57_PARENT TRANSFORM""",
         "LANDMARK": "UUID NAME TYPE SHAPE DEFAULTPROPERTY CREATIONDATE SIZE2D SIZE3D COLOUR LOCATION",
         "RECONSTRUCTION": """UUID NAME TYPE CREATIONDATE DATASET 22_DATASET DEFAULTPROPERTY DEFAULTPROPERTY1
-            ALGORITHMVERSION SHOULDBLEND CLOSEATBOXEDGES KEEPONLYLARGEST SMOOTHNESS1 MESH FILE""",
+            ALGORITHMVERSION KEEPONLYLARGEST SMOOTHNESS1 BOX1 THRESHOLDMIN1 THRESHOLDMAX1 MESH FILE""",
     }
     paths = [plan.anatomy, *(o.path for o in plan.overlays if o.kind != "roi")]
     bookmarks = {p: b"book-" + p.name.encode() for p in paths}
@@ -69,14 +71,14 @@ def write_fixture(path, plan, meshes=()):
             CREATE TABLE Z_METADATA(Z_VERSION,Z_UUID,Z_PLIST);
             CREATE TABLE Z_PRIMARYKEY(Z_ENT,Z_NAME,Z_SUPER,Z_MAX);
             CREATE TABLE Z_MODELCACHE(Z_CONTENT);
-            CREATE TABLE Z_22SCENESWEAK(Z_22DATASETSWEAK,Z_51SCENESWEAK1);
-            CREATE TABLE Z_22SCENESSTRONG(Z_22DATASETSSTRONG,Z_51SCENESSTRONG);
-            CREATE TABLE Z_34SCENESWEAK(Z_34LANDMARKSWEAK,Z_51SCENESWEAK6);
-            CREATE TABLE Z_45SCENESSTRONG(Z_45RECONSTRUCTIONSSTRONG,Z_51SCENESSTRONG1);
-            CREATE TABLE Z_63SCENESWEAK(Z_63TARGETSWEAK,Z_51SCENESWEAK3);
+            CREATE TABLE Z_22SCENESWEAK(Z_22DATASETSWEAK,Z_50SCENESWEAK1);
+            CREATE TABLE Z_22SCENESSTRONG(Z_22DATASETSSTRONG,Z_50SCENESSTRONG);
+            CREATE TABLE Z_33SCENESWEAK(Z_33LANDMARKSWEAK,Z_50SCENESWEAK6);
+            CREATE TABLE Z_44SCENESSTRONG(Z_44RECONSTRUCTIONSSTRONG,Z_50SCENESSTRONG1);
+            CREATE TABLE Z_62SCENESWEAK(Z_62TARGETSWEAK,Z_50SCENESWEAK3);
         """)
-        metadata = {"com.rogue-research.xcdatamodel-version": 21,
-                    "NSStoreModelVersionIdentifiers": ["BSProjectDocument21"]}
+        metadata = {"com.rogue-research.xcdatamodel-version": 20,
+                    "NSStoreModelVersionIdentifiers": ["BSProjectDocument20"]}
         template.execute("INSERT INTO Z_METADATA VALUES (1,'fixture',?)", (plistlib.dumps(metadata),))
         template.executemany("INSERT INTO Z_PRIMARYKEY VALUES (?,?,?,0)", entities)
         for table, fields in columns.items():
@@ -94,21 +96,27 @@ def check_fixture(path, plan, bookmarks):
 
 
 def decode_rrmesh(test, blob, meta, world):
-    """Decode independently of the writer, including archive references and buffer widths."""
+    """Decode independently of the writer, including RRMesh v5 archive references and NSMutableData buffers."""
     archive = plistlib.loads(blob)
     test.assertEqual((archive["$archiver"], archive["$version"]), ("NSKeyedArchiver", 100000))
     objects = archive["$objects"]
     header = objects[archive["$top"]["root"].data]
     test.assertEqual(objects[header["$class"].data]["$classname"], "RRMesh")
-    test.assertEqual(header["com.rogue-research.version"], 6)
+    test.assertEqual(header["com.rogue-research.version"], 5)
+    test.assertIs(header["com.rogue-research.byteOrderIsLittleEndian"], True)
     test.assertIs(header["is64Bit"], False)
-    test.assertIs(header["isCopyProtected"], False)
-    # The v21 template omits the boolean when vertex values are disabled.
+    test.assertNotIn("isCopyProtected", header)
+    # The v20 template omits the boolean when vertex values are disabled.
     test.assertIs(header.get("useVertexValues", False), False)
     for key in ("vertexValues", "parametricUVs", "cartesianUVs"):
         test.assertEqual(header[key], plistlib.UID(0))
     n, f = meta["vertex_count"], meta["face_count"]
-    buffers = [objects[header[key].data] for key in ("points", "connectivity", "offsets", "normals")]
+    buffers = []
+    for key in ("points", "connectivity", "offsets", "normals"):
+        obj = objects[header[key].data]
+        test.assertIsInstance(obj, dict)
+        test.assertEqual(objects[obj["$class"].data]["$classname"], "NSMutableData")
+        buffers.append(obj["NS.data"])
     test.assertEqual([len(buf) for buf in buffers], [24 * n, 12 * f, 4 * (f + 1), 24 * n])
     test.assertEqual(hashlib.sha256(b"".join(buffers)).hexdigest(), meta["rrmesh_sha256"])
     points = np.frombuffer(buffers[0], "<f8").reshape(n, 3)
@@ -295,19 +303,36 @@ class BrainsightDraft(unittest.TestCase):
             self.assertEqual((prop["ZVISIBILITY"], prop["ZOPACITY"]), (1, .65))
             self.assertEqual((prop["ZTRANSPARENTBELOWMIN"], prop["ZTRANSPARENTABOVEMAX"]), (1, 0))
             self.assertEqual(prop["ZLOOKUPTABLE"], bs._builtin_lut("hot"))
+            self.assertEqual((prop["ZSHOWVECTORS"], prop["ZVECTORKERNELSTRIDE"],
+                              prop["ZVECTORSCALEFACTOR"], prop["ZVECTORSHAPE"]), (0, 8, 1.0, 2))
             roi, = db.execute("SELECT * FROM ZDATASET WHERE Z_ENT=25")
-            objects = plistlib.loads(roi["ZSTRUCTUREDGRID1"])["$objects"]
-            self.assertEqual(objects[1]["com.rogue-research.version"], 5)
+            objects = plistlib.loads(roi["ZSTRUCTUREDGRID"])["$objects"]
+            self.assertEqual(objects[1]["com.rogue-research.version"], 4)
+            self.assertIs(objects[1]["com.rogue-research.byteOrderIsLittleEndian"], True)
+            self.assertEqual(objects[1]["revisionCount"], 1)
+            wt = objects[objects[1]["worldTransform"].data]
+            self.assertEqual(wt["com.rogue-research.version"], 2)
+            self.assertIs(wt["com.rogue-research.byteOrderIsLittleEndian"], True)
+            self.assertIs(wt["needsEstimation"], True)
+            self.assertEqual((wt["angleX"], wt["angleY"], wt["angleZ"]), (0.0, 0.0, 0.0))
+            self.assertNotIn("hasExplicitAngles", wt)
             raw = objects[objects[1]["mutableVoxelData"].data]["NS.data"]
             np.testing.assert_array_equal(np.frombuffer(raw, np.uint8).reshape(self.shape, order="F")[::-1, ::-1],
                                           self.mask)
-            marker, = db.execute("SELECT * FROM ZTARGETNODE WHERE Z_ENT=67")
+            marker, = db.execute("SELECT * FROM ZTARGETNODE WHERE Z_ENT=66")
+            pos_objects = plistlib.loads(marker["ZPOSITION"])["$objects"]
+            self.assertEqual(pos_objects[1]["com.rogue-research.version"], 2)
+            self.assertIs(pos_objects[1]["com.rogue-research.byteOrderIsLittleEndian"], True)
+            self.assertIs(pos_objects[1]["needsEstimation"], True)
+            self.assertEqual((pos_objects[1]["angleX"], pos_objects[1]["angleY"], pos_objects[1]["angleZ"]),
+                             (0.0, 0.0, 0.0))
+            self.assertNotIn("hasExplicitAngles", pos_objects[1])
             np.testing.assert_allclose(bs._read_transform(marker["ZPOSITION"])[:3, :3], np.eye(3))
-            grid, = db.execute("SELECT * FROM ZTARGETNODE WHERE Z_ENT=66")
+            grid, = db.execute("SELECT * FROM ZTARGETNODE WHERE Z_ENT=65")
             self.assertEqual(grid["ZNAMINGSCHEME"], 0)
             pose = self.project.world @ bs._read_transform(grid["ZPOSITION"])
             np.testing.assert_allclose(pose[:3, :3], self.project.grids[0].axes.T, atol=1e-8)
-            rows = db.execute("SELECT * FROM ZTARGETNODE WHERE Z_ENT=62 ORDER BY Z_PK")
+            rows = db.execute("SELECT * FROM ZTARGETNODE WHERE Z_ENT=61 ORDER BY Z_PK")
             for node, (x, y, offset) in zip(rows, self.project.grids[0].offsets(native=True), strict=True):
                 self.assertEqual(node["ZNAME"], f"DRAFT grid ({x+1},{y+1})")
                 actual = pose @ bs._read_transform(node["ZTRANSFORM"]) @ bs._read_transform(node["ZPOSITION"])
@@ -375,12 +400,14 @@ class BrainsightDraft(unittest.TestCase):
     def test_scanner_world_metadata_and_blended_anatomical_base(self):
         self.write_store(self.add_meshes())
         with closing(bs._open_readonly(self.path)) as db:
-            fields = db.execute("SELECT ZSOURCE,ZTYPE FROM ZWORLDTRANSFORM")
-            self.assertEqual([tuple(row) for row in fields], [(1, 1)] * 3)
+            fields = db.execute("SELECT ZTYPE FROM ZWORLDTRANSFORM")
+            self.assertEqual([row[0] for row in fields], [1] * 3)
             anatomical, = db.execute("SELECT p.* FROM ZDATASET d JOIN ZACTORPROPERTY p "
                                      "ON p.Z_PK=d.ZDEFAULTPROPERTY WHERE d.ZTYPE=0")
             self.assertEqual((anatomical["ZTHRESHOLDMIN"], anatomical["ZTHRESHOLDMAX"]), (0., 50.))
             self.assertEqual((anatomical["ZTRANSPARENTBELOWMIN"], anatomical["ZTRANSPARENTABOVEMAX"]), (1, 1))
+            self.assertEqual((anatomical["ZSHOWVECTORS"], anatomical["ZVECTORKERNELSTRIDE"],
+                              anatomical["ZVECTORSCALEFACTOR"], anatomical["ZVECTORSHAPE"]), (0, 8, 1.0, 2))
             atlas, = db.execute("SELECT p.* FROM ZDATASET d JOIN ZACTORPROPERTY p "
                                 "ON p.Z_PK=d.ZDEFAULTPROPERTY WHERE d.ZNAME='Atlas'")
             self.assertEqual((atlas["ZTHRESHOLDMIN"], atlas["ZVISIBILITY"]), (.5, 0))
@@ -389,10 +416,10 @@ class BrainsightDraft(unittest.TestCase):
         self.image("stats.nii", self.mask.astype(np.float32) * 7, sform_code=2)
         self.write_store()
         with closing(bs._open_readonly(self.path)) as db:
-            rows = db.execute("SELECT f.ZLASTKNOWNDISPLAYNAME,w.ZSOURCE,w.ZTYPE FROM ZWORLDTRANSFORM w "
+            rows = db.execute("SELECT f.ZLASTKNOWNDISPLAYNAME,w.ZTYPE FROM ZWORLDTRANSFORM w "
                               "JOIN ZFILEREFERENCE f ON f.ZDATASET=w.ZDATASET")
-            self.assertEqual({name: (src, kind) for name, src, kind in rows},
-                             {"native T1.nii": (1, 1), "stats.nii": (0, 0), "atlas.nii": (1, 1)})
+            self.assertEqual({name: kind for name, kind in rows},
+                             {"native T1.nii": 1, "stats.nii": 0, "atlas.nii": 1})
 
     def test_rrmesh_round_trip_in_scanner_ras_per_hemisphere(self):
         meshes = self.add_meshes()
@@ -431,15 +458,17 @@ class BrainsightDraft(unittest.TestCase):
             def links(table, scene):
                 return {pk for pk, s in db.execute(f"SELECT * FROM {table}") if s == scene}
 
+            jet_lut = bs._builtin_lut("jet")
             for row in reconstructions:
                 self.assertEqual((row["Z_ENT"], row["ZTYPE"], row["ZDATASET"], row["Z22_DATASET"]),
-                                 (48, 2, None, None))
+                                 (47, 2, None, None))
                 self.assertIsNone(row["ZFILE"])
                 self.assertIsNone(row["ZDEFAULTPROPERTY"])
-                self.assertEqual(row["ZSHOULDBLEND"], int(row["ZNAME"] != "Skin"))
+                self.assertEqual(row["ZBOX1"], bs._surface_box(self.shape))
+                self.assertEqual((row["ZTHRESHOLDMIN1"], row["ZTHRESHOLDMAX1"]), (0.0, 0.0))
                 prop, = db.execute("SELECT * FROM ZACTORPROPERTY WHERE Z_PK=?", (row["ZDEFAULTPROPERTY1"],))
-                self.assertEqual((prop["Z_ENT"], prop["ZDEFAULTSURFACE"], prop["Z47_DEFAULTSURFACE"]),
-                                 (9, row["Z_PK"], 48))
+                self.assertEqual((prop["Z_ENT"], prop["ZDEFAULTSURFACE"], prop["Z46_DEFAULTSURFACE"]),
+                                 (9, row["Z_PK"], 47))
                 self.assertEqual((prop["ZSTAGEGROUP"], prop["ZVISIBILITY"], prop["ZOPACITY"]), (None, 1, 1.))
                 for suffix in ("", "&AllSubjectLandmarks", "&AllTargets"):
                     scene = scenes[row["ZUUID"] + suffix]
@@ -447,15 +476,16 @@ class BrainsightDraft(unittest.TestCase):
                     strong.add((row["Z_PK"], key))
                     self.assertEqual(scene["ZNAME"], row["ZNAME"])
                     self.assertEqual(scene["ZINTERFACEGROUP"], "scene.interfacegroup.Reconstructions")
-                    self.assertEqual((scene["ZDIMENSION"], scene["ZHASALLMOTORMAPS"]), (3, 1))
-                    self.assertEqual((scene["ZHASALLUSEROVERLAYS"], scene["ZHASALLPAINTSEGMENTATIONS"]), (1, 1))
+                    self.assertEqual((scene["ZDIMENSION"], scene["ZHASALLUSEROVERLAYS"]), (3, 1))
+                    self.assertEqual((scene["ZRECTANGLESOPERATION"], scene["ZRECTANGLESUSEAUTORANGE"]), (0, 1))
+                    self.assertEqual(scene["ZRECTANGLESLOOKUPTABLE"], jet_lut)
                     self.assertEqual(scene["ZHASALLSUBJECTLANDMARKS"], int(suffix == "&AllSubjectLandmarks"))
                     self.assertEqual(scene["ZHASALLTARGETS"], int(suffix == "&AllTargets"))
                     self.assertEqual(links("Z_22SCENESWEAK", key), datasets)
                     self.assertEqual(links("Z_22SCENESSTRONG", key), set())
-                    self.assertEqual(links("Z_34SCENESWEAK", key), landmarks if suffix == "&AllSubjectLandmarks" else set())
-                    self.assertEqual(links("Z_63SCENESWEAK", key), targets if suffix == "&AllTargets" else set())
-            self.assertEqual({tuple(r) for r in db.execute("SELECT * FROM Z_45SCENESSTRONG")}, strong)
+                    self.assertEqual(links("Z_33SCENESWEAK", key), landmarks if suffix == "&AllSubjectLandmarks" else set())
+                    self.assertEqual(links("Z_62SCENESWEAK", key), targets if suffix == "&AllTargets" else set())
+            self.assertEqual({tuple(r) for r in db.execute("SELECT * FROM Z_44SCENESSTRONG")}, strong)
             self.assertEqual({r[0] for r in db.execute("SELECT ZLASTKNOWNDISPLAYNAME FROM ZFILEREFERENCE")},
                              {"native T1.nii", "stats.nii", "atlas.nii"})
 
@@ -469,21 +499,28 @@ class BrainsightDraft(unittest.TestCase):
             self.assertEqual(roi["ZMASKOVERLAY"], mask["Z_PK"])
             self.assertEqual((mask["ZSEGMENTATION"], mask["Z24_SEGMENTATION"]), (roi["Z_PK"], 25))
             self.assertEqual((mask["ZREGISTRATIONTYPE"], mask["ZANATOMICAL1"]), (0, anatomical["Z_PK"]))
-            self.assertIsNone(mask["ZSTRUCTUREDGRID1"])
+            self.assertIsNone(mask["ZSTRUCTUREDGRID"])
             paint_prop, = db.execute("SELECT * FROM ZACTORPROPERTY WHERE Z_PK=?", (roi["ZDEFAULTPROPERTY"],))
             mask_prop, = db.execute("SELECT * FROM ZACTORPROPERTY WHERE Z_PK=?", (mask["ZDEFAULTPROPERTY"],))
             self.assertEqual((paint_prop["ZVISIBILITY"], paint_prop["ZOPACITY"]), (0, 1.))
             self.assertEqual((mask_prop["ZVISIBILITY"], mask_prop["ZOPACITY"]), (1, .5))
+            self.assertEqual((paint_prop["ZSHOWVECTORS"], paint_prop["ZVECTORKERNELSTRIDE"],
+                              paint_prop["ZVECTORSCALEFACTOR"], paint_prop["ZVECTORSHAPE"]), (0, 8, 1.0, 2))
+            self.assertEqual((mask_prop["ZSHOWVECTORS"], mask_prop["ZVECTORKERNELSTRIDE"],
+                              mask_prop["ZVECTORSCALEFACTOR"], mask_prop["ZVECTORSHAPE"]), (0, 8, 1.0, 2))
             self.assertFalse(db.execute("SELECT 1 FROM Z_22SCENESWEAK WHERE Z_22DATASETSWEAK=?",
                                         (mask["Z_PK"],)).fetchone())
             scenes = {r["ZUUID"]: r for r in db.execute("SELECT * FROM ZSCENE WHERE ZHASSOMEMASKOVERLAYS=1")}
             self.assertEqual(len(scenes), 4)
+            jet_lut = bs._builtin_lut("jet")
             strong = set()
             for view in ("Sagittal", "Coronal", "Transverse", "3DMPR"):
                 scene = scenes[roi["ZUUID"] + "&IsolationOverlay-" + view]
                 self.assertEqual(scene["ZNAME"], "scene." + view)
-                self.assertEqual((scene["ZHASALLUSEROVERLAYS"], scene["ZHASALLPAINTSEGMENTATIONS"]), (0, 0))
-                weak = db.execute("SELECT Z_22DATASETSWEAK FROM Z_22SCENESWEAK WHERE Z_51SCENESWEAK1=?",
+                self.assertEqual(scene["ZHASALLUSEROVERLAYS"], 0)
+                self.assertEqual((scene["ZRECTANGLESOPERATION"], scene["ZRECTANGLESUSEAUTORANGE"]), (0, 1))
+                self.assertEqual(scene["ZRECTANGLESLOOKUPTABLE"], jet_lut)
+                weak = db.execute("SELECT Z_22DATASETSWEAK FROM Z_22SCENESWEAK WHERE Z_50SCENESWEAK1=?",
                                   (scene["Z_PK"],))
                 self.assertEqual([r[0] for r in weak], [anatomical["Z_PK"]])
                 strong.update((item["Z_PK"], scene["Z_PK"]) for item in (roi, mask))
@@ -586,9 +623,9 @@ class BrainsightDraft(unittest.TestCase):
             else:
                 uid = objects[1][field].data
                 dtype = "<f8" if field in ("points", "normals") else "<i4"
-                buffer = np.frombuffer(objects[uid], dtype=dtype).copy()
+                buffer = np.frombuffer(objects[uid]["NS.data"], dtype=dtype).copy()
                 buffer[index] = value
-                objects[uid] = buffer.tobytes()
+                objects[uid]["NS.data"] = buffer.tobytes()
             return plistlib.dumps(archive, fmt=plistlib.FMT_BINARY)
 
         # Move a non-extreme coordinate without changing the bounding box. A
@@ -602,10 +639,12 @@ class BrainsightDraft(unittest.TestCase):
             (altered("normals", 0., 0), "unit mesh normals"),
             (altered("connectivity", -1, 0), "index range"),
             (altered("offsets", 4, 1), "triangle strip offsets"),
-            (altered("is64Bit", True), "invalid RRMesh v6"),
-            (altered("useVertexValues", True), "invalid RRMesh v6"),
-            (altered("vertexValues", plistlib.UID(5)), "invalid RRMesh v6"),
-            (altered("com.rogue-research.version", 5), "invalid RRMesh v6"),
+            (altered("is64Bit", True), "invalid RRMesh v5"),
+            (altered("com.rogue-research.byteOrderIsLittleEndian", False), "invalid RRMesh v5"),
+            (altered("useVertexValues", True), "invalid RRMesh v5"),
+            (altered("vertexValues", plistlib.UID(5)), "invalid RRMesh v5"),
+            (altered("com.rogue-research.version", 6), "invalid RRMesh v5"),
+            (altered("isCopyProtected", False), "invalid RRMesh v5"),
         ):
             with self.subTest(reason=reason):
                 with closing(sqlite3.connect(self.path)) as db, db:
@@ -617,13 +656,16 @@ class BrainsightDraft(unittest.TestCase):
         self.write_store(self.add_meshes())
         for command, reason in (
             ("UPDATE ZRECONSTRUCTION SET ZTYPE=1 WHERE ZNAME='Skin'", "bad Isosurface.*ZTYPE"),
-            ("UPDATE ZRECONSTRUCTION SET ZSHOULDBLEND=1 WHERE ZNAME='Skin'", "bad Isosurface.*ZSHOULDBLEND"),
+            ("UPDATE ZRECONSTRUCTION SET ZTHRESHOLDMAX1=1.0 WHERE ZNAME='Skin'", "bad Isosurface.*ZTHRESHOLDMAX1"),
+            ("UPDATE ZRECONSTRUCTION SET ZBOX1=NULL WHERE ZNAME='Skin'", "bad Isosurface.*ZBOX1"),
             ("UPDATE ZRECONSTRUCTION SET Z22_DATASET=27", "unexpected Z22_DATASET"),
             ("UPDATE ZRECONSTRUCTION SET ZDATASET=1", "unexpected ZDATASET"),
             ("UPDATE ZRECONSTRUCTION SET ZDEFAULTPROPERTY1=NULL", "missing SurfaceProperty"),
-            ("UPDATE ZRECONSTRUCTION SET Z_ENT=49", "unexpected TransientSurface"),
+            ("UPDATE ZRECONSTRUCTION SET Z_ENT=48", "unexpected TransientSurface"),
             ("UPDATE ZACTORPROPERTY SET ZDEFAULTSURFACE=NULL WHERE Z_ENT=9", "bad SurfaceProperty"),
-            ("UPDATE ZWORLDTRANSFORM SET ZSOURCE=0", "bad world transform.*ZSOURCE"),
+            ("UPDATE ZACTORPROPERTY SET ZSHOWVECTORS=1 WHERE Z22_DEFAULTDATASET=27",
+             "bad display properties.*ZSHOWVECTORS"),
+            ("UPDATE ZWORLDTRANSFORM SET ZTYPE=0 WHERE ZREGISTRATIONOVERLAY IS NULL", "bad world transform.*ZTYPE"),
             ("UPDATE ZWORLDTRANSFORM SET ZTYPE=0 WHERE ZREGISTRATIONOVERLAY IS NOT NULL", "bad world transform.*ZTYPE"),
             ("UPDATE ZACTORPROPERTY SET ZTRANSPARENTBELOWMIN=0 WHERE Z22_DEFAULTDATASET=27",
              "bad display properties.*ZTRANSPARENTBELOWMIN"),
@@ -632,9 +674,10 @@ class BrainsightDraft(unittest.TestCase):
             ("UPDATE ZACTORPROPERTY SET ZVISIBILITY=1 WHERE Z22_DEFAULTDATASET=25", "bad display properties.*ZVISIBILITY"),
             ("UPDATE ZDATASET SET ZMASKOVERLAY=NULL WHERE ZTYPE=3", "bad paint segmentation"),
             ("UPDATE ZDATASET SET ZREGISTRATIONTYPE=1 WHERE ZTYPE=4", "bad companion mask"),
-            ("DELETE FROM Z_45SCENESSTRONG", "bad scene joins"),
+            ("DELETE FROM Z_44SCENESSTRONG", "bad scene joins"),
             ("DELETE FROM Z_22SCENESSTRONG", "bad scene joins"),
             ("UPDATE ZSCENE SET ZHASALLUSEROVERLAYS=0 WHERE ZNAME='Skin'", "bad scene flags"),
+            ("UPDATE ZSCENE SET ZRECTANGLESOPERATION=1 WHERE ZNAME='Skin'", "bad scene flags"),
             ("UPDATE ZSCENE SET ZUUID='wrong' WHERE ZUUID LIKE '%&AllTargets' AND ZNAME='Skin'", "missing scene"),
         ):
             with self.subTest(command=command):
@@ -653,22 +696,38 @@ class BrainsightDraft(unittest.TestCase):
         self.assertEqual(draft.read_bytes(), b"existing file")
 
     @unittest.skipUnless(sys.platform == "darwin" and bs.TEMPLATE.is_file() and shutil.which("swift"),
-                         "requires the local Brainsight 2.6b template and Swift")
+                         "requires the local Brainsight 2.5 template and Swift")
     def test_native_sqlite_round_trip_and_tamper_detection(self):
         meshes = self.add_meshes()
         draft = bs.build(self.folder, meshes=reversed(meshes))
         self.assertEqual(bs.validate(self.folder), {"overlays": 2, "rois": 1, "targets": 1, "grids": 1,
                                                     "grid_nodes": 9, "landmarks": 1, "reconstructions": 3})
+        app = Path("/Applications/Brainsight.app")
+        if (app / "Contents/Resources/BSProjectDocument.momd/BSProjectDocument20.mom").is_file():
+            check = subprocess.run(
+                ["swift", Path(__file__).with_name("check_brainsight_model.swift"), app, self.folder],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr)
+            self.assertIn("v20 schema, 73 entity hashes and all entity counts match", check.stdout)
         with closing(sqlite3.connect(draft)) as db, db:
             metadata = plistlib.loads(db.execute("SELECT Z_PLIST FROM Z_METADATA").fetchone()[0])
-            self.assertEqual(metadata["com.rogue-research.xcdatamodel-version"], 21)
-            self.assertEqual(metadata["NSStoreModelVersionIdentifiers"], ["BSProjectDocument21"])
-            self.assertEqual(len(metadata["NSStoreModelVersionHashes"]), 74)
+            self.assertEqual(metadata["com.rogue-research.xcdatamodel-version"], 20)
+            self.assertEqual(metadata["NSStoreModelVersionIdentifiers"], ["BSProjectDocument20"])
+            self.assertEqual(len(metadata["NSStoreModelVersionHashes"]), 73)
+            self.assertEqual(
+                bs._digest(sorted((k, v.hex()) for k, v in metadata["NSStoreModelVersionHashes"].items())),
+                bs.ENTITY_HASHES,
+            )
             self.assertEqual([r[0] for r in db.execute("SELECT ZNAME FROM ZRECONSTRUCTION ORDER BY Z_PK")],
                              [mesh.name for mesh in meshes])
             marker = db.execute("SELECT ZPOSITION FROM ZTARGETNODE WHERE ZNAME='DRAFT marker'").fetchone()[0]
             objects = plistlib.loads(marker)["$objects"]
-            self.assertEqual(objects[1]["com.rogue-research.version"], 3)
+            self.assertEqual(objects[1]["com.rogue-research.version"], 2)
+            self.assertIs(objects[1]["com.rogue-research.byteOrderIsLittleEndian"], True)
+            self.assertIs(objects[1]["needsEstimation"], True)
+            self.assertEqual((objects[1]["angleX"], objects[1]["angleY"], objects[1]["angleZ"]), (0.0, 0.0, 0.0))
+            self.assertNotIn("hasExplicitAngles", objects[1])
             matrix = struct.unpack("<16d", objects[objects[1]["transformData"].data])
             self.assertEqual((matrix[3], matrix[7], matrix[11]), (7.75, 20.5, 14.25))
             db.execute("UPDATE ZTARGETNODE SET ZANNOTATIONTYPE=1 WHERE ZNAME='DRAFT marker'")

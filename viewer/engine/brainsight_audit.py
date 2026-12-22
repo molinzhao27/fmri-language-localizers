@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline checks for a synthetic Brainsight 2.6b capture and trusted local exports."""
+"""Offline checks for a synthetic Brainsight 2.5 capture and trusted local exports."""
 
 import argparse
 from contextlib import closing
@@ -19,7 +19,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 
 from brainsight_plan import require, sha
-import brainsight_v21 as bs
+import brainsight_v20 as bs
 
 
 # Display regression tolerance in pixels at the capture's native resolution.
@@ -106,7 +106,7 @@ def check_capture(folder, capture):
 
 
 def compare_stores(master, local):
-    """Compare every row except replacement bookmarks, streaming large v21 archives."""
+    """Compare every row except replacement bookmarks, streaming large v20 archives."""
     with closing(bs._open_readonly(master)) as a, closing(bs._open_readonly(local)) as b:
         schema = "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
         require(list(a.execute(schema)) == list(b.execute(schema)), "Relink changed schema")
@@ -115,7 +115,7 @@ def compare_stores(master, local):
             quoted = '"' + name.replace('"', '""') + '"'
             columns = [c[1] for c in a.execute(f"PRAGMA table_info({quoted})")
                        if (name, c[1]) != ("ZFILEREFERENCE", "ZBOOKMARK")]
-            blobs = [c for c in columns if c in ("ZMESH", "ZSTRUCTUREDGRID1")]
+            blobs = [c for c in columns if c in ("ZMESH", "ZSTRUCTUREDGRID")]
             fields = ["rowid"]
             for col in columns:
                 ident = '"' + col.replace('"', '""') + '"'

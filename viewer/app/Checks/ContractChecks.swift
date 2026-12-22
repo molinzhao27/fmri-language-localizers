@@ -41,7 +41,7 @@ func checkContracts(_ root: URL, mesh: BinaryMesh, descriptor: MeshDescriptor) t
     let load = try JSONDecoder().decode(LoadResponse.self, from: Data("""
     {"subject":"D","t1_sha256":"hash","t1_shape":[3,3,3],"affine":[],"center_ras":[0,0,0],
      "meshes":{"L":{"path":"test","n_verts":3,"n_faces":1,"lesion_path":"mask.bin"}},
-     "tasks":[],"has_v21_template":false,"has_lesion":true,"lesion":{"source":"reviewed","volume_cm3":9.5,
+     "tasks":[],"has_v20_template":false,"has_lesion":true,"lesion":{"source":"reviewed","volume_cm3":9.5,
      "small_lesion_lt20cm3":true,"very_small_lesion_lt10cm3":true,"caution_flags":["review"]}}
     """.utf8))
     try expect(load.hasLesion == true && load.lesion?.source == "reviewed" && load.lesion?.volumeCm3 == 9.5 &&
@@ -283,7 +283,7 @@ private func checkLesionPreviewContracts(_ root: URL, mesh: BinaryMesh) throws {
     state.loaded = try JSONDecoder().decode(LoadResponse.self, from: Data("""
     {"subject":"D","t1_sha256":"hash","t1_shape":[192,244,232],
      "affine":[[1,0,0,-96],[0,1,0,-114],[0,0,1,-112],[0,0,0,1]],"center_ras":[0,0,0],"meshes":{},
-     "tasks":[],"has_v21_template":false}
+     "tasks":[],"has_v20_template":false}
     """.utf8))
     state.study = StudyContext(root: root, id: StudyID(subject: "D", session: nil), cache: root)
     state.meshes = meshes

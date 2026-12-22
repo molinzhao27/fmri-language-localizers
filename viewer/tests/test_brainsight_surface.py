@@ -19,7 +19,7 @@ from PIL import Image
 
 import brainsight_plan as bp
 import brainsight_surface as bs
-import brainsight_v21 as v21
+import brainsight_v20 as v20
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SURFACE_CLI = REPO_ROOT / "engine" / "brainsight_surface.py"
@@ -77,9 +77,9 @@ class SurfaceBridgeTests(unittest.TestCase):
         cls._td.cleanup()
 
     def check_capabilities(self, result):
-        self.assertEqual(v21.TEMPLATE.name, "MNIICBM152-v21.bsproj")
-        self.assertIs(result["has_v21_template"], v21.TEMPLATE.is_file())
-        available = v21.TEMPLATE.is_file() and sys.platform == "darwin" and bool(shutil.which("swift"))
+        self.assertEqual(v20.TEMPLATE.name, "MNIICBM152-v20.bsproj")
+        self.assertIs(result["has_v20_template"], v20.TEMPLATE.is_file())
+        available = v20.TEMPLATE.is_file() and sys.platform == "darwin" and bool(shutil.which("swift"))
         self.assertIs(result["can_build_native"], available)
 
     def test_native_capabilities_require_template_mac_and_swift(self):
@@ -90,9 +90,9 @@ class SurfaceBridgeTests(unittest.TestCase):
             (True, "linux", "/usr/bin/swift", False),
         ):
             with self.subTest(template=template, platform=platform, swift=swift), \
-                    patch.object(bs, "_has_v21_template", return_value=template), \
+                    patch.object(bs, "_has_v20_template", return_value=template), \
                     patch.object(sys, "platform", platform), patch.object(shutil, "which", return_value=swift):
-                self.assertEqual(bs._capabilities(), {"has_v21_template": template, "can_build_native": expected})
+                self.assertEqual(bs._capabilities(), {"has_v20_template": template, "can_build_native": expected})
 
     def test_01_discover_project_and_derivatives_roots(self):
         for root in (self.demo_root, self.deriv):
@@ -599,7 +599,7 @@ class SurfaceBridgeTests(unittest.TestCase):
         )
         self.assertFalse(res["has_bsproj"])
         self.assertEqual(res["reconstructions"], [])
-        self.assertFalse((out_dir / v21.DRAFT).exists())
+        self.assertFalse((out_dir / v20.DRAFT).exists())
         self.assertFalse((out_dir / "Relink.command").exists())
         self.assertEqual(res["summary"]["targets"], 3)
         self.assertEqual(res["summary"]["grids"], 1)
@@ -645,7 +645,7 @@ class SurfaceBridgeTests(unittest.TestCase):
         study = bp.Study("DEMO", self.deriv)
         for overlay, key in zip(raw["overlays"][-2:], (rest, task), strict=True):
             np.testing.assert_array_equal(nib.load(out / overlay["file"]).dataobj, study.volume(key).data)
-        self.assertEqual(len(v21._load_plan(out).overlays), 5)
+        self.assertEqual(len(v20._load_plan(out).overlays), 5)
 
     def test_export_review_only_extra_is_not_counted_as_live(self):
         request = {"targets": [{"key": bp.DEFAULT_MAP, "region": "L-precentral", "size": 1}],
@@ -659,7 +659,7 @@ class SurfaceBridgeTests(unittest.TestCase):
         self.assertEqual((extra["unit"], extra["threshold"], extra["extra"]), ("r", 1., True))
         self.assertIn(extra["review_file"], raw["images"])
         self.assertTrue(any("rest/55b_L" in w and "without a live overlay" in w for w in result["warnings"]))
-        self.assertEqual([o.kind for o in v21._load_plan(out).overlays], ["atlas", "z", "roi"])
+        self.assertEqual([o.kind for o in v20._load_plan(out).overlays], ["atlas", "z", "roi"])
 
     def test_08_pack_roundtrip(self):
         # Put an unrelated file in derivatives that should NOT be copied by pack

@@ -183,6 +183,17 @@ class RunCoverage(unittest.TestCase):
             self.assertEqual(int(archive["runs"]), 1)
             np.testing.assert_array_equal(archive["L"], [1, 1, 1, 0])
 
+    def test_panel_of_a_seed_without_maps_is_removed(self):
+        panel = self.surface / "sub-X/sub-X_seed-lang_ifg_surface.png"
+        panel.parent.mkdir(parents=True)
+        panel.write_bytes(b"png")
+        self.draw()
+        self.assertTrue(panel.exists())  # no resting results here at all, so nothing says it is outdated
+        (self.root / "derivatives/rest/sub-X").mkdir(parents=True)
+        self.draw()
+        self.assertFalse(panel.exists())
+        self.assertNotIn("rest", viewer_meta(panel.parent / "sub-X_desc-3d_viewer.html"))
+
     def page(self, run_qc):
         first = self.first / "sub-X"
         first.mkdir(parents=True, exist_ok=True)

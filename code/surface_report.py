@@ -483,7 +483,10 @@ def rest_maps_for(sub, hemis):
     out = []
     for key, title, *_ in resting_state.seeds_for(sub):
         paths = {h: rdir / f"sub-{sub}_seed-{key}_hemi-{h}_{resting_state.SUFFIX}" for h in "LR"}
-        if not all(p.exists() for p in paths.values()):
+        found = [p.exists() for p in paths.values()]
+        if not all(found):  # a seed without usable cortex has no maps (status in the rest summary)
+            if any(found):
+                print(f"WARNING: sub-{sub} seed {key}: map missing for one hemisphere; seed left out", file=sys.stderr)
             continue
         r_vals, nd = {}, {}
         for h in "LR":
@@ -680,6 +683,11 @@ def subject(sub):
             panel_figure(images, [t for t, *_ in VIEWS], f"sub-{sub}  {title}  ({label})",
                          out / f"sub-{sub}_task-{task}_contrast-{contrast}{suffix}_surface.png", note=note)
     rest = rest_maps_for(sub, hemis)
+    if (fl.ROOT / "derivatives" / "rest" / f"sub-{sub}").is_dir():
+        drawn = {f"sub-{sub}_seed-{key}_surface.png" for key, *_ in rest}
+        for old in out.glob(f"sub-{sub}_seed-*_surface.png"):
+            if old.name not in drawn:  # a panel of a seed that no longer has maps
+                old.unlink()
     if rest:
         rcols = lut().copy()
         vals = np.linspace(-REST_VMAX, REST_VMAX, 256)

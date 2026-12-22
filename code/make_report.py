@@ -252,36 +252,102 @@ def lesion_section(sub, deriv=None):
     return parts
 
 
+def rest_method(runs, seeds):
+    """Sentences on how the resting maps were made, read from the tables written with them.
+
+    Tables of older code versions lack some columns. What is missing tells which rule that code used.
+    """
+    used = [r for r in runs if r.get("status", "used") == "used"]
+    fields = set(runs[0]) if runs else set()
+    seed_fields = set(seeds[0]) if seeds else set()
+    values = lambda key: sorted({r[key] for r in used if r.get(key)}, key=lambda v: (len(v), v))
+    span = lambda key: "–".join(dict.fromkeys(values(key)[::max(1, len(values(key)) - 1)]))
+    out = []
+    if used:
+        high = span("high_pass_hz") or "0.01"  # fixed before it was recorded
+        low = span("low_pass_hz") if "low_pass_hz" in fields else "0.1"
+        band = f"{high}–{low} Hz band-pass" if low else f"high-pass only at {high} Hz (no low-pass)"
+        out.append(f"Filter: {band}, projected out together with the nuisance terms.")
+        if values("motion_terms"):
+            out.append(f"Nuisance terms: {span('motion_terms')} motion, {span('acompcor_terms')} combined-mask aCompCor, "
+                       "cortical global signal with its derivative, and a linear trend.")
+        if values("std_dvars_thr"):
+            out.append(f"Censoring: frames with FD above {span('fd_thr_mm')} mm or standardized DVARS above "
+                       f"{span('std_dvars_thr')}, plus one frame on either side unless the run fell back to a "
+                       "smaller model.")
+        fallback = [f"{r['run']} ({r['note']})" for r in used if r.get("note", "").startswith("Fallback")]
+        if fallback:
+            out.append("Fallback models: " + "; ".join(fallback) + ".")
+        skipped = [f"{r['run']} ({r.get('note', '')})" for r in runs if r not in used]
+        if skipped:
+            out.append("Runs without data in the maps: " + "; ".join(skipped) + ".")
+        if len(used) == 1:
+            out.append("One usable run: nothing is averaged, and there is no split-half comparison.")
+        else:
+            weights = "; ".join(f"{r['run']} {r['run_weight']}" for r in used if r.get("run_weight"))
+            rule = ("effective degrees of freedom of the whole cortex minus 3, at least 1"
+                    if "effective_dof" in fields else "residual dimensions")
+            out.append(f"Averaging: Fisher z over {len(used)} runs, weighted by {rule}"
+                       + (f" ({weights})" if weights else "") + ".")
+            if "split_half" in seed_fields:
+                halves = sorted({r["split_half"] for r in seeds if r["split_half"]})
+            elif "effective_dof" in fields:
+                pes = sorted({r.get("pe", "") for r in used})
+                halves = [f"phase encoding {pes[0]} vs {pes[1]}" if len(pes) == 2 else "alternate runs"]
+            else:
+                halves = ["the first two usable runs"]
+            if halves:
+                out.append("split_half_r is the whole-cortex spatial correlation, without the seed, between maps "
+                           f"averaged within each half: {' or '.join(halves)}.")
+    versions = sorted({r["method_version"] for r in seeds if r.get("method_version")})
+    if versions:
+        out.append("Z maps divide the averaged Fisher z by its standard error, from the effective degrees of freedom "
+                   "of each seed–vertex pair (z_dof_median is the median over cortex). They are "
+                   "standard normal for independent stationary series, and uncorrected for the number of vertices.")
+        out.append(f"Method version {', '.join(versions)}.")
+    else:
+        out.append("Method version not recorded: these maps come from an older version of resting_state.py."
+                   + (" Its Z maps used one effective degrees of freedom for the whole cortex, which overstates Z "
+                      "where the signal is mostly low-frequency." if "effective_dof" in fields else ""))
+    return out
+
+
 def rest_section(sub, rest_dir=None):
     """Build the resting tables and panels independently of task model selection."""
     parts = []
     if rest_dir is None:
         rest_dir = DERIV / "rest" / f"sub-{sub}"
-    rest_summary = rest_dir / f"sub-{sub}_rest_summary.tsv"
-    if rest_summary.exists():
-        modern = (rest_dir / f"sub-{sub}_gsr_sensitivity.tsv").exists()
-        with rest_summary.open() as f:
-            rrows = list(csv.DictReader(f, delimiter="\t"))
+
+    def rows(name):
+        path = rest_dir / f"sub-{sub}_{name}.tsv"
+        if not path.exists() or path.stat().st_size <= 3:
+            return []
+        with path.open() as f:
+            return list(csv.DictReader(f, delimiter="\t"))
+
+    if (rest_dir / f"sub-{sub}_rest_summary.tsv").exists():
+        seeds, runs = rows("rest_summary"), rows("rest_runs")
+        sensitivity, coverage, corrob = rows("gsr_sensitivity"), rows("seed_coverage"), rows("rest_task_corrob")
         parts.append("<h2>Resting-state functional connectivity (hcprest)</h2><p>Task-free seed-based functional "
-                     "connectivity computed on this participant's own cortical surface (5 mm surface smoothing, "
-                     "up to 24 motion terms and 10 combined-mask aCompCor components, cortical global signal, 0.01–0.10 Hz bandpass, "
-                     "FD &gt; 0.5 mm frame censoring, Fisher-z averaging). "
-                     "<code>split_half_r</code> is the whole-cortex spatial correlation between the first two usable runs "
-                     "excluding the seed. Also in the <a href='viewer.html#{sub}'>3D viewer</a> (under "
+                     "connectivity computed on this participant's own cortical surface (5 mm surface smoothing). "
+                     "Also in the <a href='viewer.html#{sub}'>3D viewer</a> (under "
                      "<i>Resting-state FC (hcprest)</i>).</p>".format(sub=frag(sub)))
-        if modern:
-            parts.append("<p>Joint cosine bandpass and nuisance projection. FD above 0.5 mm or standardized DVARS above 1.5 censors that frame and normally one adjacent "
-                         "frame on either side. Seed vertices and a 5 mm mesh margin are excluded from spatial "
+        parts.append("<ul>" + "".join(f"<li>{html.escape(line)}</li>" for line in rest_method(runs, seeds)) + "</ul>")
+        missing = [f"<li>{html.escape(r['title'])}: {html.escape(r['status'])}, no maps</li>"
+                   for r in seeds if r.get("status", "ok") != "ok"]
+        missing += [f"<li>{html.escape(r['title'])}: estimated without {html.escape(r['lost_runs'])}</li>"
+                    for r in seeds if r.get("status", "ok") == "ok" and r.get("lost_runs")]
+        if missing:
+            parts.append("<div class='warning'><strong>Seeds with too little usable cortex</strong> (fewer than 5 "
+                         f"vertices with signal in a run)<ul>{''.join(missing)}</ul></div>")
+        if sensitivity:
+            parts.append("<p>Seed vertices and a 5 mm mesh margin are excluded from spatial "
                          "comparisons. Hatching uses resting signal in each hemisphere and flags weak signal in "
                          "any run. Same-visit agreement does not test between-day stability.</p>")
-            with (rest_dir/f"sub-{sub}_gsr_sensitivity.tsv").open() as f:
-                parts.append("<details><summary>Global signal regression and DVARS sensitivity</summary>" +
-                             table(list(csv.DictReader(f,delimiter="\t")), ["run","seed","map_r_with_vs_without_gsr","map_r_with_vs_without_dvars"]) +
-                             "</details>")
-        coverage = rest_dir / f"sub-{sub}_seed_coverage.tsv"
-        if coverage.exists():
-            with coverage.open() as f:
-                entries = list(csv.DictReader(f, delimiter="\t"))
+            parts.append("<details><summary>Global signal regression and DVARS sensitivity</summary>" +
+                         table(sensitivity, ["run","seed","map_r_with_vs_without_gsr","map_r_with_vs_without_dvars"]) +
+                         "</details>")
+        if coverage:
             parts.append("<p>Seeds use anatomical labels. Posterior MTG and STG use the same anatomical "
                          "boundary as the production analysis. HCP labels are group atlas projections. "
                          "The dorsal precentral half is a hand proxy. Overlapping seeds are dependent. "
@@ -289,37 +355,35 @@ def rest_section(sub, rest_dir=None):
                          "<details><summary>Seed coverage by run</summary>"
                          "<p>Counts are cortical vertices. Valid signal exceeds 10% of the hemisphere median. "
                          "Weak signal is below 40%, including missing coverage.</p>" +
-                         table(entries, ["run", "seed", "hemi", "vertices", "valid", "weak"]) + "</details>")
-        rest_runs_tsv = rest_dir / f"sub-{sub}_rest_runs.tsv"
-        if rest_runs_tsv.exists():
-            with rest_runs_tsv.open() as f:
-                reader = csv.DictReader(f, delimiter="\t")
-                columns = ["run", "status", "residual_dim", "note", "censor_mode", "motion_terms",
-                           "acompcor_terms", "pe", "startup", "std_dvars_thr", "additional_frames_dvars",
-                           "tr_s", "n_trs", "duration_min", "good_trs", "censored_trs", "fd_mean_mm", "fd_thr_mm"]
-                fields = reader.fieldnames or []
-                if "censor_mode" in fields:
-                    parts.append("<p>Fisher-z averages weight each usable run by its residual dimensions. "
-                                 "Fewer than 40 indicate low degrees of freedom. Startup frames remain "
-                                 "censored in all modes. Skipped runs contribute no data.</p>")
-                parts.append(table(reader, [c for c in columns if c in fields]))
+                         table(coverage, [c for c in ("run", "seed", "hemi", "vertices", "valid", "weak", "estimated")
+                                          if c in coverage[0]]) + "</details>")
+        if runs:
+            columns = ["run", "status", "residual_dim", "effective_dof", "run_weight", "note", "censor_mode",
+                       "motion_terms", "acompcor_terms", "high_pass_hz", "low_pass_hz", "pe", "startup",
+                       "std_dvars_thr", "additional_frames_dvars", "tr_s", "n_trs", "duration_min", "good_trs",
+                       "censored_trs", "fd_mean_mm", "fd_thr_mm"]
+            if "censor_mode" in runs[0]:
+                parts.append("<p>Fewer than 40 residual dimensions indicate low degrees of freedom. Startup frames "
+                             "remain censored in all modes. Skipped runs contribute no data.</p>")
+            parts.append(table(runs, [c for c in columns if c in runs[0]]))
         columns = ["seed", "title", "runs", "total_min", "split_half_r", "contra_homolog_mean_r",
                    "contra_homolog_peak_r", "pct_cortex_r>0.25", "top_task_match"]
-        if rrows and "lesion_overlap_pct" in rrows[0]:
+        if seeds:
+            columns += [c for c in ("status", "lost_runs", "z_dof_median") if c in seeds[0]]
+        if seeds and "lesion_overlap_pct" in seeds[0]:
             columns += ["lesion_overlap_pct", "lesion_flagged"]
             parts.append("<p>Seeds with at least 25% of their vertices in the lesion are flagged "
                          "(<code>lesion_flagged</code>). Lesioned cortex is left out of the global signal.</p>")
         parts.append("<p>Task matches and spatial correlations below use the original AR(1) surface maps.</p>"
-                     + table(rrows, columns))
-        rest_corrob = rest_dir / f"sub-{sub}_rest_task_corrob.tsv"
-        if rest_corrob.exists() and rest_corrob.stat().st_size > 3:
-            with rest_corrob.open() as f:
-                crows = list(csv.DictReader(f, delimiter="\t"))
+                     + table(seeds, columns))
+        if corrob:
             parts.append("<details><summary>Resting-state vs task surface-map spatial correlations (click to expand)</summary>"
-                         + table(crows, ["seed", "task_contrast", "r_whole_cortex", "r_R_precentral",
-                                         "r_L_temporal", "r_R_temporal"]) + "</details>")
+                         + table(corrob, [c for c in ("seed", "task_contrast", "r_whole_cortex", "r_L_precentral",
+                                                      "r_R_precentral", "r_L_temporal", "r_R_temporal")
+                                          if c in corrob[0]]) + "</details>")
         surface = DERIV / "surface" / f"sub-{sub}"
-        rpngs = [(r["title"], surface / f"sub-{sub}_seed-{r['seed']}_surface.png") for r in rrows]
+        rpngs = [(r["title"], surface / f"sub-{sub}_seed-{r['seed']}_surface.png")
+                 for r in seeds if r.get("status", "ok") == "ok"]
         rpngs = [(t, p) for t, p in rpngs if p.exists()]
         if rpngs:
             parts.append("<div class='restgrid'>"

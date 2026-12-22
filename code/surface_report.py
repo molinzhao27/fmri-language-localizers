@@ -527,7 +527,7 @@ def viewer(sub, hemis, tasks, sampled, no_data, path, my=None, my_range=None, re
         entry = {"title": title, "levels": levels, "first": first, "pairs": []}
         counts = hemis["L"].get("counts", {})
         if task in counts:
-            entry["runs"] = len(fl.runs_for(sub,task))
+            entry["runs"] = len(fl.usable_runs(sub, task))  # the counts cover only the runs in the maps
             entry["counts"] = {h: chunk(parts, f"{task}.runs.{h}", d["counts"][task].astype(np.uint16))
                                for h,d in hemis.items()}
         for a, b, contrast, paths in found:
@@ -615,6 +615,8 @@ def subject(sub):
             count_path = fl.OUT/f"sub-{sub}"/"estimates"/f"sub-{sub}_task-{task}_hemi-{h}_desc-runs.shape.gii"
             if count_path.exists():
                 d["counts"][task] = nib.load(count_path).darrays[0].data
+    # Full coverage means every run in the maps. Preprocessed runs left out of them do not count.
+    usable = {task: len(fl.usable_runs(sub, task)) for task in {t for h in "LR" for t in hemis[h]["counts"]}}
     wanted = {(task, contrast): paths for task, contrast, _, paths in maps}
     wanted.update({(task, contrast): paths for task, _, _, _, found in tasks for _, _, contrast, paths in found})
     sampled, no_data, coverage = {}, {}, {}
@@ -651,7 +653,7 @@ def subject(sub):
     for task, *_ in tasks:
         if all(task in hemis[h]["counts"] for h in "LR"):
             inputs = viewer_inputs.setdefault(task, {})
-            inputs["runs"] = len(fl.runs_for(sub, task))
+            inputs["runs"] = usable[task]
             for h in "LR":
                 inputs[h] = hemis[h]["counts"][task].astype(np.uint16)
     for task, inputs in viewer_inputs.items():
@@ -668,9 +670,8 @@ def subject(sub):
             images = []
             mark = no_data[task,contrast,v].copy()
             if v=="surface" and task in hemis["L"]["counts"]:
-                n = len(fl.runs_for(sub,task))
                 for h in hemis:
-                    mark[h] = mark[h] | (hemis[h]["cortex"] & (hemis[h]["counts"][task]<n))
+                    mark[h] = mark[h] | (hemis[h]["cortex"] & (hemis[h]["counts"][task] < usable[task]))
             for view in views:
                 rgb = np.vstack([map_colors(hemis[h],sampled[task,contrast,v][h],
                                             mark[h],table)

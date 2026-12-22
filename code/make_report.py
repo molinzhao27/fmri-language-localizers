@@ -330,6 +330,20 @@ def rest_section(sub, rest_dir=None):
     return parts
 
 
+def excluded_runs(rows):
+    """Preprocessed task runs left out of the maps, with the recorded reasons, or "" if none are."""
+    left_out = [r for r in rows if r.get("used") == "no"]
+    if not left_out:
+        return ""
+    task = lambda r: r["run"].split("_task-")[-1].split("_")[0]
+    lost = sorted({task(r) for r in left_out} - {task(r) for r in rows if r.get("used") != "no"})
+    items = "".join(f"<li><b>{html.escape(r['run'])}</b>: "
+                    f"{html.escape(r.get('exclusion_reason') or 'no reason recorded')}</li>" for r in left_out)
+    return ("<div class='warning'><strong>Runs left out of the task maps</strong>"
+            f"<ul>{items}</ul>Run counts and coverage hatching refer to the remaining runs."
+            + (f" <b>No usable run, so no maps: {html.escape(', '.join(lost))}.</b>" if lost else "") + "</div>")
+
+
 # Assemble the participant HTML report linking QC, validation, task maps, rest FC, and myelin.
 def main(sub):
     out = DERIV / "reports" / f"sub-{sub}.html"
@@ -486,10 +500,12 @@ def main(sub):
     if motor.exists():
         with motor.open() as f:
             q = list(csv.DictReader(f,delimiter="\t"))
+        columns = ["run","motor_source","presses","status","spikes","start_time_s","aCompCor"]
+        columns += [c for c in ("used", "exclusion_reason") if q and c in q[0]]  # absent in older results
         parts.append("<h2>Task regressors</h2><p>Press counts describe modeled motor events. "
                      "Missing logs leave motor confounding unresolved. Zero recorded presses do not establish inactivity. "
                      "EvLab probe timestamps and matched ALM diaries take precedence over scored-trial counts.</p>"
-                     +table(q,["run","motor_source","presses","status","spikes","start_time_s","aCompCor"]))
+                     + excluded_runs(q) + table(q, columns))
     summary = first / f"sub-{sub}_summary.tsv"
     if summary.exists():
         with summary.open() as f:

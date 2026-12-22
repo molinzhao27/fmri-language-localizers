@@ -693,6 +693,7 @@ class PipelineChecks(unittest.TestCase):
         with patch.object(fl, "ROOT", self.base), patch.object(fl, "FMRIPREP", deriv / "fmriprep"), \
                 patch.object(fl, "OUT", deriv / "firstlevel"), patch.object(check_outputs, "D", deriv), \
                 patch.object(rest, "OUT", deriv / "rest"), \
+                patch.object(fl, "usable_runs", return_value=["run1"]), \
                 patch.object(fl, "runs_for", return_value=["run1"]):
             # Compute sampled & no_data exactly as surface_report.subject() does.
             tasks = report.viewer_tasks("X")

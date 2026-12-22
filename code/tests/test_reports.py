@@ -1,15 +1,23 @@
 """Synthetic tests for the phase-encoding axis, run coverage and exclusion listing, viewer lifecycle and extras."""
 
+import contextlib
+import io
+import json
+import re
 import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest.mock import patch
 
 import nibabel as nib
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+import firstlevel as fl
+import make_report
 import regional_qc
+import surface_report as report
 
 LPS = np.diag([-1.0, -1.0, 1.0])
 
@@ -93,6 +101,121 @@ class PhaseEncodingAxis(unittest.TestCase):
         self.itk(self.names[0], self.head, params=[0.0] * 12)
         with self.assertRaisesRegex(ValueError, "Singular"):
             self.axis()
+
+
+def shape_gii(path, values):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = np.asarray(values, np.float32)
+    nib.save(nib.gifti.GiftiImage(darrays=[nib.gifti.GiftiDataArray(data, intent="NIFTI_INTENT_SHAPE")]), path)
+
+
+def tiny_hemi(x):
+    verts = np.array([[x, 0, 0], [x, 10, 0], [x, 10, 10], [x, 0, 10]], float)
+    return {"verts": verts, "faces": np.array([[0, 1, 2], [0, 2, 3]]), "gray": np.full(4, 0.6),
+            "normals": np.tile([np.sign(x), 0, 0], (4, 1)), "cortex": np.ones(4, bool)}
+
+
+def viewer_meta(path):
+    return json.loads(re.search(r"^const META = (.*);$", Path(path).read_text(), re.M).group(1))
+
+
+class RunCoverage(unittest.TestCase):
+    """Two runs were preprocessed, one is usable: cortex seen in that one is fully covered."""
+
+    task, contrast = "production", "sprod_gt_wprod"
+    dropped = [("run-02", ["missing condition: sprod", "contrast variance <3x & rising"])]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.first = self.root / "derivatives/firstlevel"
+        self.surface = self.root / "derivatives/surface"
+
+    def draw(self):
+        stem = self.first / f"sub-X/sub-X_task-{self.task}"
+        zmap = Path(f"{stem}_contrast-{self.contrast}_hemi-L_zmap.shape.gii")
+        for h in "LR":
+            shape_gii(Path(str(zmap).replace("_hemi-L", f"_hemi-{h}")), [5, 5, 5, 0])
+            # Vertex 3 has no data in the usable run either.
+            shape_gii(stem.parent / f"estimates/sub-X_task-{self.task}_hemi-{h}_desc-runs.shape.gii", [1, 1, 1, 0])
+        spec = fl.TASKS[self.task]
+        found = [("sprod", "wprod", self.contrast, {"surface": zmap})]
+        marks = []
+
+        class FakeView:
+            def __init__(self, hemis, shown, *_):
+                self.shown = shown
+
+            def draw(self, rgb):
+                return rgb
+
+        def spy(hemi, z, no_data, table, rest=False):
+            marks.append(no_data.copy())
+            return np.zeros((4, 3))
+
+        with contextlib.ExitStack() as s:
+            for target, name, value in (
+                (fl, "ROOT", self.root), (fl, "OUT", self.first), (report, "OUT", self.surface),
+                (report, "View", FakeView), (report, "map_colors", spy),
+                (fl, "runs_for", lambda sub, task: ["run-01", "run-02"]),
+                (fl, "filter_usable_runs", lambda sub, task, cache=None: (["run-01"], self.dropped)),
+                (fl, "usable_runs", lambda sub, task: ["run-01"]),
+                (report, "maps_for", lambda sub: [(self.task, self.contrast, "t", {"surface": zmap})]),
+                (report, "load_hemi", lambda sub, h: tiny_hemi(-10.0 if h == "L" else 10.0)),
+                (report, "cortex_mask", lambda sub, h, n: np.ones(n, bool)),
+                (report, "signal_ratios", lambda sub, hemis: None),
+                (report, "viewer_tasks", lambda sub: [(self.task, spec["title"], [("sprod", "a"), ("wprod", "b")],
+                                                       ("sprod", "wprod"), found)]),
+                (report, "myelin", lambda sub: None), (report, "panel_figure", lambda *a, **k: None),
+            ):
+                s.enter_context(patch.object(target, name, value))
+            s.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            report.subject("X")
+        return marks
+
+    def test_panels_viewer_and_native_inputs_count_usable_runs(self):
+        for mark in self.draw():
+            np.testing.assert_array_equal(mark, [False, False, False, True])
+        out = self.surface / "sub-X"
+        self.assertEqual(viewer_meta(out / "sub-X_desc-3d_viewer.html")["tasks"][0]["runs"], 1)
+        with np.load(out / f"sub-X_task-{self.task}_desc-coverage.npz") as archive:
+            self.assertEqual(int(archive["runs"]), 1)
+            np.testing.assert_array_equal(archive["L"], [1, 1, 1, 0])
+
+    def page(self, run_qc):
+        first = self.first / "sub-X"
+        first.mkdir(parents=True, exist_ok=True)
+        (first / "sub-X_run_qc.tsv").write_text(run_qc)
+        with patch.object(make_report, "DERIV", self.root / "derivatives"), \
+                patch.object(make_report, "ROOT", self.root), contextlib.redirect_stdout(io.StringIO()):
+            make_report.main("X")
+        return (self.root / "derivatives/reports/sub-X.html").read_text()
+
+    head = "run\tmotor_source\tpresses\tstatus\tspikes\tstart_time_s\taCompCor"
+    ran = "sub-X_task-{}_run-{}\ttrial RT\t12\tOK\t3\t0.0\ta_comp_cor_00"
+    unused = "sub-X_task-{}_run-{}\tn/a\tn/a\tn/a\tn/a\tn/a\tn/a"
+
+    def test_report_lists_excluded_runs_with_reasons(self):
+        page = self.page("\n".join([
+            f"{self.head}\tused\texclusion_reason",
+            self.ran.format("production", "01") + "\tyes\t",
+            self.unused.format("production", "02") + "\tno\tmissing condition: sprod; variance <3x & rising",
+            self.unused.format("syllableseq", "01") + "\tno\tmissing condition: unit"]))
+        listed = page.split("Runs left out of the task maps", 1)[1].split("</div>", 1)[0]
+        self.assertIn("sub-X_task-production_run-02", listed)
+        self.assertIn("missing condition: sprod; variance &lt;3x &amp; rising", listed)
+        self.assertNotIn("sub-X_task-production_run-01", listed)
+        self.assertIn("No usable run, so no maps: syllableseq", listed)
+        self.assertIn("<th>used</th>", page)
+
+    def test_report_without_selection_columns_or_exclusions(self):
+        old = self.page(f"{self.head}\n{self.ran.format('production', '01')}\n")
+        self.assertIn("<td>sub-X_task-production_run-01</td>", old)
+        self.assertNotIn("<th>used</th>", old)
+        self.assertNotIn("Runs left out", old)
+        new = self.page(f"{self.head}\tused\texclusion_reason\n{self.ran.format('production', '01')}\tyes\t\n")
+        self.assertNotIn("Runs left out", new)
 
 
 if __name__ == "__main__":

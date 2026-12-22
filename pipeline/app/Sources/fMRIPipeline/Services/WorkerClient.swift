@@ -750,6 +750,17 @@ public actor WorkerClient {
 
     // MARK: - Typed Commands
 
+    /// Seconds to wait for a reply. The engine limits each of its own steps and explains which one failed, so these
+    /// have to be longer than its limits added up (testTheAppWaitsLongerThanTheEngine).
+    enum Limit {
+        static let connectivity: TimeInterval = 90
+        static let query: TimeInterval = 90
+        static let startJob: TimeInterval = 120
+        static let lesion: TimeInterval = 3 * 3600
+        static let sync: TimeInterval = 2.5 * 3600
+        static let push: TimeInterval = 12 * 3600
+    }
+
     public func ping() async throws -> PingResult {
         try await call(cmd: "ping", params: EmptyParams(), timeout: 15)
     }
@@ -781,7 +792,7 @@ public actor WorkerClient {
         struct Params: Encodable, Sendable {
             let profile_id: String
         }
-        return try await call(cmd: "check_connectivity", params: Params(profile_id: profileId), timeout: 45, isolated: true)
+        return try await call(cmd: "check_connectivity", params: Params(profile_id: profileId), timeout: Limit.connectivity, isolated: true)
     }
 
     public func inspectRaw(
@@ -878,16 +889,25 @@ public actor WorkerClient {
     public func pushStaged(
         profileId: String,
         bundle: StagedBundle,
+        confirmNewSession: Bool = false,
+        overwriteExisting: Bool = false,
         onEvent: (@Sendable (WorkerEvent) -> Void)? = nil
     ) async throws -> PushStagedResult {
         struct Params: Encodable, Sendable {
             let profile_id: String
             let bundle: StagedBundle
+            let confirm_new_session: Bool
+            let overwrite_existing: Bool
         }
         return try await call(
             cmd: "push_staged",
-            params: Params(profile_id: profileId, bundle: bundle),
-            timeout: 3600,
+            params: Params(
+                profile_id: profileId,
+                bundle: bundle,
+                confirm_new_session: confirmNewSession,
+                overwrite_existing: overwriteExisting
+            ),
+            timeout: Limit.push,
             isolated: true,
             onEvent: onEvent
         )
@@ -901,7 +921,7 @@ public actor WorkerClient {
         return try await call(
             cmd: "remote_plan",
             params: Params(profile_id: profileId, subject_id: subjectId),
-            timeout: 60
+            timeout: Limit.query
         )
     }
 
@@ -909,7 +929,7 @@ public actor WorkerClient {
         struct Params: Encodable, Sendable {
             let profile_id: String
         }
-        return try await call(cmd: "list_subjects", params: Params(profile_id: profileId), timeout: 45)
+        return try await call(cmd: "list_subjects", params: Params(profile_id: profileId), timeout: Limit.query)
     }
 
     public func startJob(
@@ -920,7 +940,8 @@ public actor WorkerClient {
         reusePreproc: Bool,
         reuseQc: Bool,
         totalThreads: Int?,
-        totalMemMb: Int?
+        totalMemMb: Int?,
+        allowConcurrent: Bool = false
     ) async throws -> JobStartResult {
         struct Params: Encodable, Sendable {
             let profile_id: String
@@ -931,6 +952,7 @@ public actor WorkerClient {
             let reuse_qc: Bool
             let total_threads: Int?
             let total_mem_mb: Int?
+            let allow_concurrent: Bool
         }
         return try await call(
             cmd: "start_job",
@@ -942,9 +964,11 @@ public actor WorkerClient {
                 reuse_preproc: reusePreproc,
                 reuse_qc: reuseQc,
                 total_threads: totalThreads,
-                total_mem_mb: totalMemMb
+                total_mem_mb: totalMemMb,
+                allow_concurrent: allowConcurrent
             ),
-            timeout: 60
+            timeout: Limit.startJob,
+            isolated: true  // The shared worker repeats a request whose reply was lost, which could start a job twice.
         )
     }
 
@@ -956,7 +980,8 @@ public actor WorkerClient {
         return try await call(
             cmd: "stop_job",
             params: Params(profile_id: profileId, subject_id: subjectId),
-            timeout: 45
+            timeout: Limit.query,
+            isolated: true
         )
     }
 
@@ -968,7 +993,7 @@ public actor WorkerClient {
         return try await call(
             cmd: "job_status",
             params: Params(profile_id: profileId, subject_id: subjectId),
-            timeout: 45
+            timeout: Limit.query
         )
     }
 
@@ -981,7 +1006,7 @@ public actor WorkerClient {
         return try await call(
             cmd: "tail_log",
             params: Params(profile_id: profileId, subject_id: subjectId, lines: lines),
-            timeout: 30
+            timeout: Limit.query
         )
     }
 
@@ -999,7 +1024,7 @@ public actor WorkerClient {
         return try await call(
             cmd: "upload_reviewed_lesion",
             params: Params(profile_id: profileId, subject_id: subjectId, mask_path: maskPath),
-            timeout: 600,
+            timeout: Limit.lesion,
             isolated: true,
             onEvent: onEvent
         )
@@ -1008,16 +1033,18 @@ public actor WorkerClient {
     public func syncResults(
         profileId: String,
         subjectId: String,
+        allowRunning: Bool = false,
         onEvent: (@Sendable (WorkerEvent) -> Void)? = nil
     ) async throws -> SyncResult {
         struct Params: Encodable, Sendable {
             let profile_id: String
             let subject_id: String
+            let allow_running: Bool
         }
         return try await call(
             cmd: "sync_results",
-            params: Params(profile_id: profileId, subject_id: subjectId),
-            timeout: 3600,
+            params: Params(profile_id: profileId, subject_id: subjectId, allow_running: allowRunning),
+            timeout: Limit.sync,
             isolated: true,
             onEvent: onEvent
         )

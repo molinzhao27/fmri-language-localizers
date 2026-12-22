@@ -185,6 +185,11 @@ public struct SeriesItem: Codable, Sendable, Equatable, Identifiable {
     public var matchedEventsJson: String
     public var matchConfidence: String
     public var clockResidualS: Double?
+    /// Trigger minus scan start, after the session's clock offset.
+    public var clockResidualSignedS: Double?
+    public var applyOnsetCorrection: Bool
+    /// Run number in the assigned behavior log.
+    public var behaviorRun: Int?
     public var fmapPairing: String
     public var bidsRelpath: String
     public var warnings: [String]
@@ -214,6 +219,9 @@ public struct SeriesItem: Codable, Sendable, Equatable, Identifiable {
         matchedEventsJson: String = "",
         matchConfidence: String = "none",
         clockResidualS: Double? = nil,
+        clockResidualSignedS: Double? = nil,
+        applyOnsetCorrection: Bool = false,
+        behaviorRun: Int? = nil,
         fmapPairing: String = "none",
         bidsRelpath: String = "",
         warnings: [String] = [],
@@ -242,6 +250,9 @@ public struct SeriesItem: Codable, Sendable, Equatable, Identifiable {
         self.matchedEventsJson = matchedEventsJson
         self.matchConfidence = matchConfidence
         self.clockResidualS = clockResidualS
+        self.clockResidualSignedS = clockResidualSignedS
+        self.applyOnsetCorrection = applyOnsetCorrection
+        self.behaviorRun = behaviorRun
         self.fmapPairing = fmapPairing
         self.bidsRelpath = bidsRelpath
         self.warnings = warnings
@@ -272,10 +283,58 @@ public struct SeriesItem: Codable, Sendable, Equatable, Identifiable {
         case matchedEventsJson = "matched_events_json"
         case matchConfidence = "match_confidence"
         case clockResidualS = "clock_residual_s"
+        case clockResidualSignedS = "clock_residual_signed_s"
+        case applyOnsetCorrection = "apply_onset_correction"
+        case behaviorRun = "behavior_run"
         case fmapPairing = "fmap_pairing"
         case bidsRelpath = "bids_relpath"
         case warnings
         case errors
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        include = try c.decodeIfPresent(Bool.self, forKey: .include) ?? true
+        sourceNifti = try c.decodeIfPresent(String.self, forKey: .sourceNifti) ?? ""
+        sourceJson = try c.decodeIfPresent(String.self, forKey: .sourceJson) ?? ""
+        seriesNumber = try c.decodeIfPresent(Int.self, forKey: .seriesNumber) ?? 0
+        seriesDescription = try c.decodeIfPresent(String.self, forKey: .seriesDescription) ?? ""
+        protocolName = try c.decodeIfPresent(String.self, forKey: .protocolName) ?? ""
+        acquisitionTime = try c.decodeIfPresent(String.self, forKey: .acquisitionTime) ?? ""
+        acquisitionDate = try c.decodeIfPresent(String.self, forKey: .acquisitionDate) ?? ""
+        modality = try c.decodeIfPresent(String.self, forKey: .modality) ?? "ignore"
+        task = try c.decodeIfPresent(String.self, forKey: .task) ?? ""
+        run = try c.decodeIfPresent(Int.self, forKey: .run) ?? 1
+        fmapAcq = try c.decodeIfPresent(String.self, forKey: .fmapAcq) ?? ""
+        peDirection = try c.decodeIfPresent(String.self, forKey: .peDirection) ?? ""
+        peLabel = try c.decodeIfPresent(String.self, forKey: .peLabel) ?? ""
+        trS = try c.decodeIfPresent(Double.self, forKey: .trS) ?? 0
+        nVolumes = try c.decodeIfPresent(Int.self, forKey: .nVolumes) ?? 0
+        durationS = try c.decodeIfPresent(Double.self, forKey: .durationS) ?? 0
+        imageType = try c.decodeIfPresent([String].self, forKey: .imageType) ?? []
+        matchedEventsTsv = try c.decodeIfPresent(String.self, forKey: .matchedEventsTsv) ?? ""
+        matchedEventsJson = try c.decodeIfPresent(String.self, forKey: .matchedEventsJson) ?? ""
+        matchConfidence = try c.decodeIfPresent(String.self, forKey: .matchConfidence) ?? "none"
+        clockResidualS = try c.decodeIfPresent(Double.self, forKey: .clockResidualS)
+        clockResidualSignedS = try c.decodeIfPresent(Double.self, forKey: .clockResidualSignedS)
+        applyOnsetCorrection = try c.decodeIfPresent(Bool.self, forKey: .applyOnsetCorrection) ?? false
+        behaviorRun = try c.decodeIfPresent(Int.self, forKey: .behaviorRun)
+        fmapPairing = try c.decodeIfPresent(String.self, forKey: .fmapPairing) ?? "none"
+        bidsRelpath = try c.decodeIfPresent(String.self, forKey: .bidsRelpath) ?? ""
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        errors = try c.decodeIfPresent([String].self, forKey: .errors) ?? []
+    }
+
+    /// Put another behavior log on this scan. A shift chosen for the earlier log does not apply to it.
+    public mutating func assignEvents(tsv: String, json: String, confidence: String) {
+        matchedEventsTsv = tsv
+        matchedEventsJson = json
+        matchConfidence = confidence
+        clockResidualS = nil
+        clockResidualSignedS = nil
+        applyOnsetCorrection = false
+        behaviorRun = nil
     }
 }
 
@@ -393,6 +452,78 @@ public struct FmapSummary: Codable, Sendable, Equatable {
     }
 }
 
+/// A problem the engine found in a plan. An overridable error can be confirmed by the user, one at a time.
+public struct PlanIssue: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var severity: String
+    public var message: String
+    /// Empty for an issue of the whole plan.
+    public var seriesId: String
+    public var overridable: Bool
+    public var confirmed: Bool
+
+    public init(
+        id: String,
+        severity: String = "error",
+        message: String = "",
+        seriesId: String = "",
+        overridable: Bool = false,
+        confirmed: Bool = false
+    ) {
+        self.id = id
+        self.severity = severity
+        self.message = message
+        self.seriesId = seriesId
+        self.overridable = overridable
+        self.confirmed = confirmed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, severity, message, overridable, confirmed
+        case seriesId = "series_id"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        severity = try c.decodeIfPresent(String.self, forKey: .severity) ?? "error"
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? id
+        seriesId = try c.decodeIfPresent(String.self, forKey: .seriesId) ?? ""
+        overridable = try c.decodeIfPresent(Bool.self, forKey: .overridable) ?? false
+        confirmed = try c.decodeIfPresent(Bool.self, forKey: .confirmed) ?? false
+    }
+
+    public var isWarning: Bool { severity == "warning" }
+    public var canConfirm: Bool { !isWarning && overridable && !confirmed }
+    /// A trigger 3 to 30 s off its scan. Further off, the log more likely belongs to another scan.
+    public var offersOnsetCorrection: Bool { canConfirm && id.hasPrefix("clock-residual") }
+}
+
+/// Who the input holds, as counts and dates. Zero means the input does not say.
+public struct InputIdentity: Codable, Sendable, Equatable {
+    public var patients: Int
+    public var studies: Int
+    public var scanDates: [String]
+
+    public init(patients: Int = 0, studies: Int = 0, scanDates: [String] = []) {
+        self.patients = patients
+        self.studies = studies
+        self.scanDates = scanDates
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case patients, studies
+        case scanDates = "scan_dates"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        patients = try c.decodeIfPresent(Int.self, forKey: .patients) ?? 0
+        studies = try c.decodeIfPresent(Int.self, forKey: .studies) ?? 0
+        scanDates = try c.decodeIfPresent([String].self, forKey: .scanDates) ?? []
+    }
+}
+
 public struct IngestPlan: Codable, Sendable, Equatable {
     public var mode: String
     public var workDir: String
@@ -412,6 +543,13 @@ public struct IngestPlan: Codable, Sendable, Equatable {
     public var behaviorRuns: [BehaviorRun]
     public var sourcedataFiles: [String]
     public var fmapSummary: FmapSummary
+    public var behaviorSubjectId: String
+    public var behaviorSessionId: String
+    public var behaviorDate: String
+    public var scanDate: String
+    public var inputIdentity: InputIdentity
+    public var issues: [PlanIssue]
+    public var confirmedIssueIds: [String]
     public var ingestWarnings: [String]
     public var warnings: [String]
     public var errors: [String]
@@ -436,6 +574,13 @@ public struct IngestPlan: Codable, Sendable, Equatable {
         behaviorRuns: [BehaviorRun] = [],
         sourcedataFiles: [String] = [],
         fmapSummary: FmapSummary = FmapSummary(),
+        behaviorSubjectId: String = "",
+        behaviorSessionId: String = "",
+        behaviorDate: String = "",
+        scanDate: String = "",
+        inputIdentity: InputIdentity = InputIdentity(),
+        issues: [PlanIssue] = [],
+        confirmedIssueIds: [String] = [],
         ingestWarnings: [String] = [],
         warnings: [String] = [],
         errors: [String] = [],
@@ -459,6 +604,13 @@ public struct IngestPlan: Codable, Sendable, Equatable {
         self.behaviorRuns = behaviorRuns
         self.sourcedataFiles = sourcedataFiles
         self.fmapSummary = fmapSummary
+        self.behaviorSubjectId = behaviorSubjectId
+        self.behaviorSessionId = behaviorSessionId
+        self.behaviorDate = behaviorDate
+        self.scanDate = scanDate
+        self.inputIdentity = inputIdentity
+        self.issues = issues
+        self.confirmedIssueIds = confirmedIssueIds
         self.ingestWarnings = ingestWarnings
         self.warnings = warnings
         self.errors = errors
@@ -484,6 +636,13 @@ public struct IngestPlan: Codable, Sendable, Equatable {
         case behaviorRuns = "behavior_runs"
         case sourcedataFiles = "sourcedata_files"
         case fmapSummary = "fmap_summary"
+        case behaviorSubjectId = "behavior_subject_id"
+        case behaviorSessionId = "behavior_session_id"
+        case behaviorDate = "behavior_date"
+        case scanDate = "scan_date"
+        case inputIdentity = "input_identity"
+        case issues
+        case confirmedIssueIds = "confirmed_issue_ids"
         case ingestWarnings = "_ingest_warnings"
         case warnings
         case errors
@@ -510,10 +669,26 @@ public struct IngestPlan: Codable, Sendable, Equatable {
         behaviorRuns = try c.decodeIfPresent([BehaviorRun].self, forKey: .behaviorRuns) ?? []
         sourcedataFiles = try c.decodeIfPresent([String].self, forKey: .sourcedataFiles) ?? []
         fmapSummary = try c.decodeIfPresent(FmapSummary.self, forKey: .fmapSummary) ?? FmapSummary()
+        behaviorSubjectId = try c.decodeIfPresent(String.self, forKey: .behaviorSubjectId) ?? ""
+        behaviorSessionId = try c.decodeIfPresent(String.self, forKey: .behaviorSessionId) ?? ""
+        behaviorDate = try c.decodeIfPresent(String.self, forKey: .behaviorDate) ?? ""
+        scanDate = try c.decodeIfPresent(String.self, forKey: .scanDate) ?? ""
+        inputIdentity = try c.decodeIfPresent(InputIdentity.self, forKey: .inputIdentity) ?? InputIdentity()
+        issues = try c.decodeIfPresent([PlanIssue].self, forKey: .issues) ?? []
+        confirmedIssueIds = try c.decodeIfPresent([String].self, forKey: .confirmedIssueIds) ?? []
         ingestWarnings = try c.decodeIfPresent([String].self, forKey: .ingestWarnings) ?? []
         warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
         errors = try c.decodeIfPresent([String].self, forKey: .errors) ?? []
         canStage = try c.decodeIfPresent(Bool.self, forKey: .canStage) ?? false
+    }
+
+    /// Every problem to show: the issues, and any message only listed in `errors` or `warnings`, as an engine
+    /// without `issues` does.
+    public var allIssues: [PlanIssue] {
+        var seen = Set(issues.map(\.message))
+        return issues + [("error", errors), ("warning", warnings)].flatMap { severity, messages in
+            messages.filter { seen.insert($0).inserted }.map { PlanIssue(id: $0, severity: severity, message: $0) }
+        }
     }
 }
 
@@ -664,6 +839,11 @@ public struct SubjectStatus: Codable, Sendable, Equatable, Identifiable {
     public var localDerivativesSynced: Bool
     public var lastUpdated: String
     public var logPath: String
+    /// Sessions added or replaced since the last run.
+    public var unprocessedSessions: [String]
+
+    /// DONE_REVIEW is a run that finished, but whose outputs failed a check.
+    public var isFinished: Bool { state == "DONE" || state == "DONE_REVIEW" }
 
     public init(
         subjectId: String,
@@ -685,7 +865,8 @@ public struct SubjectStatus: Codable, Sendable, Equatable, Identifiable {
         localViewerPath: String = "",
         localDerivativesSynced: Bool = false,
         lastUpdated: String = "",
-        logPath: String = ""
+        logPath: String = "",
+        unprocessedSessions: [String] = []
     ) {
         self.subjectId = subjectId
         self.population = population
@@ -707,6 +888,7 @@ public struct SubjectStatus: Codable, Sendable, Equatable, Identifiable {
         self.localDerivativesSynced = localDerivativesSynced
         self.lastUpdated = lastUpdated
         self.logPath = logPath
+        self.unprocessedSessions = unprocessedSessions
     }
 
     enum CodingKeys: String, CodingKey {
@@ -730,6 +912,7 @@ public struct SubjectStatus: Codable, Sendable, Equatable, Identifiable {
         case localDerivativesSynced = "local_derivatives_synced"
         case lastUpdated = "last_updated"
         case logPath = "log_path"
+        case unprocessedSessions = "unprocessed_sessions"
     }
 
     public init(from decoder: Decoder) throws {
@@ -754,6 +937,7 @@ public struct SubjectStatus: Codable, Sendable, Equatable, Identifiable {
         localDerivativesSynced = try c.decodeIfPresent(Bool.self, forKey: .localDerivativesSynced) ?? false
         lastUpdated = try c.decodeIfPresent(String.self, forKey: .lastUpdated) ?? ""
         logPath = try c.decodeIfPresent(String.self, forKey: .logPath) ?? ""
+        unprocessedSessions = try c.decodeIfPresent([String].self, forKey: .unprocessedSessions) ?? []
     }
 }
 
@@ -895,12 +1079,25 @@ public struct PushStagedResult: Codable, Sendable, Equatable {
     public var uploadedToPc: Bool
     public var remoteRawdataPath: String
     public var lesionUploaded: Bool
+    /// "new_subject", "new_session", "resume" or "replace".
+    public var uploadKind: String
+    /// Where each machine moved the session this upload replaced.
+    public var replacedDirs: [String]
 
-    public init(uploadedToRelay: Bool, uploadedToPc: Bool, remoteRawdataPath: String, lesionUploaded: Bool) {
+    public init(
+        uploadedToRelay: Bool,
+        uploadedToPc: Bool,
+        remoteRawdataPath: String,
+        lesionUploaded: Bool,
+        uploadKind: String = "",
+        replacedDirs: [String] = []
+    ) {
         self.uploadedToRelay = uploadedToRelay
         self.uploadedToPc = uploadedToPc
         self.remoteRawdataPath = remoteRawdataPath
         self.lesionUploaded = lesionUploaded
+        self.uploadKind = uploadKind
+        self.replacedDirs = replacedDirs
     }
 
     enum CodingKeys: String, CodingKey {
@@ -908,6 +1105,18 @@ public struct PushStagedResult: Codable, Sendable, Equatable {
         case uploadedToPc = "uploaded_to_pc"
         case remoteRawdataPath = "remote_rawdata_path"
         case lesionUploaded = "lesion_uploaded"
+        case uploadKind = "upload_kind"
+        case replacedDirs = "replaced_dirs"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        uploadedToRelay = try c.decode(Bool.self, forKey: .uploadedToRelay)
+        uploadedToPc = try c.decode(Bool.self, forKey: .uploadedToPc)
+        remoteRawdataPath = try c.decode(String.self, forKey: .remoteRawdataPath)
+        lesionUploaded = try c.decodeIfPresent(Bool.self, forKey: .lesionUploaded) ?? false
+        uploadKind = try c.decodeIfPresent(String.self, forKey: .uploadKind) ?? ""
+        replacedDirs = try c.decodeIfPresent([String].self, forKey: .replacedDirs) ?? []
     }
 }
 
@@ -1016,19 +1225,32 @@ public struct SyncResult: Codable, Sendable, Equatable {
     public var localDerivativesDir: String
     public var localReportPath: String
     public var localViewerPath: String
+    public var warnings: [String]
+    /// Holds the earlier versions of replaced files; empty if there were none.
+    public var backupDir: String
+    public var replaced: Int
+    public var keptNewer: Int
 
     public init(
         syncedToRelay: Bool,
         syncedToLocal: Bool,
         localDerivativesDir: String,
         localReportPath: String,
-        localViewerPath: String
+        localViewerPath: String,
+        warnings: [String] = [],
+        backupDir: String = "",
+        replaced: Int = 0,
+        keptNewer: Int = 0
     ) {
         self.syncedToRelay = syncedToRelay
         self.syncedToLocal = syncedToLocal
         self.localDerivativesDir = localDerivativesDir
         self.localReportPath = localReportPath
         self.localViewerPath = localViewerPath
+        self.warnings = warnings
+        self.backupDir = backupDir
+        self.replaced = replaced
+        self.keptNewer = keptNewer
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1037,6 +1259,23 @@ public struct SyncResult: Codable, Sendable, Equatable {
         case localDerivativesDir = "local_derivatives_dir"
         case localReportPath = "local_report_path"
         case localViewerPath = "local_viewer_path"
+        case warnings
+        case backupDir = "backup_dir"
+        case replaced
+        case keptNewer = "kept_newer"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        syncedToRelay = try c.decode(Bool.self, forKey: .syncedToRelay)
+        syncedToLocal = try c.decode(Bool.self, forKey: .syncedToLocal)
+        localDerivativesDir = try c.decode(String.self, forKey: .localDerivativesDir)
+        localReportPath = try c.decodeIfPresent(String.self, forKey: .localReportPath) ?? ""
+        localViewerPath = try c.decodeIfPresent(String.self, forKey: .localViewerPath) ?? ""
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        backupDir = try c.decodeIfPresent(String.self, forKey: .backupDir) ?? ""
+        replaced = try c.decodeIfPresent(Int.self, forKey: .replaced) ?? 0
+        keptNewer = try c.decodeIfPresent(Int.self, forKey: .keptNewer) ?? 0
     }
 }
 
@@ -1045,20 +1284,28 @@ public struct LesionUploadResult: Codable, Sendable, Equatable {
     public var sha256: String
     public var remotePath: String
     public var relayPath: String
+    /// False when the volume and QC image still describe the previous mask.
     public var metricsUpdated: Bool
+    public var warnings: [String]
+    /// Where the earlier mask was kept, one line per machine.
+    public var backups: [String]
 
     public init(
         subjectId: String,
         sha256: String,
         remotePath: String,
         relayPath: String,
-        metricsUpdated: Bool
+        metricsUpdated: Bool,
+        warnings: [String] = [],
+        backups: [String] = []
     ) {
         self.subjectId = subjectId
         self.sha256 = sha256
         self.remotePath = remotePath
         self.relayPath = relayPath
         self.metricsUpdated = metricsUpdated
+        self.warnings = warnings
+        self.backups = backups
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1067,6 +1314,18 @@ public struct LesionUploadResult: Codable, Sendable, Equatable {
         case remotePath = "remote_path"
         case relayPath = "relay_path"
         case metricsUpdated = "metrics_updated"
+        case warnings, backups
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        subjectId = try c.decode(String.self, forKey: .subjectId)
+        sha256 = try c.decode(String.self, forKey: .sha256)
+        remotePath = try c.decode(String.self, forKey: .remotePath)
+        relayPath = try c.decodeIfPresent(String.self, forKey: .relayPath) ?? ""
+        metricsUpdated = try c.decode(Bool.self, forKey: .metricsUpdated)
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        backups = try c.decodeIfPresent([String].self, forKey: .backups) ?? []
     }
 }
 

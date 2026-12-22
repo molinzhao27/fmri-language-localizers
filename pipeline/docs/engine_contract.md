@@ -31,6 +31,7 @@ This document defines the exact JSON-line IPC protocol between the native macOS 
   | `EXISTING_DATA` | `push_staged` | `overwrite_existing` | The session is stored with different, or additional, files |
   | `OTHER_JOB_RUNNING` | `start_job` | `allow_concurrent` | Another subject is being processed |
   | `SUBJECT_RUNNING` | `sync_results` | `allow_running` | The results are being rewritten by a run |
+- The app waits longer than the engine's own time limits added up (`WorkerClient.Limit`), so the engine can say which step failed. When a `start_job` is cancelled or its reply is lost, the app asks `job_status` rather than sending it again.
 - Every command is also invokable as a CLI subcommand (`python3 pipeline/engine/worker.py <command> --json-params '...'`) for testing and shell scripting.
 
 ---

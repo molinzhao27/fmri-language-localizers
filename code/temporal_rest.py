@@ -171,7 +171,8 @@ def run(sub):
         for scan in scans
     ]
     rows = []
-    for tr in sorted({r.tr for runs in designs.values() for r in runs}):
+    # Runs of a task share their TR to 1 ms (firstlevel.py refuses others); headers can differ by less.
+    for tr in sorted({round(r.tr, 3) for runs in designs.values() for r in runs}):
         recordings = [[resample_series(y, src_tr, tr) for y, src_tr in pair] for pair in base_recordings]
         # Same vertex identities across acquisitions, finite non-constant signal in every scan.
         for j in (0, 1):
@@ -183,7 +184,7 @@ def run(sub):
             for pair in recordings:
                 pair[j] = pair[j][:, valid]
         for task, runs in designs.items():
-            if any(r.tr != tr for r in runs):
+            if round(runs[0].tr, 3) != tr:
                 continue
             # Each task run fits entirely inside one recording. Never concatenate
             # across a phase-encoding switch or reuse a segment within a task.

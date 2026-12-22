@@ -11,21 +11,6 @@ import validate as val
 from scipy.stats import norm
 
 
-def _usable_runs(sub, task):
-    """Return runs for (sub, task) containing all contrast conditions (filtering truncated runs)."""
-    getter = getattr(fl, "usable_runs", None)
-    if getter is not None:
-        return list(getter(sub, task))
-    spec = fl.TASKS[task]
-    needed = fl.contrast_conditions(spec)
-    mp = spec.get("model_presses", False)
-    return [
-        b
-        for b in fl.runs_for(sub, task)
-        if not (needed - set(fl.task_events(b, spec["conditions"], model_presses=mp)["trial_type"]))
-    ]
-
-
 # Compare across-visit overlap (Dice, r) and within-visit run agreement on shared surface vertices.
 def comparison(sub):
     first = fl.OUT / f"sub-{sub}"
@@ -33,7 +18,7 @@ def comparison(sub):
     rows = []
     repeat = []
     for task, spec in fl.TASKS.items():
-        bolds = _usable_runs(sub, task)
+        bolds = val.block_runs(sub, task)
         if len(bolds) < 2:
             continue
         stems = [p.name.split("_space-")[0] for p in bolds]

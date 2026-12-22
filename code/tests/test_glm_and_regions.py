@@ -82,15 +82,18 @@ class FirstLevelTests(unittest.TestCase):
 
         run1 = func_fp / "sub-S1_ses-01_task-readinglocalizer_run-01_space-T1w_desc-preproc_bold.nii.gz"
         run2 = func_fp / "sub-S1_ses-01_task-readinglocalizer_run-02_space-T1w_desc-preproc_bold.nii.gz"
-        run1.touch()
-        run2.touch()
+        for bold in (run1, run2):
+            nib.save(nib.Nifti1Image(np.zeros((1, 1, 1, 30), np.uint8), np.eye(4)), bold)
+            bold.with_name(bold.name.replace(".nii.gz", ".json")).write_text(
+                json.dumps({"RepetitionTime": 2.0, "SliceTimingCorrected": True, "StartTime": 1.0})
+            )
 
-        # Run 1 has both sentence and nonword; run 2 is truncated and missing nonword.
+        # Run 1 has both sentence and nonword; run 2 is missing nonword.
         (func_ev / "sub-S1_ses-01_task-readinglocalizer_run-01_events.tsv").write_text(
-            "onset\tduration\ttrial_type\n0.0\t6.0\tsentence\n8.0\t6.0\tnonword\n"
+            "onset\tduration\ttrial_type\n0.0\t12.0\tsentence\n24.0\t12.0\tnonword\n"
         )
         (func_ev / "sub-S1_ses-01_task-readinglocalizer_run-02_events.tsv").write_text(
-            "onset\tduration\ttrial_type\n0.0\t6.0\tsentence\n8.0\t6.0\tfixation\n"
+            "onset\tduration\ttrial_type\n0.0\t12.0\tsentence\n24.0\t12.0\tfixation\n"
         )
 
         with patch.object(fl, "ROOT", self.root), patch.object(fl, "FMRIPREP", self.fmriprep), patch.object(
@@ -98,7 +101,7 @@ class FirstLevelTests(unittest.TestCase):
         ):
             kept, dropped = fl.filter_usable_runs("S1", "readinglocalizer")
             self.assertEqual(kept, [run1])
-            self.assertEqual(dropped, [(run2, ["nonword"])])
+            self.assertEqual(dropped, [(run2, ["no nonword blocks scanned"])])
             self.assertEqual(fl.usable_runs("S1", "readinglocalizer"), [run1])
 
     def test_timing_slice_timing_and_null_start_time_warnings(self):
@@ -451,7 +454,7 @@ class SurfaceGlmTests(unittest.TestCase):
         ev.to_csv(ev_dir / "sub-S1_task-almwordgeneration_events.tsv", sep="\t", index=False)
 
         bold_t1w = func / "sub-S1_task-almwordgeneration_space-T1w_desc-preproc_bold.nii.gz"
-        bold_t1w.touch()
+        nib.save(nib.Nifti1Image(np.zeros((1, 1, 1, n_vols), np.uint8), np.eye(4)), bold_t1w)
         bold_t1w.with_name(bold_t1w.name.replace(".nii.gz", ".json")).write_text(
             json.dumps({"RepetitionTime": tr, "SliceTimingCorrected": True, "StartTime": 1.0})
         )

@@ -6,6 +6,7 @@ Usage: temporal.py SUBJECT [--task TASK] [--domain volume|surface]
 import argparse
 import itertools
 import json
+import sys
 
 import calibration as cal
 import firstlevel as fl
@@ -28,21 +29,6 @@ from scipy.stats import norm
 SEED = 805619
 DRAWS = 500
 NOMINAL = norm.sf(fl.Z_THRESHOLD)
-
-
-def _usable_runs(sub, task):
-    """Return runs for (sub, task) containing all contrast conditions (filtering truncated runs)."""
-    getter = getattr(fl, "usable_runs", None)
-    if getter is not None:
-        return list(getter(sub, task))
-    spec = fl.TASKS[task]
-    needed = fl.contrast_conditions(spec)
-    mp = spec.get("model_presses", False)
-    return [
-        b
-        for b in fl.runs_for(sub, task)
-        if not (needed - set(fl.task_events(b, spec["conditions"], model_presses=mp)["trial_type"]))
-    ]
 
 
 def _steady_mask(r):
@@ -131,7 +117,7 @@ def _interleaved_volume_folds(xyz):
 # Build each run's design matrix, contrasts, and individual-block regressors.
 def designs(sub, task):
     spec = fl.TASKS[task]
-    runs = [val.Run(b) for b in _usable_runs(sub, task)]
+    runs = [val.Run(b) for b in val.block_runs(sub, task)]
     cond = fl.block_conditions(spec)
     mp = spec.get("model_presses", False)
     for r in runs:
@@ -414,6 +400,9 @@ def write_map(root, name, data, mask, domain):
 def analyze(sub, task, domain, kernels):
     runs, cond = designs(sub, task)
     if not runs:
+        if fl.runs_for(sub, task):
+            print(f"WARNING: sub-{sub} {task}: no run has enough blocks for the block GLS; no maps made",
+                  file=sys.stderr, flush=True)
         return
     print("Fitting", sub, task, domain, flush=True)
     maps = fl.OUT / f"sub-{sub}" / "temporal" / domain / task
@@ -487,6 +476,7 @@ def analyze(sub, task, domain, kernels):
         summary.append(
             {
                 "contrast": name,
+                "runs": len(fits),
                 "n": len(z),
                 "positive": (z > fl.Z_THRESHOLD).sum(),
                 "negative": (z < -fl.Z_THRESHOLD).sum(),

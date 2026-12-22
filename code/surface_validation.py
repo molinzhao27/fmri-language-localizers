@@ -134,6 +134,11 @@ def check(sub):
             pairs.extend(compare(sub, task, name, visits, est, area=areas))
         if task not in calibration.SPECS:
             continue
+        usable, bolds = bolds, val.block_runs(sub, task)
+        if not bolds:
+            rows.append(dict(check=f"surface null: {task} ({fl.NOISE_MODEL})", result="SKIP",
+                             detail="too few blocks to shuffle in every usable run"))
+            continue
         runs = [val.Run(b) for b in bolds]
         series = [[] for _ in runs]
         for h in "LR":
@@ -153,6 +158,8 @@ def check(sub):
         result, draws = calibration.diagnostic(
             task, runs, [np.column_stack(y) for y in series], fl.NOISE_MODEL, "surface"
         )
+        if len(bolds) < len(usable):
+            result["detail"] += f"; {len(usable) - len(bolds)} of {len(usable)} usable runs left out (too few blocks)"
         rows.append(result)
         draws.to_csv(out / f"sub-{sub}_task-{task}_surface_draws.tsv", sep="\t", index=False)
         print(result, flush=True)

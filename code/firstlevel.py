@@ -44,6 +44,8 @@ NOISE_MODEL = "ar1"
 FD_SPIKE_MM = 0.9
 MAX_CENSORED_PCT = 30.0
 Z_THRESHOLD = 3.1  # nominal one-sided Gaussian display threshold, empirically uncalibrated
+MAX_VARIANCE_RATIO = 3.0  # adding a run with over 3x the variance makes an equal-weight mean of two runs worse
+FULL_LENGTH = 0.9  # a condition scanned for at least this share of its usual time counts as complete
 
 
 def derivatives_dir():
@@ -318,31 +320,105 @@ def runs_for(sub, task):
     return sorted(FMRIPREP.glob(f"sub-{sub}/**/func/sub-{sub}_*task-{task}_*space-T1w_desc-preproc_bold.nii.gz"))
 
 
-def filter_usable_runs(sub, task, cache=None):
-    """Split a subject's runs for `task` into (kept_bolds, dropped_reasons).
+def scanned_seconds(blks, scan_end):
+    """Seconds of each condition inside the scan (events keep their planned duration past its end)."""
+    end = np.minimum(blks["onset"] + blks["duration"], scan_end)
+    return (end - blks["onset"].clip(lower=0)).clip(lower=0).groupby(blks["trial_type"]).sum()
 
-    Each dropped entry is `(bold, sorted_missing_conditions)`. If `cache` (a dict) is provided,
-    maps each `bold` to `(raw_events, task_events_df)` to avoid re-reading events downstream.
+
+def run_coverage(blks, spec, frame_times, scan_end):
+    """What a run can say about the task's contrasts: (design variance per named contrast, seconds
+    scanned per contrast condition, reasons it can't be used).
+
+    The variance c(X'X)^-1 c' comes from the task design and drift alone, so head motion and button
+    presses never decide which runs count."""
+    from nilearn.glm import expression_to_contrast_vector
+    from nilearn.glm.first_level import make_first_level_design_matrix
+
+    needed = sorted(contrast_conditions(spec))
+    scanned = scanned_seconds(blks, scan_end).reindex(needed, fill_value=0.0)
+    missing = [c for c in needed if not scanned[c] > 0]
+    if missing:
+        return {}, scanned, [f"no {c} blocks scanned" for c in missing]
+    dm = make_first_level_design_matrix(frame_times, blks, hrf_model=HRF_MODEL, drift_model="cosine",
+                                        high_pass=high_pass(spec))
+    x, cols = dm.to_numpy(), list(dm.columns)
+    pinv = np.linalg.pinv(x)
+    row_space = pinv @ x  # a condition whose unit vector is not in it can't be estimated
+    lost = [c for c in needed if not np.allclose(row_space[cols.index(c)], np.eye(len(cols))[cols.index(c)], atol=1e-6)]
+    if lost:
+        return {}, scanned, [f"{c} can't be estimated (only {scanned[c]:.1f} s scanned)" for c in lost]
+    if np.linalg.matrix_rank(x) < len(cols):
+        return {}, scanned, ["rank-deficient task design"]
+    variances = {name: float(((expression_to_contrast_vector(expr, cols) @ pinv) ** 2).sum())
+                 for name, expr in spec["contrasts"].items()}
+    return variances, scanned, []
+
+
+def select_runs(coverage):
+    """Choose the runs of a task to pool from {run: run_coverage(...)}, as (kept, [(run, reasons)]).
+
+    Runs are averaged with equal weights, so a run that stopped early can make the pooled estimate
+    worse than leaving it out: with two runs that happens above 3 times the better run's variance.
+    Block order alone can change ProdLoc's design variance by more than that, so the limit applies
+    only to runs that scanned less of a condition than the others; full-length runs always stay."""
+    dropped = {run: reasons for run, (_, _, reasons) in coverage.items() if reasons}
+    kept = [run for run in coverage if run not in dropped]
+    if kept:
+        longest = pd.concat([coverage[run][1] for run in kept], axis=1).max(axis=1)
+        short = [run for run in kept if (coverage[run][1] < FULL_LENGTH * longest).any()]
+    while len(kept) > 1:  # drop the worst run first: the best run is then found among the rest
+        best = {name: min(coverage[run][0][name] for run in kept) for name in coverage[kept[0]][0]}
+        ratios = {run: max((coverage[run][0][name] / best[name], name) for name in best)
+                  for run in kept if run in short}
+        worst = max(ratios, key=ratios.get, default=None)
+        if worst is None or ratios[worst][0] <= MAX_VARIANCE_RATIO:
+            break
+        ratio, name = ratios[worst]
+        dropped[worst] = [f"cut short: design variance of {name} is {ratio:.1f}x the best run's "
+                          f"(limit {MAX_VARIANCE_RATIO:g}x)"]
+        kept.remove(worst)
+    return kept, [(run, dropped[run]) for run in coverage if run in dropped]
+
+
+def short_conditions(blks, scanned):
+    """Contrast conditions with less than one full block scanned, as "name (seconds)"."""
+    task_blocks = blks[blks["trial_type"].isin(scanned.index)].sort_values("onset")
+    # Only the last block can be cut (its later trials are missing), so the others give the usual length.
+    whole = task_blocks["duration"].iloc[:-1] if len(task_blocks) > 1 else task_blocks["duration"]
+    usual = float(whole.median())
+    return [f"{c} ({scanned[c]:.1f} of {usual:.0f} s)" for c in scanned.index if scanned[c] < FULL_LENGTH * usual]
+
+
+def filter_usable_runs(sub, task, cache=None):
+    """Split a subject's runs for `task` into (kept_bolds, [(bold, reasons)]): the one rule for which
+    runs every analysis uses. A run is left out when a contrast condition was not scanned or can't be
+    estimated, or when it was cut so short that pooling it would hurt (see select_runs).
+
+    If `cache` (a dict) is provided, it maps each `bold` to `(raw_events, task_events_df)` to avoid
+    re-reading events downstream.
     """
     spec = TASKS[task]
-    needed = contrast_conditions(spec)
-    model_presses = spec.get("model_presses", False)
-    kept, dropped = [], []
+    coverage, blks = {}, {}
     for bold in runs_for(sub, task):
         raw_ev = events_for(bold)
-        tev = _task_events_from_raw(raw_ev, spec["conditions"], model_presses=model_presses)
+        blks[bold] = _task_events_from_raw(raw_ev, spec["conditions"])
         if cache is not None:
-            cache[bold] = (raw_ev, tev)
-        missing = sorted(needed - set(tev["trial_type"]))
-        if missing:
-            dropped.append((bold, missing))
-        else:
-            kept.append(bold)
+            cache[bold] = (raw_ev, _task_events_from_raw(raw_ev, spec["conditions"], spec.get("model_presses", False)))
+        tr, slice_ref = timing(bold)
+        n_vols = nib.load(bold).shape[3]
+        coverage[bold] = run_coverage(blks[bold], spec, tr * (np.arange(n_vols) + slice_ref), n_vols * tr)
+    kept, dropped = select_runs(coverage)
+    for bold in kept:
+        short = short_conditions(blks[bold], coverage[bold][1])
+        if short:
+            warnings.warn(f"{bold.name}: less than one full block scanned of {', '.join(short)}; "
+                          "its maps are close to uninformative", UserWarning, stacklevel=2)
     return kept, dropped
 
 
 def usable_runs(sub, task):
-    """Canonical filtered list of runs for `sub` and `task` containing all required contrast conditions."""
+    """The runs of `task` that every analysis uses (see filter_usable_runs)."""
     return filter_usable_runs(sub, task)[0]
 
 
@@ -456,6 +532,7 @@ def check_design(subjects):
     raw = ROOT / "rawdata"
     for sub in subjects:
         for task, spec in TASKS.items():
+            designs, coverage = {}, {}
             for bold in sorted(raw.glob(f"sub-{sub}/**/func/sub-{sub}_*task-{task}_*bold.nii.gz")):
                 img = nib.load(bold)
                 meta = shift_events.bids_metadata(bold, raw)
@@ -469,15 +546,24 @@ def check_design(subjects):
                 rel = bold.parent.relative_to(raw)
                 raw_ev = pd.read_csv(EVENTS / rel / bold.name.replace("_bold.nii.gz", "_events.tsv"), sep="\t")
                 raw_ev = motor_events.attach(raw_ev, raw / rel / bold.name.replace("_bold.nii.gz", "_events.tsv"))
-                ev = _task_events_from_raw(raw_ev, spec["conditions"], model_presses=spec.get("model_presses", False))
-                dm = make_first_level_design_matrix(frame_times, ev, hrf_model=HRF_MODEL, drift_model="cosine",
-                                                    high_pass=high_pass(spec))
+                designs[bold] = (frame_times, _task_events_from_raw(raw_ev, spec["conditions"], spec.get("model_presses", False)))
+                coverage[bold] = run_coverage(_task_events_from_raw(raw_ev, spec["conditions"]), spec, frame_times,
+                                              img.shape[3] * tr)
+            left_out = dict(select_runs(coverage)[1])
+            for bold, (frame_times, ev) in designs.items():
                 summary = ev.groupby("trial_type").agg(n=("onset", "size"), mean_s=("duration", "mean"))
                 desc = ", ".join(f"{c} {r.n}x{r.mean_s:.0f}s" for c, r in summary.iterrows())
+                head = f"{bold.name[:-12]:<55} {desc:<75} "
+                note = f"  LEFT OUT: {'; '.join(left_out[bold])}" if bold in left_out else ""
+                if coverage[bold][2]:  # no design to describe: a contrast condition is missing
+                    print(head + note.strip())
+                    continue
+                dm = make_first_level_design_matrix(frame_times, ev, hrf_model=HRF_MODEL, drift_model="cosine",
+                                                    high_pass=high_pass(spec))
                 rank = np.linalg.matrix_rank(dm.to_numpy())
                 worst = max(spec["contrasts"], key=lambda n: se_inflation(dm, spec["contrasts"][n]))
-                print(f"{bold.name[:-12]:<55} {desc:<75} rank {rank}/{dm.shape[1]}  "
-                      f"high-pass {1 / high_pass(spec):.0f} s: SE x{se_inflation(dm, spec['contrasts'][worst])} ({worst})")
+                print(f"{head}rank {rank}/{dm.shape[1]}  high-pass {1 / high_pass(spec):.0f} s: "
+                      f"SE x{se_inflation(dm, spec['contrasts'][worst])} ({worst}){note}")
 
 
 def roi_masks(dseg, affine):
@@ -714,6 +800,32 @@ def fit_volume_glm(bolds, design_matrices, mask_img, smoothing_fwhm, lesion_mask
     return _VolumeGLM(masker, labels_list, results_list, design_matrices)
 
 
+# One row per preprocessed task run, used or not. "n/a" marks what only a fit can tell.
+RUN_QC_COLUMNS = ["run", "used", "exclusion_reason", "motor_source", "presses", "status", "spikes",
+                  "censored_pct", "residual_df", "start_time_s", "aCompCor"]
+
+
+def motor_qc(trials, model_presses):
+    return {"motor_source": trials.attrs.get("motor_source", "trial RT" if model_presses else "n/a"),
+            "presses": len(press_events(trials)) if model_presses else 0}
+
+
+def censored_percent(conf):
+    """Share of frames with their own regressor (start-up or head-motion spike), in percent."""
+    cols = [c for c in conf.columns if c.startswith(("non_steady_state_outlier", "fd_spike_"))]
+    return round(100.0 * float((conf[cols].fillna(0).to_numpy(dtype=float) != 0).any(axis=1).mean()), 1) if cols else 0.0
+
+
+def excluded_run_qc(bold, reasons, trials, model_presses):
+    """The run_qc row of a run that was left out."""
+    conf, n_spikes = confounds_for(str(bold).split("_space-")[0] + "_desc-confounds_timeseries.tsv")
+    tr, slice_ref = timing(bold)
+    return dict(run=bold.name.split("_space-")[0], used="no", exclusion_reason="; ".join(reasons),
+                **motor_qc(trials, model_presses), status="EXCLUDED", spikes=n_spikes,
+                censored_pct=censored_percent(conf), residual_df="n/a", start_time_s=round(tr * slice_ref, 4),
+                aCompCor="n/a")
+
+
 # Fit smoothed and unsmoothed T1w-space GLMs for every task a subject completed
 def fit_subject(sub):
     from nilearn.glm.first_level import make_first_level_design_matrix
@@ -740,9 +852,17 @@ def fit_subject(sub):
         model_presses = spec.get("model_presses", False)
         run_cache = {}
         bolds, dropped = filter_usable_runs(sub, task, cache=run_cache)
-        for bold, missing in dropped:
-            print(f"sub-{sub} {task}: leaving out {bold.name} (no {', '.join(missing)} events)", flush=True)
+        for bold, reasons in dropped:
+            print(f"WARNING: sub-{sub} {task}: leaving out {bold.name} ({'; '.join(reasons)})", file=sys.stderr, flush=True)
+            qc.append(excluded_run_qc(bold, reasons, run_cache[bold][0], model_presses))
         if not bolds:
+            if dropped:
+                print(f"WARNING: sub-{sub} {task}: NO USABLE RUN out of {len(dropped)}; the task has no maps",
+                      file=sys.stderr, flush=True)
+                stale = sorted(out.glob(f"sub-{sub}_task-{task}_contrast-*_stat-z.*"))
+                if stale:
+                    print(f"WARNING: {len(stale)} maps of {task} from an earlier analysis are still in {out}; "
+                          "delete them or re-run process_subject.sh", file=sys.stderr, flush=True)
             continue
         timings = [timing(b) for b in bolds]
         trs = {round(t, 3) for t, _ in timings}
@@ -791,13 +911,7 @@ def fit_subject(sub):
             if residual_df <= 0:
                 raise ValueError(f"sub-{sub} {bold.name}: non-positive residual degrees of freedom ({residual_df})")
             dms.append(dm)
-            censor_cols = [c for c in conf.columns if c.startswith(("non_steady_state_outlier", "fd_spike_"))]
-            n_censored = (
-                int((conf[censor_cols].fillna(0).to_numpy(dtype=float) != 0).any(axis=1).sum())
-                if censor_cols
-                else 0
-            )
-            censored_pct = round(100.0 * n_censored / n_vols, 1) if n_vols else 0.0
+            censored_pct = censored_percent(conf)
             high_motion = censored_pct > MAX_CENSORED_PCT
             if high_motion:
                 warnings.warn(
@@ -806,13 +920,15 @@ def fit_subject(sub):
                     UserWarning,
                     stacklevel=2,
                 )
-            n_keys = len(press_events(trials)) if model_presses else 0
-            src = trials.attrs.get("motor_source", "trial RT" if model_presses else "n/a")
+            motor = motor_qc(trials, model_presses)
+            blks = ev[ev["trial_type"] != "press"]
+            short = short_conditions(blks, scanned_seconds(blks, n_vols * t_r).reindex(sorted(contrast_conditions(spec))))
             qc.append(dict(
                 run=bold.name.split("_space-")[0],
-                motor_source=src,
-                presses=n_keys,
-                status="WARN" if (model_presses and not n_keys) or high_motion else "OK",
+                used="yes",
+                exclusion_reason="",
+                **motor,
+                status="WARN" if (model_presses and not motor["presses"]) or high_motion or short else "OK",
                 spikes=n_spikes,
                 censored_pct=censored_pct,
                 residual_df=residual_df,
@@ -881,8 +997,8 @@ def fit_subject(sub):
         print(f"sub-{sub} {task}: {len(bolds)} run(s) done", flush=True)
 
     _write_json_atomic(estimates / "dof.json", dof_records)
-    pd.DataFrame(qc).to_csv(out / f"sub-{sub}_run_qc.tsv", sep="\t", index=False)
-    summary = pd.DataFrame(rows)
+    pd.DataFrame(qc, columns=RUN_QC_COLUMNS).to_csv(out / f"sub-{sub}_run_qc.tsv", sep="\t", index=False)
+    summary = pd.DataFrame(rows, columns=None if rows else ["subject", "task", "contrast", "runs"])
     overlap = []
     available = [k for k in LANGUAGE_CONTRASTS if k in zmaps]
     for a, b in combinations(available, 2):

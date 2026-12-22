@@ -49,6 +49,98 @@ def coverage(events, seconds, task):
                            TR * (np.arange(n) + 0.5), n * TR)
 
 
+class RunSelection(unittest.TestCase):
+    def test_a_run_that_stopped_seconds_into_a_condition_does_not_dilute_the_map(self):
+        s = FakeSubject(self)
+        ev = fake.reading_blocks()
+        full = s.run("readinglocalizer", ev, weights={"sentence": 1.5}, run=1)
+        cut = s.run("readinglocalizer", ev, weights={"sentence": 1.5}, run=2, seconds=36.0)  # nonword: 4 s
+        with s.project(), captured() as text:
+            kept, dropped = fl.filter_usable_runs("S1", "readinglocalizer")
+            self.assertEqual(kept, [full])
+            self.assertEqual([b for b, _ in dropped], [cut])
+            self.assertRegex(dropped[0][1][0], r"cut short: design variance of sentence_gt_nonword is \d+")
+            self.assertEqual(fl.usable_runs("S1", "readinglocalizer"), [full])
+            fl.fit_subject("S1")
+        self.assertIn(f"leaving out {cut.name}", text.getvalue())
+        z = nib.load(s.out / "sub-S1/sub-S1_task-readinglocalizer_contrast-sentence_gt_nonword_stat-z.nii.gz").get_fdata()
+        self.assertGreater(z.mean(), 5)
+        # Every preprocessed run has its row, used or not.
+        qc = pd.read_csv(s.out / "sub-S1/sub-S1_run_qc.tsv", sep="\t", keep_default_na=False)
+        self.assertEqual(list(qc.columns), fl.RUN_QC_COLUMNS)
+        rows = qc.set_index("run")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows.used.to_dict(), {full.name.split("_space-")[0]: "yes", cut.name.split("_space-")[0]: "no"})
+        used, left = (rows.loc[b.name.split("_space-")[0]] for b in (full, cut))
+        self.assertEqual(used.exclusion_reason, "")
+        self.assertIn("cut short", left.exclusion_reason)
+        self.assertEqual((left.status, left.residual_df, left.aCompCor), ("EXCLUDED", "n/a", "n/a"))
+        summary = pd.read_csv(s.out / "sub-S1/sub-S1_summary.tsv", sep="\t")
+        self.assertEqual(summary.runs.tolist(), [1])
+
+    def test_full_length_runs_stay_whatever_their_block_order(self):
+        # Two orders whose design variances differ almost fivefold although both runs are complete.
+        orders = {"a": ["scomp", "wcomp", "evsem", "wprod", "artic", "sprod"],
+                  "b": ["sprod", "wcomp", "wprod", "scomp", "artic", "evsem"]}
+        runs = {k: coverage(fake.production_blocks(v), 446, "production") for k, v in orders.items()}
+        ratio = max(runs["a"][0][c] / runs["b"][0][c] for c in runs["a"][0])
+        self.assertGreater(ratio, fl.MAX_VARIANCE_RATIO)
+        self.assertEqual(fl.select_runs(runs), (["a", "b"], []))
+        # Lying short of the end by a few volumes changes nothing; losing half the run does.
+        runs["short"] = coverage(fake.production_blocks(orders["b"]), 436, "production")
+        runs["half"] = coverage(fake.production_blocks(orders["b"]), 215, "production")
+        kept, dropped = fl.select_runs(runs)
+        self.assertEqual(kept, ["a", "b", "short"])
+        self.assertEqual([k for k, _ in dropped], ["half"])
+
+    def test_missing_and_inestimable_conditions(self):
+        ev = fake.reading_blocks()
+        _, scanned, reasons = coverage(ev, 30.0, "readinglocalizer")
+        self.assertEqual(reasons, ["no nonword blocks scanned"])
+        self.assertEqual(scanned["nonword"], 0)
+        # The nonword block starts within the last volume: nothing of its response was scanned.
+        blks = fl.blocks(ev[ev.onset < 33], fl.TASKS["readinglocalizer"]["conditions"])
+        n = 15
+        _, _, reasons = fl.run_coverage(blks, fl.TASKS["readinglocalizer"], TR * np.arange(n), 32.5)
+        self.assertRegex(reasons[0], r"nonword can't be estimated \(only 0\.5 s scanned\)")
+
+    def test_only_run_is_kept_with_a_warning(self):
+        s = FakeSubject(self)
+        only = s.run("readinglocalizer", fake.reading_blocks(), seconds=44.0)
+        with s.project(), captured(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.assertEqual(fl.usable_runs("S1", "readinglocalizer"), [only])
+            fl.fit_subject("S1")
+        self.assertTrue(any("less than one full block scanned of nonword" in str(w.message) for w in caught))
+        qc = pd.read_csv(s.out / "sub-S1/sub-S1_run_qc.tsv", sep="\t")
+        self.assertEqual((qc.used[0], qc.status[0]), ("yes", "WARN"))
+
+    def test_task_without_a_usable_run_is_reported(self):
+        s = FakeSubject(self)
+        s.run("readinglocalizer", fake.reading_blocks(), seconds=30.0)
+        stale = s.out / "sub-S1/sub-S1_task-readinglocalizer_contrast-sentence_gt_nonword_stat-z.nii.gz"
+        stale.parent.mkdir(parents=True)
+        stale.touch()
+        with s.project(), captured() as text:
+            fl.fit_subject("S1")
+        self.assertIn("readinglocalizer: NO USABLE RUN out of 1", text.getvalue())
+        self.assertIn("1 maps of readinglocalizer from an earlier analysis", text.getvalue())
+        qc = pd.read_csv(s.out / "sub-S1/sub-S1_run_qc.tsv", sep="\t")
+        self.assertEqual((len(qc), qc.used[0]), (1, "no"))
+        self.assertEqual(len(pd.read_csv(s.out / "sub-S1/sub-S1_summary.tsv", sep="\t")), 0)  # a header, no rows
+
+    def test_check_design_reports_a_run_without_a_condition(self):
+        s = FakeSubject(self)
+        ev = fake.reading_blocks()
+        s.run("readinglocalizer", ev, run=1)
+        s.run("readinglocalizer", ev, run=2, seconds=30.0)
+        with s.project(), captured() as text:
+            fl.check_design(["S1"])
+        full, cut = text.getvalue().splitlines()
+        self.assertIn("SE x", full)
+        self.assertIn("LEFT OUT: no nonword blocks scanned", cut)
+
+
 class AlmBaseline(unittest.TestCase):
     """The ALM control blocks are a modelled condition. As an implicit baseline they let 3-9 % of any
     response common to both kinds of block into the contrast."""
@@ -166,6 +258,104 @@ class AlmBaseline(unittest.TestCase):
                 gls = table[table.method == "block_gls"].iloc[0]
                 self.assertAlmostEqual(gls.recovered_effect, temporal_simulation.INJECTION, delta=0.05, msg=task)
                 self.assertAlmostEqual(gls.central95, 0.95, delta=0.03, msg=task)
+
+
+class BlockScaleRuns(unittest.TestCase):
+    """The AR(1) maps can use a shorter run than the block GLS and the shuffled-block tests."""
+
+    def test_checks_expect_the_runs_that_were_analysed(self):
+        s = FakeSubject(self)
+        ev = fake.reading_blocks()
+        for run in (1, 2):
+            s.run("readinglocalizer", ev, run=run, weights={"sentence": 1.0})
+        unusable = s.run("readinglocalizer", ev, run=3, seconds=30.0)  # stopped before any nonwords
+        with s.project(), captured() as text, patch.object(temporal, "DRAWS", 2), patch.object(
+                val, "N_PERMUTATIONS", 2), patch.object(temporal_checks, "SCENARIOS", ["AR40"]), patch.object(
+                temporal_checks, "N_TEST", 500), patch.object(temporal_simulation, "SCENARIOS", ["AR40"]):
+            self.assertEqual(len(fl.runs_for("S1", "readinglocalizer")), 3)
+            temporal.analyze("S1", "readinglocalizer", "volume", {})
+            temporal_simulation.run("S1", "readinglocalizer", n=500)
+            temporal_checks.verify("S1", ["readinglocalizer"], fast=True)
+        self.assertIn("Checked 6 temporal map files", text.getvalue())
+        archive = np.load(s.out / "sub-S1/temporal/volume/readinglocalizer/runs.npz")
+        self.assertNotIn(unusable.name.split("_space-")[0], archive["runs"])
+
+    def test_production_run_cut_after_its_first_half(self):
+        s = FakeSubject(self)
+        n = s.surfaces()
+        ev = fake.production_blocks()
+        whole = [s.run("production", ev, run=1, surface=n), s.run("production", ev, run=2, surface=n),
+                 s.run("production", ev, ses="ses-02", run=1, surface=n)]
+        # One block of each condition and a bit more: informative for the mean, not for the spread.
+        half = s.run("production", ev, ses="ses-02", run=2, seconds=242.0, surface=n)
+        few = [patch.object(temporal, "DRAWS", 2), patch.object(val, "N_PERMUTATIONS", 2)]
+        few += [patch.object(m, "SCENARIOS", ["AR40"]) for m in (temporal_checks, temporal_simulation)]
+        few += [patch.object(temporal_checks, "N_TEST", 500)]
+        with s.project(), captured() as text, contextlib.ExitStack() as stack:
+            for p in few:
+                stack.enter_context(p)
+            self.assertEqual(fl.usable_runs("S1", "production"), [*whole, half])
+            self.assertEqual(val.block_runs("S1", "production"), whole)
+            surface_glm.fit_subject("S1")
+            surface_validation.check("S1")
+            for domain in ("volume", "surface"):
+                temporal.analyze("S1", "production", domain, {})
+            temporal_compare.comparison("S1")
+            temporal_simulation.run("S1", "production", n=500)
+            temporal_checks.verify("S1", ["production"])
+        self.assertIn("too few to estimate block-to-block variation", text.getvalue())
+        n_maps = 2 * len(fl.all_contrasts(fl.TASKS["production"]))
+        self.assertIn(f"Checked {3 * n_maps} temporal map files", text.getvalue())
+        for domain in ("volume", "surface"):
+            summary = pd.read_csv(s.checks / f"temporal/{domain}/production/summary.tsv", sep="\t")
+            self.assertEqual(set(summary.runs), {3})
+        table = pd.read_csv(s.checks / "sub-S1_surface_calibration.tsv", sep="\t")
+        self.assertIn("1 of 4 usable runs left out (too few blocks)", table.detail[0])
+
+    def test_three_spare_blocks_are_enough_and_two_are_not(self):
+        # Blocks scanned, minus conditions, is what remains for the residual and the shuffled regressor.
+        s = FakeSubject(self)
+        ev = fake.production_blocks()
+        ninth = ev.onset[8]
+        s.run("production", ev, run=1, seconds=ninth + 20)
+        with s.project(), captured(), patch.object(temporal, "DRAWS", 5), patch.object(val, "N_PERMUTATIONS", 5):
+            self.assertEqual(len(val.block_runs("S1", "production")), 1)
+            temporal.analyze("S1", "production", "volume", {})
+        s = FakeSubject(self)
+        s.run("production", ev, run=1, seconds=ninth - 10)
+        with s.project(), captured() as text:
+            self.assertEqual(val.block_runs("S1", "production"), [])
+            temporal.analyze("S1", "production", "volume", {})
+        self.assertIn("no run has enough blocks for the block GLS", text.getvalue())
+        self.assertFalse((s.out / "sub-S1/temporal").exists())
+
+    def test_rest_challenge_keeps_a_task_whose_headers_round_the_tr_differently(self):
+        s = FakeSubject(self)
+        ev = fake.alm_blocks(12)
+        s.run("almwordgeneration", ev, run=1)
+        s.run("almwordgeneration", ev, run=2, tr=TR + 2e-7)
+        cortex = SimpleNamespace(darrays=[SimpleNamespace(data=np.ones(40))])
+        rng = np.random.default_rng(0)
+        recording = [np.concatenate([fake.ar1(rng, 260, 40)])] * 2
+        with s.project(), captured(), patch.object(
+                temporal_rest.rs, "rest_runs", return_value=[(s.root / "rest_hemi-L.gii", s.root / "rest_hemi-R.gii")]), patch.object(
+                temporal_rest.rs, "run_tr", return_value=TR), patch.object(
+                temporal_rest.sg, "smoother", return_value=None), patch.object(
+                temporal_rest.sf, "anat", side_effect=lambda sub, name: name), patch.object(
+                temporal_rest.lesion_seg, "active_surface_lesion_mask", return_value=None), patch.object(
+                temporal_rest, "_startup_frames", return_value=0), patch.object(
+                temporal_rest, "_extract_psc", side_effect=lambda *a: recording[0]), patch.object(
+                temporal_rest, "resample_series", side_effect=lambda y, src, tr: y), patch.object(
+                temporal_rest, "_valid_vertices", return_value=np.ones(40, bool)), patch.object(
+                temporal_rest.nib, "load", side_effect=self.fake_load(cortex, nib.load)):
+            temporal_rest.run("S1")
+        table = pd.read_csv(s.checks / "temporal/rest_challenge.tsv", sep="\t")
+        self.assertEqual(set(table.method), {"legacy_ar1", "block_gls", "run_t"})
+
+    @staticmethod
+    def fake_load(cortex, real):
+        rest = SimpleNamespace(darrays=[SimpleNamespace(data=np.ones(40))])
+        return lambda path: cortex if "cortex" in str(path) else rest if "rest_hemi" in str(path) else real(path)
 
 
 if __name__ == "__main__":

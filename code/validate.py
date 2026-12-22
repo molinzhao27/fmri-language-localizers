@@ -10,6 +10,7 @@
    variability between blocks, including genuine changes in evoked responses.
    It does not estimate the false-positive rate of the actual task contrast.
    Compare AR models and retain both original tables for reproducibility.
+   A run with too few blocks to shuffle is left out, and a task with no other run is a SKIP.
    A positive control that fails for a known reason recorded in KNOWN_ISSUES (a problem in the
    session, not the pipeline) is reported as "FAIL (known cause)" with the reason.
 3. Timing test - each task refit with onsets shifted -4.5 to +4.5 s from the scanner trigger,
@@ -39,6 +40,7 @@ N_PERMUTATIONS = 100
 NULL_NOISE_MODELS = [fl.NOISE_MODEL, "ar3"]
 NOMINAL = float(norm.sf(fl.Z_THRESHOLD))  # P(z > Z_THRESHOLD), one-sided
 NULL_PASS_RATIO = 2           # PASS if the shuffled mean FPR is at most this many times nominal
+MIN_SPARE_BLOCKS = 3          # see block_runs
 TIMING_MIN_S = -2.5
 TIMING_MAX_S = 0.5
 
@@ -271,6 +273,31 @@ def split_merged(blocks):
     return pd.DataFrame(rows, columns=cols)
 
 
+def block_runs(sub, task):
+    """The usable runs that also show how much one block differs from the next. The block GLS and the
+    shuffled-block tests need that; the AR(1) maps don't, so a run cut short can count there and not here.
+
+    A run needs 3 blocks more than the task has conditions: two directions of block-to-block variation
+    are the fewest that give a variance, and a shuffled-block regressor uses up another one."""
+    import nibabel as nib
+
+    spec = fl.TASKS[task]
+    conditions = fl.block_conditions(spec)
+    kept = []
+    for bold in fl.usable_runs(sub, task):
+        tr, scan_end = fl.timing(bold)[0], nib.load(bold).shape[3] * fl.timing(bold)[0]
+        blks = fl.task_events(bold, spec["conditions"])
+        blks = split_merged(blks[blks["trial_type"].isin(conditions)])
+        n = int((blks["onset"] + tr <= scan_end).sum())  # one that starts in the last volume shows nothing
+        if n >= len(conditions) + MIN_SPARE_BLOCKS:
+            kept.append(bold)
+        else:
+            print(f"WARNING: {bold.name.split('_space-')[0]}: {n} blocks of {len(conditions)} conditions are too few to "
+                  "estimate block-to-block variation; left out of the block GLS and the shuffled-block tests",
+                  file=sys.stderr, flush=True)
+    return kept
+
+
 def shuffled(run, conditions, contrast_pair, rng, nuisance=None, model_presses=False):
     """Full-rank shuffled-label null regressor ('null') modelled alongside the real design.
 
@@ -414,8 +441,14 @@ def validate(sub):
 
     # 2. Null test
     import calibration
-    for task, task_runs in runs.items():
+    for task, usable in runs.items():
         if task not in calibration.SPECS:
+            continue
+        enough = block_runs(sub, task)
+        task_runs = [x for x in usable if x.bold in enough]
+        if not task_runs:
+            rows += [{"check": f"null: {task} ({nm})", "result": "SKIP",
+                      "detail": "too few blocks to shuffle in every usable run"} for nm in NULL_NOISE_MODELS]
             continue
         brain = grid(task_runs)[0]
         # Scale once. Each synthetic design is still prewhitened and refitted independently.
@@ -436,6 +469,8 @@ def validate(sub):
             raise ValueError("Inconsistent volume masks")
         for nm in NULL_NOISE_MODELS:
             result, draws = calibration.diagnostic(task, task_runs, series, nm)
+            if len(task_runs) < len(usable):
+                result["detail"] += f"; {len(usable) - len(task_runs)} of {len(usable)} usable runs left out (too few blocks)"
             rows.append(result)
             draws.to_csv(out / f"sub-{sub}_task-{task}_{nm}_volume_draws.tsv", sep="\t", index=False)
             print(task, nm, result, flush=True)

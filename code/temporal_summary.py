@@ -103,7 +103,8 @@ def section(sub, deriv, rel, table):
                             {
                                 "Task": task,
                                 "Contrast": r["contrast"],
-                                "Runs": match["runs"],
+                                "Runs": match["runs"] if r.get("runs", match["runs"]) == match["runs"]
+                                else f"{match['runs']} (GLS {r['runs']})",
                                 "AR(1)": match.get(nvox_col, match.get("nvox_z>3.1", "")),
                                 "GLS": r["positive"],
                                 "Run t": r["run_t_positive"] or "—",

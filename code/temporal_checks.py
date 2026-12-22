@@ -35,11 +35,18 @@ def verify(sub, tasks, fast=False):
     root = val.OUT / f"sub-{sub}" / "temporal"
     count = 0
     for task in sorted(tasks):
-        runs = [b.name.split("_space-")[0] for b in fl.runs_for(sub, task)]
+        bolds = val.block_runs(sub, task)
+        runs = [b.name.split("_space-")[0] for b in bolds]
         n = len(runs)
+        if not runs:
+            print(f"WARNING: sub-{sub} {task}: no run has enough blocks for the block GLS; nothing to check", flush=True)
+            if any((fl.OUT / f"sub-{sub}" / "temporal").glob(f"*/{task}/*")):
+                raise ValueError(f"Block GLS maps for {task} without a run to make them from")
+            continue
+        n_usable = len(fl.usable_runs(sub, task))
         names = list(fl.all_contrasts(fl.TASKS[task]))
         if not fast:
-            visits = [val.session_of(p) or "unknown" for p in fl.runs_for(sub, task)]
+            visits = [val.session_of(p) or "unknown" for p in bolds]
             unique = set(visits)
             counts = [visits.count(v) for v in unique]
             for file, pairs in (
@@ -94,7 +101,9 @@ def verify(sub, tasks, fast=False):
                             / "estimates"
                             / f"sub-{sub}_task-{task}_hemi-{h}_desc-runs.shape.gii"
                         )
-                        if not np.array_equal(a[h], nib.load(path).darrays[0].data == n):
+                        # The count covers every usable run; the block GLS may have used fewer of them.
+                        common = nib.load(path).darrays[0].data == n_usable
+                        if not (np.array_equal(a[h], common) if n == n_usable else a[h][common].all()):
                             raise ValueError(f"Incomplete common mask for {task} {h}")
                 e = a["effect"].astype(float)
                 v = a["variance"].astype(float)

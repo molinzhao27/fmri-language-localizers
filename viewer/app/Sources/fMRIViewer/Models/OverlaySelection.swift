@@ -128,7 +128,7 @@ extension AppState {
     }
 
     func swapConditions() {
-        guard let task, let pair, !pair.b.isEmpty else { return }
+        guard let task, let pair = task.pair(conditionB, conditionA), !pair.b.isEmpty else { return }
         choose(task: task, pair: pair, a: conditionB, b: conditionA)
     }
 

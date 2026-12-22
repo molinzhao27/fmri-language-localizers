@@ -144,17 +144,30 @@ extension AppState {
         if draggingGrid == id { draggingGrid = nil }
         var target = targets.remove(at: index)
         target.grid = target.validatedGrid
-        let removed = target
-        undoManager?.registerUndo(withTarget: self) { state in
-            state.restoreTarget(removed, at: index)
-        }
-        undoManager?.setActionName("Delete Target")
+        registerRestore(target, at: index)
         dirty = true
         if selectedTargetID == id { selectTarget(targets.first?.id, focusSurface: false) }
     }
 
+    private func registerRestore(_ target: TargetPlan, at index: Int) {
+        undoManager?.registerUndo(withTarget: self) { state in state.restoreTarget(target, at: index) }
+        undoManager?.setActionName("Delete Target")
+    }
+
     private func restoreTarget(_ target: TargetPlan, at index: Int) {
-        guard tmsMode, !isBusy, !showExportOptionsSheet else { return }
+        guard tmsMode, !isBusy, !showExportOptionsSheet else {
+            let reason = !tmsMode ? "Turn on TMS" : isBusy ? "Wait until the current task ends" : "Close the export options"
+            report("Cannot restore \(target.name) now. \(reason), then undo again.", in: .preview)
+            // Registering inside an undo would file this under Redo, so put it back once the undo has ended.
+            let folder = study?.cache
+            Task { [self] in
+                guard study?.cache == folder, let undoManager else { return }
+                undoManager.beginUndoGrouping()
+                registerRestore(target, at: index)
+                undoManager.endUndoGrouping()
+            }
+            return
+        }
         var restored = target
         restored.name = TargetPlan.uniqueName(target.name, region: target.pick.region, existing: targets.map(\.name))
         targets.insert(restored, at: min(index, targets.count))

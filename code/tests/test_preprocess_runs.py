@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 import preprocess as prep
-from pipeline_fakes import Project
+from pipeline_fakes import CODE, Project
 
 
 class PreprocessCase(unittest.TestCase):
@@ -127,6 +127,29 @@ class Rerun(PreprocessCase):
         self.assertEqual(self.p.alive(inside), [])
         self.assertEqual([self.p.output(b)["stamp"] for b in bolds], ["A", "A"])
         self.ok(self.p.preprocess("verify"))
+
+    def test_termination_while_outputs_change_places(self):
+        self.p.t1w()
+        bold = self.p.bold()
+        self.ok(self.p.preprocess("run", stamp="A"))
+        for step, expected in (("_move", "A"), ("discard", "B")):  # before the new run, and once it is complete
+            with self.subTest(step):
+                stop = ("import os, signal, sys, preprocess as p\n"
+                        f"original = p.Previous.{step}\n"
+                        "def stopped(*a, **k):\n"
+                        f"    p.Previous.{step} = original\n"
+                        "    os.kill(os.getpid(), signal.SIGTERM)\n"
+                        "    return original(*a, **k)\n"
+                        f"p.Previous.{step} = stopped\n"
+                        "p.main(sys.argv[1:])")
+                command = self.p.command("run")
+                command[1:2] = ["-c", stop]
+                done = subprocess.run(command, env={**self.p.env, "STAMP": "B", "PYTHONPATH": str(CODE)},
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, 143, done.stderr)
+                for command in ("verify", "adopt"):  # adopt also tidies up after a killed run
+                    self.ok(self.p.preprocess(command))
+                    self.assertEqual(self.p.output(bold)["stamp"], expected)
 
     def test_killed_run_is_undone_by_the_next_command(self):
         bolds, proc, inside = self.sleeping_run()

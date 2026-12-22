@@ -631,6 +631,8 @@ class Previous:
                 self._move(self.failed, DERIV, surfaces=True)
 
     def restore(self):
+        if not self.old.exists():
+            return  # stopped before anything moved, or once the new outputs had replaced the old ones
         with uninterrupted():
             if self.moved.exists():  # otherwise only old files are around, some of them still in place
                 shutil.rmtree(self.failed, ignore_errors=True)
@@ -645,10 +647,12 @@ class Previous:
         print("NOTE: " + ("the earlier fMRIPrep outputs are back in place. " if back else "")
               + f"The unfinished ones are in {self.failed}", flush=True)
 
+    def replaced(self):
+        """The new outputs are complete: from now on restore() does nothing."""
+        self.old.rename(self.home / f"{datetime.now():%Y%m%d-%H%M%S}")
+
     def discard(self):
         """After a complete run: delete what it replaced and point out what it did not."""
-        with uninterrupted():
-            self.old.rename(self.home / f"{datetime.now():%Y%m%d-%H%M%S}")
         shutil.rmtree(self.failed, ignore_errors=True)
         for folder in sorted(p for p in self.home.iterdir() if p.is_dir()):
             shutil.rmtree(folder / "fmriprep_passes", ignore_errors=True)  # hard links to files in fmriprep/
@@ -729,8 +733,8 @@ def run(args, recipe):
     previous = Previous(sub)
     inputs = raw_inputs(recipe, args.fast, known)
     with stoppable():
-        previous.set_aside()  # with the record, which is therefore missing until the new run is complete
         try:
+            previous.set_aside()  # with the record, which is therefore missing until the new run is complete
             matches, note = surfaces_match(sub, inputs, previous.old / "fmriprep" / f"sub-{sub}")
             if not matches:
                 print("NOTE: the anatomy changed, so its FreeSurfer surfaces are made again", flush=True)
@@ -746,8 +750,10 @@ def run(args, recipe):
             changed = list(changed_inputs(inputs, raw_inputs(after, args.fast, inputs)))
             if changed or after["passes"] != recipe["passes"]:
                 raise RuntimeError(f"rawdata changed while fMRIPrep was running, run it again:{listed(changed)}")
-            write_manifest(sub, "complete", new_record(sub, recipe, args.fast, inputs, version,
-                                                       unproven=[note] if note else []))
+            complete = new_record(sub, recipe, args.fast, inputs, version, unproven=[note] if note else [])
+            with uninterrupted():
+                write_manifest(sub, "complete", complete)
+                previous.replaced()
         except BaseException:
             previous.restore()
             raise

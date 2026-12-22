@@ -65,6 +65,18 @@ CONTRAST_TOKEN_LABELS = {
     "degraded": "Degraded",
 }
 
+def _cold_hot():
+    """nilearn's cold_hot in 256 steps, the table of the 3D surface shader and its legend."""
+    value = np.linspace(-1., 1., 256)
+    x = np.abs(value)
+    rgb = np.stack([.0416 + x * (1. - .0416) / .365079, (x - .365079) / (.746032 - .365079),
+                    (x - .746032) / (1. - .746032)], axis=1)
+    rgb[value < 0] = rgb[value < 0, ::-1]
+    return np.rint(np.clip(rgb, 0., 1.) * 255.).astype(np.uint8)
+
+
+COLD_HOT = _cold_hot()
+
 # Radiological views: (key, title, h_axis, v_axis, fixed_axis, flip_x, (left, right, top, bottom))
 RADIOLOGICAL_VIEWS = (
     ("axial", "Axial", 0, 1, 2, True, ("R", "L", "A", "P")),
@@ -578,6 +590,10 @@ def cmd_slices(args):
         require(key in base.surface_maps, f"Unknown map {key}")
         warnings.append("No matching native volume. Showing anatomy only.")
     threshold = bp.planning_threshold(key, args.threshold) if key else None
+    vmax = getattr(args, "vmax", None)
+    require(vmax is None or bp.finite_number(vmax) and vmax > 0, "Use a positive colour-scale maximum")
+    if vmax is None:
+        vmax = catalog.REST_VMAX if key and key.startswith("rest/") else catalog.VMAX
     study = base.for_map(key) if show_overlay else base
     ijk, cont_ijk = _continuous_voxel(study, args.ras)
     ras = bp.as_ras(args.ras).tolist()
@@ -586,14 +602,14 @@ def cmd_slices(args):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     out_dir = Path(tempfile.mkdtemp(prefix="slices_", dir=root))
     try:
-        return _render_slices(base, study, key, threshold, ijk, cont_ijk, ras, landmarks, out_dir, show_overlay,
+        return _render_slices(base, study, key, threshold, vmax, ijk, cont_ijk, ras, landmarks, out_dir, show_overlay,
                               warnings, getattr(args, "show_lesion", True))
     except BaseException:
         shutil.rmtree(out_dir)
         raise
 
 
-def _render_slices(base, study, key, threshold, ijk, cont_ijk, ras, landmarks, out_dir, show_overlay, warnings,
+def _render_slices(base, study, key, threshold, vmax, ijk, cont_ijk, ras, landmarks, out_dir, show_overlay, warnings,
                    show_lesion=True):
     width = height = 384
     bg = "#08101a"
@@ -603,11 +619,11 @@ def _render_slices(base, study, key, threshold, ijk, cont_ijk, ras, landmarks, o
         if base.window <= 0:
             base.window = max(float(base.t1.max()), 1.)
     window = base.window
-    z_max = max(study.maximum, threshold + .01) if show_overlay else 1.
 
     font = ImageFont.load_default(size=13)
     result: dict = {
-        "size": [width, height], "key": key, "threshold": threshold, "warnings": warnings,
+        "size": [width, height], "key": key, "threshold": threshold, "vmax": vmax if show_overlay else None,
+        "warnings": warnings,
         "unit": study.map_info["unit"] if show_overlay else None, "has_overlay": show_overlay,
         "shape": [int(d) for d in study.ref.shape],
         "ijk": [int(c) for c in ijk],
@@ -629,20 +645,12 @@ def _render_slices(base, study, key, threshold, ijk, cont_ijk, ras, landmarks, o
 
         if show_overlay:
             z_slice = _cut(study.z)
-            high = z_slice >= np.float64(threshold)
+            # Threshold, scale and rounding of the surface shader, blended over the anatomy.
+            high = np.abs(z_slice) > np.float32(threshold)
             if np.any(high):
-                norm = np.clip((z_slice[high] - threshold) / max(z_max - threshold, 1e-3), 0.0, 1.0)
-                # Warm fire colormap: deep orange -> bright gold/yellow
-                warm = np.stack(
-                    [
-                        235.0 + 20.0 * norm,
-                        75.0 + 165.0 * norm,
-                        28.0 + 55.0 * (norm ** 2),
-                    ],
-                    axis=-1,
-                )
+                norm = np.clip((z_slice[high] + vmax) / (2. * vmax), 0., 1.)
                 alpha = 0.72
-                rgb[high] = (1.0 - alpha) * rgb[high] + alpha * warm
+                rgb[high] = (1.0 - alpha) * rgb[high] + alpha * COLD_HOT[np.floor(norm * 255. + .5).astype(int)]
 
         box = _slice_box(study.ref.shape, h_axis, v_axis, width, height)
         left, top, w, h = box
@@ -882,6 +890,7 @@ def build_parser():
     sl.add_argument("--map")
     sl.add_argument("--ras", nargs=3, type=float, required=True)
     sl.add_argument("--threshold", type=float)
+    sl.add_argument("--vmax", type=float)
     sl.add_argument("--out", required=True)
     sl.add_argument("--landmarks")
     sl.add_argument("--show-lesion", action=argparse.BooleanOptionalAction, default=True)

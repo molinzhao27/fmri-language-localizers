@@ -210,7 +210,10 @@ extension AppState {
     func setVmax(_ value: Double) {
         guard value.isFinite else { return }
         let rounded = (value / scaleStep).rounded() * scaleStep
-        vmax = min(max(rounded, scaleRange.lowerBound), scaleRange.upperBound)
+        let next = min(max(rounded, scaleRange.lowerBound), scaleRange.upperBound)
+        guard next != vmax else { return }
+        vmax = next
+        if viewMode != .surface3D, planningKey != nil { refreshSlices(delay: .milliseconds(145)) }
     }
 
     func inspect(side: String, vertex: Int, point: SIMD3<Double>? = nil) {

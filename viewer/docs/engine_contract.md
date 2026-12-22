@@ -52,7 +52,7 @@ common=(--root "$study_dir" --subject DEMO --anat-session ses-01)
 | `landmarks` | `S [--cache DIR]` |
 | `head` | `S --cache DIR`, same as `landmarks` with a cache |
 | `check_landmarks` | `S --landmarks JSON_OR_FILE` |
-| `slices` | `S --ras R A S --out DIR [--map KEY] [--threshold T] [--landmarks JSON_OR_FILE] [--show-lesion or --no-show-lesion]` |
+| `slices` | `S --ras R A S --out DIR [--map KEY] [--threshold T] [--vmax V] [--landmarks JSON_OR_FILE] [--show-lesion or --no-show-lesion]` |
 | `export` | `S --request JSON_OR_FILE --out NEW_FOLDER [--images-only]` |
 | `demo` | `--out DIR` |
 
@@ -402,7 +402,7 @@ In the top-level `errors` and `warnings`, a message about one landmark starts wi
 
 ```text
 slices = {
-  size:[width,height], shape:I, ijk:I, ras:V, affine:A, key:str?, threshold:num?,
+  size:[width,height], shape:I, ijk:I, ras:V, affine:A, key:str?, threshold:num?, vmax:num?,
   unit:("z"|"r")?, has_overlay:bool, warnings:[str],
   axial:Plane, coronal:Plane, sagittal:Plane
 }
@@ -410,7 +410,7 @@ Plane = {path:str, box:[left,top,width,height], axes:[horizontal,vertical,fixed]
          flip_x:bool, labels:[left,right,top,bottom]}
 ```
 
-Each request publishes three 384×384 PNGs. The optional worker boolean `show_lesion` defaults to true. A translucent magenta fill and crisp contour mark the active mask over anatomy and any functional overlay. The Swift toggle also controls the cortical tint. Hiding it leaves proximity checks and export enabled. With no map, key, unit and threshold are null. A view-only task key yields anatomy and a warning. Rest slices use the actual projected r image. Optional landmark dots appear within three slices of the fixed plane. The crosshair marks the nearest voxel to the requested RAS position.
+Each request publishes three 384×384 PNGs. The optional worker boolean `show_lesion` defaults to true. A translucent magenta fill and crisp contour mark the active mask over anatomy and any functional overlay. The Swift toggle also controls the cortical tint. Hiding it leaves proximity checks and export enabled. With no map, key, unit, threshold and vmax are null. A view-only task key yields anatomy and a warning. Rest slices use the actual projected r image. The overlay uses the scale of the 3D map and its legend: nilearn's two-sided `cold_hot` over ±`vmax`, shown where |value| is above `threshold`, so negative effects appear in blue. It is blended over the anatomy at 72%. Send the `vmax` of the legend. It must be positive and defaults to 10 for z maps and 0.8 for rest r. The stored contrast direction is drawn. Optional landmark dots appear within three slices of the fixed plane. The crosshair marks the nearest voxel to the requested RAS position.
 
 | Plane | Axes | flip_x | Left, right, top, bottom |
 |---|---|---|---|

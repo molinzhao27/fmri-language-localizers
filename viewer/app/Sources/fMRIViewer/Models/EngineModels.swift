@@ -629,15 +629,17 @@ struct SlicesResponse: Decodable, Sendable {
 
     let key: String?
     let threshold: Double?
+    let vmax: Double?
     let warnings: [String]?
     var planes: [SlicePlaneInfo] { [axial, coronal, sagittal] }
 
-    private enum CodingKeys: CodingKey { case axial, coronal, sagittal, ijk, ras, shape, affine, views, key, threshold, warnings }
+    private enum CodingKeys: CodingKey { case axial, coronal, sagittal, ijk, ras, shape, affine, views, key, threshold, vmax, warnings }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         key = try c.decodeIfPresent(String.self, forKey: .key)
         threshold = try c.decodeIfPresent(Double.self, forKey: .threshold)
+        vmax = try c.decodeIfPresent(Double.self, forKey: .vmax)
         warnings = try c.decodeIfPresent([String].self, forKey: .warnings)
         ijk = try c.decode([Int].self, forKey: .ijk)
         ras = try c.decode([Double].self, forKey: .ras)

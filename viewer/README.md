@@ -14,6 +14,8 @@ Use macOS 14+ with Xcode Command Line Tools (Swift 6) and Python 3.12+ (tested o
 
 The app uses the local Python environment and bundles the engine. For native export, Swift must be on `PATH` and the Brainsight installation must provide `/Library/Application Support/Rogue Research/Brainsight/ProjectTemplates/MNIICBM152-v20.bsproj`. The viewer and image export work without that installation.
 
+In TMS mode the T1 slices show the selected map with the same two-sided palette, threshold and colour-scale maximum as the 3D surface and its legend. They show the anatomy alone while the map cannot be used for planning, for example when you view a contrast in the reversed direction.
+
 ## Coil poses in TMS mode
 
 Every oriented target in TMS mode is a trajectory, so it has a coil pose as well as a location. The engine computes the pose from the participant’s own anatomy in two steps and reports each step separately.

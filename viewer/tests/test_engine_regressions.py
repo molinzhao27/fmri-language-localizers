@@ -3,6 +3,7 @@ from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1039,6 +1040,48 @@ class EngineRegressions(unittest.TestCase):
             self.assertNotEqual(first[name]["path"], second[name]["path"])
             with Image.open(first[name]["path"]) as img, Image.open(second[name]["path"]) as gray:
                 self.assertTrue(np.any(np.asarray(img) != np.asarray(gray)))
+
+    def test_slices_use_the_two_sided_scale_of_the_surface_map(self):
+        root = self.copy_data()
+        path = root / Path(self.study.maps[TASK]).relative_to(self.root)
+        source = nib.load(path)
+        data = np.asarray(source.dataobj).astype(np.float32)
+        anterior = nib.affines.apply_affine(source.affine, np.argwhere(np.ones(data.shape, bool)))[:, 1] > 0
+        inside = np.asarray(source.dataobj) != 0
+        data = np.where(inside, np.where(anterior.reshape(data.shape), 6., -6.), 0.).astype(np.float32)
+        nib.save(nib.Nifti1Image(data, source.affine, source.header), path)
+        # nilearn's cold_hot, as checked against the Metal table in RenderChecks.swift.
+        self.assertEqual(hashlib.sha256(bridge.COLD_HOT.tobytes()).hexdigest(),
+                         "cc264071a1355f4c1e7553b94b7a35fc8d5474cc404cee1dbb04e5216c351436")
+        common = dict(self.common, root=str(root), ras=[-35., 0., 30.], out=str(self.tmp / "two_sided"))
+
+        def pixels(**kw):
+            reply = self.worker.run("slices", dict(common, **kw))
+            found = []
+            with Image.open(reply["axial"]["path"]) as image:
+                for a in (25., -25.):
+                    voxel = np.linalg.solve(np.asarray(reply["affine"]), [-35., a, 30., 1.])[:3]
+                    u, v = bridge._voxel_to_slice_pixel(reply["shape"], voxel, 0, 1, True, reply["axial"]["box"])
+                    found.append(image.getpixel((round(u), round(v))))
+            return reply, np.array(found, float)
+
+        _, gray = pixels()
+        self.assertLess(np.ptp(gray, axis=1).max(), 1.)
+        for options, vmax, codes in (({}, 10., (204, 51)), ({"vmax": 20.}, 20., (166, 89)), ({"vmax": 5}, 5., (255, 0))):
+            with self.subTest(options):
+                reply, colour = pixels(map=TASK, threshold=3.1, **options)
+                self.assertEqual(reply["vmax"], vmax)
+                self.assertEqual([int(np.floor(np.clip((z + vmax) / (2 * vmax), 0, 1) * 255 + .5)) for z in (6, -6)],
+                                 list(codes))
+                np.testing.assert_allclose(colour, .28 * gray + .72 * bridge.COLD_HOT[list(codes)], atol=2.)
+        # The surface shader hides |z| at the threshold as well as below it.
+        for threshold in (6., 6.5):
+            np.testing.assert_array_equal(pixels(map=TASK, threshold=threshold)[1], gray)
+        self.assertEqual(self.worker.run("slices", dict(common, root=str(self.root), map=FC))["vmax"], .8)
+        self.assertIsNone(pixels()[0]["vmax"])
+        for bad in (0, -1., float("nan"), float("inf")):
+            with self.subTest(vmax=bad), self.assertRaisesRegex(ValueError, "colour-scale maximum"):
+                pixels(map=TASK, vmax=bad)
 
     def test_hash_and_raw_selection_are_independent_of_worker_history(self):
         # A deep custom point need not read any surface to be located. It must

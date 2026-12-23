@@ -25,7 +25,8 @@ Syncs fMRIViewer inputs (native T1w, brain mask, aparc+aseg, pial/midthickness/w
 surfaces, sulc, cortex masks, FreeSurfer annotations, task z-maps, rest FC, myelin,
 coverage and BOLD signal ratios) plus all HTML reports, check figures, MRIQC pages,
 and offline 3D viewers from molinpc into derivatives/. Excludes rawdata, 4D BOLD
-time series, *_space-* volumes, firstlevel/*/estimates/, and runs.npz.
+time series, *_space-* volumes, firstlevel/*/estimates/, and runs.npz (unless this
+machine already has that file: then it is updated together with its maps).
 
 What a sync may change here:
   - A local file newer than the PC copy is never overwritten; it is listed as kept.
@@ -678,11 +679,17 @@ for s in "${SUBJECTS[@]}"; do
   fi
 
   # 4c. First-level task z-maps (including *_desc-unsmoothed_stat-z.nii.gz), GLS maps and summaries
-  #     EXCLUDING estimates/ and runs.npz
+  #     EXCLUDING estimates/ and runs.npz (large). A runs.npz that is already here is synced like its maps,
+  #     because the viewer and the Brainsight export read it beside them.
   if mirror_source "firstlevel/${sub}"; then
     ensure_dir "${LOCAL_DERIV}/firstlevel/${sub}"
+    local_archives=()
+    while IFS= read -r f; do
+      [[ -n "$f" ]] && local_archives+=(--include="${f#"${LOCAL_DERIV}/firstlevel/${sub}"}")
+    done < <(find "${LOCAL_DERIV}/firstlevel/${sub}/temporal" -type f -name runs.npz 2>/dev/null)
     run_rsync "firstlevel/${sub}" --mirror \
       --exclude='/estimates/' \
+      ${local_archives[@]+"${local_archives[@]}"} \
       --exclude='runs.npz' \
       --exclude='.DS_Store' \
       --include='/figures/' \

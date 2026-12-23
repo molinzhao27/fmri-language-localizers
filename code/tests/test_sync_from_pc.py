@@ -158,6 +158,38 @@ class SyncFromPcTests(unittest.TestCase):
         # Nothing changed since, so there is nothing to warn about.
         self.assertNotIn("different versions", self.sync("X1"))
 
+    # The per-run archives are large, so they are not brought here, but one that is here belongs to the maps beside it.
+    def test_run_archive_here_is_updated_with_its_maps(self):
+        folder = "firstlevel/sub-X1/temporal/volume/{}/"
+        for task in ("production", "reading"):
+            self.put(self.pc, folder.format(task) + "a_stat-z.nii.gz", "rerun", NEW)
+            self.put(self.pc, folder.format(task) + "runs.npz", "runs of the rerun", NEW)
+        self.put(self.local, folder.format("production") + "a_stat-z.nii.gz", "earlier")
+        mine = self.put(self.local, folder.format("production") + "runs.npz", "earlier runs")
+        self.assertIn("would transfer 3 file(s)", self.sync("--dry-run", "X1").split("firstlevel/sub-X1:")[1])
+        self.assertEqual(mine.read_text(), "earlier runs")
+        out = self.sync("X1")
+        self.assertEqual(mine.read_text(), "runs of the rerun")
+        self.assertRegex(out, r"replaced: temporal/volume/production/runs\.npz")
+        self.assertEqual(self.backups(), {folder.format("production") + "a_stat-z.nii.gz": "earlier",
+                                          folder.format("production") + "runs.npz": "earlier runs"})
+        self.assertTrue((self.local / folder.format("reading") / "a_stat-z.nii.gz").is_file())
+        self.assertFalse((self.local / folder.format("reading") / "runs.npz").exists())
+        self.assertNotIn("WARNING", out)
+
+    def test_run_archive_that_stays_beside_new_maps_is_reported(self):
+        folder = "firstlevel/sub-X1/temporal/surface/production/"
+        self.put(self.pc, folder + "a_hemi-L.shape.gii", "rerun", NEW)
+        self.put(self.local, folder + "a_hemi-L.shape.gii", "earlier")
+        mine = self.put(self.local, folder + "runs.npz", "earlier runs")
+        out = self.sync("X1")
+        self.assertRegex(out, r"only here.*production/runs\.npz")
+        self.assertRegex(out, r"WARNING: firstlevel/sub-X1 .*different versions")
+        self.assertEqual(mine.read_text(), "earlier runs")
+        self.sync("--delete", "X1")
+        self.assertFalse(mine.exists())
+        self.assertEqual(self.backups()[folder + "runs.npz"], "earlier runs")
+
     def test_warns_when_the_reviewed_masks_differ(self):
         rel = "lesion/sub-X1/anat/sub-X1_space-T1w_desc-reviewed_mask.nii.gz"
         self.put(self.pc, "lesion/sub-X1/anat/sub-X1_space-T1w_desc-nnunet_mask.nii.gz", "automatic")

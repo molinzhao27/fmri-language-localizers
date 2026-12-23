@@ -203,7 +203,7 @@ PYTHONPATH=code viewer/.venv/bin/python -m unittest discover -s code/tests -p te
 
 ## Syncing derivatives to a review Mac
 
-`code/sync_from_pc.sh [--dry-run] [--delete | --no-delete] [SUBJECT ...]` syncs native `fMRIViewer` inputs (T1w, brain mask, `aparc+aseg`, pial/midthickness/white surfaces, FreeSurfer sulc/annotations, `fmriprep/dataset_description.json`, task z-maps, rest FC, myelin, coverage, BOLD signal ratios, and stroke lesion derivatives) plus HTML reports, check figures, MRIQC pages, and offline 3D viewers from a remote processing host into gitignored `derivatives/` (excluding `rawdata/`, 4D BOLD time series, `*_space-*` volumes, `estimates/`, and `runs.npz`):
+`code/sync_from_pc.sh [--dry-run] [--delete | --no-delete] [SUBJECT ...]` syncs native `fMRIViewer` inputs (T1w, brain mask, `aparc+aseg`, pial/midthickness/white surfaces, FreeSurfer sulc/annotations, `fmriprep/dataset_description.json`, task z-maps, rest FC, myelin, coverage, BOLD signal ratios, and stroke lesion derivatives) plus HTML reports, check figures, MRIQC pages, and offline 3D viewers from a remote processing host into gitignored `derivatives/` (excluding `rawdata/`, 4D BOLD time series, `*_space-*` volumes, `estimates/`, and any `runs.npz` this machine does not already have):
 
 ```bash
 PC_HOST=processing-host PC_DERIV=/path/to/derivatives code/sync_from_pc.sh --dry-run SUB01
